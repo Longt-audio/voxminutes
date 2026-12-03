@@ -676,6 +676,18 @@ fn emit_translation_warning_throttled<R: Runtime>(app: &AppHandle<R>, message: &
     );
 }
 
+/// 空译文告警使用本次实际模型；远程实时模型未设置时与请求侧一致显示 remote 哨兵。
+fn empty_result_warning_model(engine: &str, remote_rt_model: &str) -> String {
+    if engine != "remote" {
+        return engine.to_string();
+    }
+    if remote_rt_model.is_empty() {
+        "remote".to_string()
+    } else {
+        remote_rt_model.to_string()
+    }
+}
+
 /// 最终译文单例 worker：队列串行消费，fire-and-forget，不阻塞调用方
 /// （修复长段 beam 翻译串行阻塞 X-ASR 轮询循环的问题）。
 static FINAL_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -962,13 +974,13 @@ pub async fn process_pending_translations<R: Runtime>(app: AppHandle<R>) {
                 // 用户看到时以为 MiMo 报错，但当时在用的其实是 qwen-flash。
                 let _ = translated;
                 let engine = current_engine();
-                // 远程引擎报实际远程模型名；本地/自定义引擎报引擎名（否则会用无关的远程选择误导）
-                let model = if engine == "remote" {
-                    let m = crate::audio::transcription::get_remote_translate_model();
-                    if m.is_empty() { "remote".to_string() } else { m }
+                // 远程引擎报本次实际实时模型；本地/自定义引擎报引擎名（否则会用无关的远程选择误导）
+                let remote_rt_model = if engine == "remote" {
+                    crate::audio::transcription::get_remote_translate_rt_model()
                 } else {
-                    engine.clone()
+                    String::new()
                 };
+                let model = empty_result_warning_model(&engine, &remote_rt_model);
                 let cause = if emptied_by_cleanup {
                     "上游返回的不是译文（原文回声/非目标语言输出，已被过滤）"
                 } else {
@@ -1023,6 +1035,14 @@ mod tests {
         assert_eq!(detect_source_lang("Bonjour le monde"), "en");
         // 汉字占比不足 30% 时回落 en
         assert_eq!(detect_source_lang("abcdefgh 中"), "en");
+    }
+
+    #[test]
+    fn empty_result_warning_uses_actual_rt_model_or_engine() {
+        assert_eq!(empty_result_warning_model("remote", "qwen-flash"), "qwen-flash");
+        assert_eq!(empty_result_warning_model("remote", ""), "remote");
+        assert_eq!(empty_result_warning_model("hymt2", ""), "hymt2");
+        assert_eq!(empty_result_warning_model("custom", ""), "custom");
     }
 
     // resolve_direction 测试需要改全局静态（引擎/home），用互斥锁串行化，

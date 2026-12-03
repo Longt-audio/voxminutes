@@ -82,7 +82,7 @@
   #container:hover #dragbar, #container.settings-open #dragbar { opacity: 1; }
 
   /* 字幕设置面板（齿轮开关，覆盖在内容区上） */
-  #settings-btn {
+  #pin-btn, #settings-btn {
     flex: 0 0 auto;
     width: 18px; height: 18px;
     border-radius: 4px;
@@ -93,11 +93,18 @@
     color: rgba(255, 255, 255, 0.65);
     transition: background 0.15s, color 0.15s;
   }
-  #settings-btn:hover, #settings-btn.active {
+  #pin-btn:hover, #settings-btn:hover, #settings-btn.active {
     background: rgba(255, 255, 255, 0.15);
     color: #fff;
   }
-  #settings-btn svg { width: 12px; height: 12px; }
+  #pin-btn.active {
+    color: #93c5fd;
+  }
+  #pin-btn.active:hover {
+    background: rgba(59, 130, 246, 0.25);
+    color: #bfdbfe;
+  }
+  #pin-btn svg, #settings-btn svg { width: 12px; height: 12px; }
 
   #settings-panel {
     position: absolute;
@@ -275,6 +282,12 @@
           <span>桌面字幕</span>
         </div>
         <div class="dragbar-actions">
+          <div id="pin-btn" class="active" title="当前置顶，点击取消">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 17v5"></path>
+              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A1 1 0 0 0 5.5 15h13a1 1 0 0 0 .39-1.55l-1.78-.9A2 2 0 0 1 16 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 0-2H7a1 1 0 0 0 0 2 1 1 0 0 1 1 1z"></path>
+            </svg>
+          </div>
           <div id="settings-btn" title="字幕设置">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="3"></circle>
@@ -487,6 +500,39 @@
         e.stopPropagation();
         tauriInvoke('hide_subtitle_window');
       });
+
+      // --- 置顶开关（默认开启）---
+      // 置顶状态由 Rust 侧持久化，并在每次 show 时重新应用：Windows 上
+      // hide/show 后偶尔会丢置顶层级，表现为「字幕被其他页面挡住」。
+      var pinBtn = document.getElementById('pin-btn');
+      var alwaysOnTop = true;
+
+      function updatePinButton() {
+        pinBtn.classList.toggle('active', alwaysOnTop);
+        pinBtn.title = alwaysOnTop ? '当前置顶，点击取消' : '点击置顶';
+      }
+
+      async function initAlwaysOnTop() {
+        try {
+          var value = await tauriInvoke('get_subtitle_overlay_always_on_top');
+          if (typeof value === 'boolean') alwaysOnTop = value;
+        } catch(e) {}
+        updatePinButton();
+      }
+
+      pinBtn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        var next = !alwaysOnTop;
+        alwaysOnTop = next;
+        updatePinButton();
+        tauriInvoke('set_subtitle_overlay_always_on_top', { enabled: next }).catch(function() {
+          // 命令失败时回滚 UI，避免按钮状态与实际窗口层级不一致
+          alwaysOnTop = !next;
+          updatePinButton();
+        });
+      });
+
+      initAlwaysOnTop();
 
       // --- 字幕设置（字号/字体/背景不透明度，localStorage 持久化） ---
       var container = document.getElementById('container');

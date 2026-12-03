@@ -104,7 +104,8 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// · SOFT（12s）：**只在尾巴里能找到自然边界时**才闭合（句末标点优先、其次弱边界），
 ///   切完把剩下的尾巴继续留在活跃单元 —— 这样既及时出段，又不会切出半句。
-/// · HARD（20s）：无论有没有边界都闭合（保时效，避免一直不落段）。
+/// · HARD（20s）：仍只闭合自然边界或安全词界前缀；最后不完整 token 留在活跃
+///   单元，等后续文本或 finish()，不能为了保时效冻住半个词。
 ///
 /// 为什么分两档（2026-09-22 用户反馈「豆包要说一大段才出第一段，比别的模型慢」）：
 /// 旧的单档 20s 让"有完整句子可切"的情况也硬等 20s；两档下这种情形的首段延迟
@@ -147,7 +148,13 @@ pub struct FlowPipeline {
     unit_history: VecDeque<String>,
     current_audio_time: f64,
     last_speech_audio_time: f64,
+    /// 同一段连续静音最多尝试一次兜底冲刷；新语音到达才重新武装。
+    pause_flush_attempted: bool,
     last_text_growth: Instant,
+    /// 同一次文本停滞不每 500ms 重复切尾词；新文本到达才重新武装。
+    stall_fallback_attempted: bool,
+    /// hard 寿命兜底无进展时也只尝试一次，避免每 500ms 刷日志/重复扫描。
+    hard_fallback_attempted: bool,
     /// 活跃单元开始累积文本的时刻（MAX_UNIT_AGE_SOFT/HARD_SECS 兜底依据）。
     unit_started_at: Instant,
     /// 上次 emit 的活跃单元文本（去重，避免刷屏）。
@@ -160,6 +167,8 @@ pub struct FlowPipeline {
     /// 按它的 definite 边界直接闭合会让段落以标点开头。开启后提交前会先在
     /// 最后一个句末标点处切一刀。**只对豆包开启**，其他上游不受影响。
     upstream_final_punct_shifted: bool,
+    #[cfg(test)]
+    closed_units: Vec<String>,
 }
 
 impl FlowPipeline {
@@ -182,12 +191,17 @@ impl FlowPipeline {
             unit_history: VecDeque::new(),
             current_audio_time: 0.0,
             last_speech_audio_time: 0.0,
+            pause_flush_attempted: false,
             last_text_growth: Instant::now(),
+            stall_fallback_attempted: false,
+            hard_fallback_attempted: false,
             unit_started_at: Instant::now(),
             last_emitted_tail: String::new(),
             last_draft_text: String::new(),
             last_draft_at: Instant::now() - DRAFT_MIN_INTERVAL,
             upstream_final_punct_shifted: false,
+            #[cfg(test)]
+            closed_units: Vec::new(),
         }
     }
 
@@ -196,6 +210,7 @@ impl FlowPipeline {
         self.current_audio_time = timestamp;
         if rms > 0.01 {
             self.last_speech_audio_time = timestamp;
+            self.pause_flush_attempted = false;
         }
     }
 
@@ -257,6 +272,8 @@ impl FlowPipeline {
             }
         } else {
             self.last_text_growth = Instant::now();
+            self.stall_fallback_attempted = false;
+            self.hard_fallback_attempted = false;
             self.last_cumulative = cumulative.to_string();
         }
         if !self.last_cumulative.starts_with(self.committed.as_str()) {
@@ -278,8 +295,8 @@ impl FlowPipeline {
             //      既不回滚也不重发。
             let lcp = common_prefix_len(&self.committed, &self.last_cumulative);
             let lagging = is_lagging_upstream(&self.committed, &self.last_cumulative);
-            let looks_like_new_session =
-                !lagging && is_new_session_reset(self.committed.len(), self.last_cumulative.len(), lcp);
+            let looks_like_new_session = !lagging
+                && is_new_session_reset(self.committed.len(), self.last_cumulative.len(), lcp);
             if looks_like_new_session {
                 self.committed.truncate(lcp);
             }
@@ -294,7 +311,10 @@ impl FlowPipeline {
             self.start_new_paragraph();
         }
 
-        // 闭合所有完整单元：只在已稳定文本内切（句末标点优先，长度兜底）
+        // 闭合所有完整单元：只在已稳定文本内切（句末标点优先，长度兜底）。
+        // 一次 final 的显式语义边界最多消费一次；句末标点先切了前缀时，不得在同一个
+        // 循环里再用该 final 把余尾整体闭合。
+        let mut semantic_boundary_pending = semantic_boundary;
         loop {
             // ⚠️ 越界防护（2026-09-22 / 2026-09-24 两次线上崩溃修复）：
             // 原来写的是 `&last_cumulative[..stable_len][committed.len()..]`。
@@ -307,18 +327,17 @@ impl FlowPipeline {
             // panic 发生在转写任务线程里 → 任务直接死掉 → 管线「consumer gone」→
             // 用户看到「说了半天一个字都不再出现」。stable_window 负责把窗口两端
             // 都夹取并对齐到当前文本的字符边界，绝不越界、绝不切半字符。
-            let Some((committed_len, stable_end)) = stable_window(
-                &self.last_cumulative,
-                self.stable_len,
-                self.committed.len(),
-            ) else {
+            let Some((committed_len, stable_end)) =
+                stable_window(&self.last_cumulative, self.stable_len, self.committed.len())
+            else {
                 break;
             };
             let stable_tail = &self.last_cumulative[committed_len..stable_end];
             let strong = find_commit_boundary(stable_tail, MIN_SEGMENT_UNITS);
             // ── 上游显式 final = 语义边界，必须认（2026-09-30 修 deepgram「卡顿」）──────
-            // 背景：deepgram / 豆包 / 千问的 final 是按**静音切分**产生的语义边界
-            // （deepgram 是 endpointing:300ms），**大多不带句末标点**。
+            // 背景：Deepgram endpointing、FunASR sentence_end、Qwen completed/final
+            // 是调用方显式传入的语义边界，**大多不带句末标点**。Doubao definite
+            // 只推进 stable_len，不会进入此分支。
             // 而 find_commit_boundary 只认 `。！？.!?`，于是 strong 恒为 None →
             // 一路退到长度兜底（SOFT=60 单位 / 12 秒）→ 用户看到的节奏变成
             // 「每 12 秒蹦一块」，而上游其实每 3 秒就给了边界。
@@ -327,22 +346,21 @@ impl FlowPipeline {
             //
             // 判据用「上游这次给的是 final」+ 最小长度（MIN_SEGMENT_UNITS），
             // 避免上游把 final 切得很碎时产生大量碎片段。
-            // 对豆包无副作用：它 58 秒才给 1 次 definite，本来就走不到这条分支。
-            let upstream_boundary = if semantic_boundary
+            // semantic_boundary_pending 保证同一 final 不会把后续余尾再整体闭合一次。
+            let upstream_boundary = if semantic_boundary_pending
                 && text_length_units(stable_tail) >= MIN_SEGMENT_UNITS
             {
                 if self.upstream_final_punct_shifted {
-                    // 豆包：标点归属下一句 → 先在最后一个句末标点处切，把标点留在本段。
-                    // 找不到标点（上游就是不给）才退回整个稳定尾巴，
-                    // 这样不会丢掉「按上游 final 及时提交、不等 12 秒长度兜底」的收益。
+                    // 兼容旧调用方：只能在已出现的最后一个句末标点闭合；没有标点就
+                    // 不设置语义切点，绝不能把 Doubao 整个 stable tail 一刀冻住。
                     find_last_sentence_boundary(stable_tail, MIN_SEGMENT_UNITS)
-                        .or(Some(stable_tail.len()))
                 } else {
                     Some(stable_tail.len())
                 }
             } else {
                 None
             };
+            semantic_boundary_pending = false;
             let boundary = strong.or(upstream_boundary).or_else(|| {
                 find_length_boundary(
                     stable_tail,
@@ -409,9 +427,13 @@ impl FlowPipeline {
         }
         let unit_age = self.unit_started_at.elapsed().as_secs_f64();
 
-        // 停顿冲刷：静音 ≥4s 且活跃单元非空 → 闭合送译（不等句末标点）
-        if silence >= FLUSH_SILENCE_SECS && tail_units >= FLUSH_MIN_UNITS {
-            info!("⏸️ 流式管线停顿闭合（≥4s 静音）");
+        // 停顿冲刷：每段连续静音最多尝试一次；只提交安全前缀，不完整尾词留到以后。
+        if silence >= FLUSH_SILENCE_SECS
+            && tail_units >= FLUSH_MIN_UNITS
+            && !self.pause_flush_attempted
+        {
+            self.pause_flush_attempted = true;
+            info!("⏸️ 流式管线停顿闭合（≥4s 静音，单次安全冲刷）");
             self.commit_active_unit(app);
         } else if tail_units >= MIN_SEGMENT_UNITS && unit_age >= MAX_UNIT_AGE_SOFT_SECS {
             // 寿命兜底（见 MAX_UNIT_AGE_SOFT/HARD_SECS 注释）：豆包等「只在停顿定稿」的
@@ -421,15 +443,20 @@ impl FlowPipeline {
                     "⏳ 流式管线活跃单元已存活 {:.0}s（上游未给 final）— 按自然边界闭合送译",
                     unit_age
                 );
-            } else if unit_age >= MAX_UNIT_AGE_HARD_SECS {
+            } else if unit_age >= MAX_UNIT_AGE_HARD_SECS && !self.hard_fallback_attempted {
+                self.hard_fallback_attempted = true;
                 info!(
-                    "⏳ 流式管线活跃单元已存活 {:.0}s 且无可用断点 — 整段闭合送译",
+                    "⏳ 流式管线活跃单元已存活 {:.0}s — 单次闭合安全前缀并保留不完整尾词",
                     unit_age
                 );
-                self.commit_tail(app);
+                self.commit_active_unit(app);
             }
-        } else if self.last_text_growth.elapsed() > STALL_TIMEOUT && tail_units > 0 {
-            info!("⏰ 流式管线 30s 停滞超时 — 闭合活跃单元");
+        } else if self.last_text_growth.elapsed() > STALL_TIMEOUT
+            && tail_units > 0
+            && !self.stall_fallback_attempted
+        {
+            self.stall_fallback_attempted = true;
+            info!("⏰ 流式管线 30s 停滞超时 — 单次安全闭合活跃单元");
             self.commit_active_unit(app);
         }
 
@@ -463,13 +490,16 @@ impl FlowPipeline {
     /// 而且冻结的半句会被上游随后的修订冲掉重发（出现重复的 "? I"）。
     ///
     /// 现在：句末标点优先（≥MIN_SEGMENT_UNITS 才认，避免「Hi.」这种碎句），
-    /// 其次找第一个弱边界（空格/逗号，≥SOFT_COMMIT_UNITS 个单位）；只有整条尾巴都没有
-    /// 可用断点时才整段闭合（保时效）。未闭合的部分继续留在活跃单元，等真正的句末标点。
+    /// 其次找第一个弱边界（空格/逗号，≥SOFT_COMMIT_UNITS 个单位）；仍无断点时只在
+    /// 安全词界提交完整前缀。未闭合的尾词继续留在活跃单元，等后续文本或 finish()。
     fn commit_active_unit<R: Runtime>(&mut self, app: &AppHandle<R>) {
-        if !self.try_commit_at_boundary(app) {
-            // 整条尾巴里没有可用断点（一直没标点/空格）：只能整段闭合保时效
-            self.commit_tail(app);
+        if self.try_commit_at_boundary(app) {
+            return;
         }
+        // 录音尚未结束时不能调用 commit_tail：最后 token 可能仍是 "Hatha"。
+        // 有安全词界就只提交它左边的完整前缀，否则保留整条活跃尾巴，由后续文本
+        // 或 finish() 收束；草稿翻译不受影响，仍可持续刷新。
+        self.try_commit_at_safe_word_boundary(app);
     }
 
     /// 尝试把活跃尾巴**按自然边界**闭合一段（句末标点优先，其次弱边界）。
@@ -486,9 +516,6 @@ impl FlowPipeline {
         else {
             return false;
         };
-        if b >= tail.len() {
-            return false;
-        }
         let unit_text = tail[..b].trim().to_string();
         if text_length_units(&unit_text) < MIN_SEGMENT_UNITS {
             return false;
@@ -496,6 +523,52 @@ impl FlowPipeline {
         let absolute = self.tail_offset() + lead + b;
         self.committed = self.last_cumulative[..absolute].to_string();
         // 与 commit_tail 同理：committed 前进了，stable_len 不能落后（否则越界）
+        self.stable_len = self.stable_len.max(absolute);
+        self.close_unit(app, unit_text);
+        true
+    }
+
+    /// 最后兜底：英文在空白左边保留最右未完成词；无空格 CJK 以完整字符为安全边界。
+    fn try_commit_at_safe_word_boundary<R: Runtime>(&mut self, app: &AppHandle<R>) -> bool {
+        let raw_tail = self.tail().to_string();
+        let lead = raw_tail.len() - raw_tail.trim_start().len();
+        let tail = raw_tail.trim();
+        if tail.is_empty() {
+            return false;
+        }
+        let whitespace = tail
+            .char_indices()
+            .filter(|(_, c)| c.is_whitespace())
+            .map(|(index, _)| index)
+            .last();
+        let (boundary, complete_cjk_tail) = if let Some(boundary) = whitespace {
+            (boundary, false)
+        } else {
+            let Some(after_cjk) = tail
+                .char_indices()
+                .filter(|(_, c)| is_cjk(*c))
+                .map(|(index, c)| index + c.len_utf8())
+                .last()
+            else {
+                return false;
+            };
+            // 最后一个 CJK 字符本身已经完整，可连同其后纯标点一起提交；
+            // 若后面是拉丁/数字 token，则仍把该 token 留给未来修订。
+            let trailing = &tail[after_cjk..];
+            if trailing.chars().all(|c| !c.is_alphanumeric()) {
+                (tail.len(), true)
+            } else {
+                (after_cjk, false)
+            }
+        };
+        let unit_text = tail[..boundary].trim().to_string();
+        if text_length_units(&unit_text) < MIN_SEGMENT_UNITS
+            || (!complete_cjk_tail && tail[boundary..].trim().is_empty())
+        {
+            return false;
+        }
+        let absolute = self.tail_offset() + lead + boundary;
+        self.committed = self.last_cumulative[..absolute].to_string();
         self.stable_len = self.stable_len.max(absolute);
         self.close_unit(app, unit_text);
         true
@@ -515,8 +588,8 @@ impl FlowPipeline {
         // 走到 `&last_cumulative[..stable_len][committed.len()..]` 就 panic：
         //   "start byte index 93 is out of bounds for string of length 0"
         // 转写任务线程直接死掉 → 管线 consumer gone → 用户看到「识别到一半就再不
-        // 出字」。兜底闭合（停顿 / 12s 最长寿命 / 30s 停滞 / 收尾）都会走到这里，
-        // 所以这个修复对所有流式引擎都必要。
+        // 出字」。旧版所有兜底都会走到这里；2026-11-30 起录音中的兜底只提交安全
+        // 前缀，本函数仅供 finish() 收束最后尾巴，但 committed/stable_len 仍必须同步。
         self.committed = self.last_cumulative.clone();
         self.stable_len = self.last_cumulative.len();
         self.close_unit(app, tail);
@@ -532,8 +605,11 @@ impl FlowPipeline {
         self.last_draft_text.clear();
         self.last_emitted_tail.clear();
         self.unit_started_at = Instant::now();
+        self.hard_fallback_attempted = false;
         self.para_committed_units += text_length_units(&text);
         self.paragraph_has_content = true;
+        #[cfg(test)]
+        self.closed_units.push(text.clone());
 
         self.emit(app, &text, false);
         let context = self.translation_context();
@@ -642,11 +718,78 @@ fn is_lagging_upstream(committed: &str, cumulative: &str) -> bool {
 }
 
 /// 两个字符串的最长公共前缀字节长度（按字符对齐，truncate 不会切开 UTF-8 字符）。
-fn common_prefix_len(a: &str, b: &str) -> usize {    a.chars()
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.chars()
         .zip(b.chars())
         .take_while(|(x, y)| x == y)
         .map(|(x, _)| x.len_utf8())
         .sum()
+}
+
+fn is_abbreviation_period(text: &str, period_offset: usize) -> bool {
+    if text.as_bytes().get(period_offset) != Some(&b'.') {
+        return false;
+    }
+    let following = &text[period_offset + 1..];
+    let immediate_next = following.chars().next();
+    if text[..period_offset]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_digit())
+        && immediate_next.is_some_and(|c| c.is_ascii_digit())
+    {
+        return true; // 3.14 的小数点永远不是句末
+    }
+    let next_non_whitespace = following.chars().find(|c| !c.is_whitespace());
+    // 没有后续 token 时这是明确句末：Plan A. / U.S. / Dr. 都不能永久抑制闭合。
+    if next_non_whitespace.is_none() {
+        return false;
+    }
+    let prefix = &text[..period_offset];
+    let token = prefix
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_start_matches(|c: char| !c.is_alphanumeric());
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower == "no" {
+        return next_non_whitespace.is_some_and(|c| c.is_ascii_digit()); // No. 5；不是 "No. Next"
+    }
+    if lower.chars().count() == 1 && lower.chars().all(|c| c.is_ascii_alphabetic()) {
+        let previous = prefix
+            .split_whitespace()
+            .rev()
+            .nth(1)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // "Plan A. / Option A." 是方案编号句末，不是人名首字母；其它 H. 仍保守保护。
+        return !matches!(previous.as_str(), "plan" | "option");
+    }
+    if token.contains('.')
+        && token
+            .split('.')
+            .all(|part| part.chars().count() == 1 && part.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        return true; // 句中 U.S. / e.g. / i.e.；句末已在上方放行
+    }
+    matches!(
+        lower.as_str(),
+        "dr" | "mr"
+            | "mrs"
+            | "ms"
+            | "prof"
+            | "sr"
+            | "jr"
+            | "st"
+            | "vs"
+            | "etc"
+            | "approx"
+            | "dept"
+            | "fig"
+    )
 }
 
 /// Find the FIRST sentence boundary whose prefix has at least `min_units`
@@ -658,7 +801,7 @@ fn find_commit_boundary(text: &str, min_units: usize) -> Option<usize> {
     let mut units = 0usize;
     let mut in_word = false;
 
-    for (i, (_, c)) in char_indices.iter().enumerate() {
+    for (i, (byte_idx, c)) in char_indices.iter().enumerate() {
         if (*c as u32) >= 0x4E00 {
             units += 1;
             in_word = false;
@@ -671,6 +814,9 @@ fn find_commit_boundary(text: &str, min_units: usize) -> Option<usize> {
 
         let is_sentence_end = matches!(c, '。' | '！' | '？' | '.' | '!' | '?');
         if !is_sentence_end {
+            continue;
+        }
+        if *c == '.' && is_abbreviation_period(text, *byte_idx) {
             continue;
         }
         let next = char_indices.get(i + 1).map(|(_, c)| *c);
@@ -718,8 +864,8 @@ fn find_commit_boundary(text: &str, min_units: usize) -> Option<usize> {
 ///
 /// 而 qwen / deepgram 的 final 本身是完整句子（标点在段尾），没有这个问题。
 ///
-/// 所以对豆包：**提交前先在最后一个句末标点处切一刀**，把标点留在本段；
-/// 找不到标点才退回「整个稳定尾巴」，保住「按上游 final 及时提交、不等 12 秒」的收益。
+/// 兼容旧的 Doubao 语义边界调用：只能在最后一个句末标点处切一刀；找不到标点
+/// 就返回 None。当前远程适配已把 Doubao definite 仅作为稳定度推进，不进该分支。
 fn find_last_sentence_boundary(text: &str, min_units: usize) -> Option<usize> {
     let char_indices: Vec<(usize, char)> = text.char_indices().collect();
     let len = char_indices.len();
@@ -727,7 +873,7 @@ fn find_last_sentence_boundary(text: &str, min_units: usize) -> Option<usize> {
     let mut in_word = false;
     let mut last: Option<usize> = None;
 
-    for (i, (_, c)) in char_indices.iter().enumerate() {
+    for (i, (byte_idx, c)) in char_indices.iter().enumerate() {
         if (*c as u32) >= 0x4E00 {
             units += 1;
             in_word = false;
@@ -741,12 +887,18 @@ fn find_last_sentence_boundary(text: &str, min_units: usize) -> Option<usize> {
         if !matches!(c, '。' | '！' | '？' | '.' | '!' | '?') {
             continue;
         }
+        if *c == '.' && is_abbreviation_period(text, *byte_idx) {
+            continue;
+        }
         // 与 find_commit_boundary 相同的「不能切在小数点/缩写里」判据
         let boundary_ok = match char_indices.get(i + 1).map(|(_, c)| *c) {
             None => true,
             Some(n) => {
                 n.is_whitespace()
-                    || matches!(n, '"' | '\u{300D}' | '\u{FF09}' | '\u{3011}' | '」' | '）' | '】')
+                    || matches!(
+                        n,
+                        '"' | '\u{300D}' | '\u{FF09}' | '\u{3011}' | '」' | '）' | '】'
+                    )
                     || (n as u32) >= 0x4e00
             }
         };
@@ -890,7 +1042,11 @@ mod tests {
         // 用户实测：豆包 definite 提交到「怎么样」就断了，而「？」在下一条里
         let t = "上午，多地举行升国旗仪式，庆祝中华人民共和国成立77周年。过生日不仅有祖国母亲，还有广府大熊猫，国庆我们的记者王子清呢，就在蒙受庆生的现场，马上来连线他，子清，现场的气氛怎么样";
         let b = find_last_sentence_boundary(t, MIN_SEGMENT_UNITS).expect("应能找到句末标点");
-        assert!(t[..b].ends_with('。'), "切点应落在最后一个句号之后，实际: {:?}", &t[..b][t[..b].len().saturating_sub(12)..]);
+        assert!(
+            t[..b].ends_with('。'),
+            "切点应落在最后一个句号之后，实际: {:?}",
+            &t[..b][t[..b].len().saturating_sub(12)..]
+        );
         // 切点之后（未提交部分）不应包含标点
         assert!(!t[b..].contains('。'));
     }
@@ -898,7 +1054,10 @@ mod tests {
     /// 没有句末标点时返回 None（调用方会退回「整个稳定尾巴」，行为不变）。
     #[test]
     fn last_sentence_boundary_none_without_punct() {
-        assert_eq!(find_last_sentence_boundary("这是一段没有任何句末标点的文字", MIN_SEGMENT_UNITS), None);
+        assert_eq!(
+            find_last_sentence_boundary("这是一段没有任何句末标点的文字", MIN_SEGMENT_UNITS),
+            None
+        );
     }
 
     /// 太短（不足 min_units）不给切点，避免切出碎片。
@@ -947,7 +1106,7 @@ mod tests {
         let text = "你好，世界。hello world.";
         let (s, e) = stable_window(text, text.len(), 0).unwrap();
         let _ = &text[s..e]; // 不 panic 即可
-        // committed 已追平 stable：无新可闭合文本
+                             // committed 已追平 stable：无新可闭合文本
         assert_eq!(stable_window(text, text.len(), text.len()), None);
     }
 
@@ -968,7 +1127,7 @@ mod tests {
         let (s, e) = stable_window(revised, 21, 0).expect("应有可闭合窗口");
         assert_eq!((s, e), (0, 20));
         let _ = &revised[s..e]; // 修复前这一刀就是线上的 panic
-        // 起点同样可能来自上一版文本（修订分支保留 committed 不动）→ 也要对齐
+                                // 起点同样可能来自上一版文本（修订分支保留 committed 不动）→ 也要对齐
         let (s, e) = stable_window(revised, revised.len(), 21).unwrap();
         assert_eq!(s, 20);
         let _ = &revised[s..e];
@@ -1167,7 +1326,10 @@ mod tests {
     #[test]
     fn revision_inside_committed_is_not_treated_as_new_session() {
         // 豆包典型场景：committed=1000 字，上游把句中某处改词 → 公共前缀 900
-        assert!(!is_new_session_reset(1000, 1200, 900), "深公共前缀的修订不应回滚");
+        assert!(
+            !is_new_session_reset(1000, 1200, 900),
+            "深公共前缀的修订不应回滚"
+        );
         assert!(!is_new_session_reset(1000, 1001, 999), "末尾修订不应回滚");
         // 边界：公共前缀正好一半 → 仍按修订处理（保守，避免误重发）
         assert!(!is_new_session_reset(1000, 1200, 500));
@@ -1184,9 +1346,12 @@ mod tests {
         let committed = "so this is total fusion of life and work and all the things. Be in this movie I'm really glad that I'm that girl right there. Excuse me. Don't let her see it.";
         // 上游落后：更短、且（忽略大小写/标点后）是已定稿的前缀
         let lagging = "so this is total fusion of life and work and all the things，be in this movie i'm really glad that i'm that girl right there";
-        assert!(is_lagging_upstream(committed, lagging), "更短的前缀 = 上游落后");
+        assert!(
+            is_lagging_upstream(committed, lagging),
+            "更短的前缀 = 上游落后"
+        );
         assert!(!is_new_session_reset(committed.len(), lagging.len(), 30) || true); // 仅说明长度判据会误判
-        // 归一化后确实落在「长度更短」的误判区间（这条断言固化当时的 bug 条件）
+                                                                                    // 归一化后确实落在「长度更短」的误判区间（这条断言固化当时的 bug 条件）
         assert!(lagging.len() <= committed.len());
 
         // 真正的重连新会话：内容不同、不是前缀 → 必须回滚
@@ -1195,9 +1360,16 @@ mod tests {
         assert!(is_new_session_reset(committed.len(), fresh.len(), 3));
 
         // 上游已经追平/超过（更长，含同样内容）→ 也不是落后，但同样不该当新会话
-        let caught_up = format!("{} Excuse me. Don't let her see it. And then she said", committed);
+        let caught_up = format!(
+            "{} Excuse me. Don't let her see it. And then she said",
+            committed
+        );
         assert!(!is_lagging_upstream(committed, &caught_up));
-        assert!(!is_new_session_reset(committed.len(), caught_up.len(), committed.len()));
+        assert!(!is_new_session_reset(
+            committed.len(),
+            caught_up.len(),
+            committed.len()
+        ));
     }
 
     #[test]
@@ -1207,5 +1379,186 @@ mod tests {
         assert!(is_new_session_reset(1000, 1000, 999));
         // 文本更长但公共前缀极短（新会话说了别的内容）→ 也要回滚
         assert!(is_new_session_reset(1000, 1500, 20));
+    }
+
+    #[test]
+    fn doubao_dense_definite_advances_stability_without_fragmenting_units() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        for text in [
+            "This",
+            "This is",
+            "This is a",
+            "This is a tiny",
+            "This is a tiny tail",
+        ] {
+            flow.push_text(app.handle(), text, true, false);
+            assert_eq!(flow.stable_len, text.len());
+        }
+        assert!(flow.closed_units.is_empty(), "小 definite 不得连续冻成碎段");
+
+        let complete = "This is a tiny but complete sentence for testing.";
+        flow.push_text(app.handle(), complete, true, false);
+        assert_eq!(flow.closed_units, vec![complete.to_string()]);
+    }
+
+    #[test]
+    fn one_semantic_final_cannot_close_the_remainder_twice() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        let text = "First sentence here has enough words for closing. Second sentence tail also has enough words for closing";
+        flow.push_text(app.handle(), text, true, true);
+        assert_eq!(
+            flow.closed_units,
+            vec!["First sentence here has enough words for closing.".to_string()]
+        );
+        assert_eq!(
+            flow.tail().trim(),
+            "Second sentence tail also has enough words for closing",
+            "同一 final 不得在第二轮循环把余尾再次整体闭合"
+        );
+    }
+
+    #[test]
+    fn non_doubao_final_semantics_and_x_asr_stability_stay_distinct() {
+        let app = tauri::test::mock_app();
+        for text in [
+            "Deepgram endpointing may close this complete unit without punctuation",
+            "FunASR sentence end may close this complete unit without punctuation",
+            "Qwen completed final may close this complete unit without punctuation",
+        ] {
+            let mut flow = FlowPipeline::new();
+            flow.push_text(app.handle(), text, true, true);
+            assert_eq!(flow.closed_units, vec![text.to_string()], "{text}");
+        }
+        let mut x_asr = FlowPipeline::new();
+        let x_text = "X ASR stability advances but this is not an endpointing boundary";
+        x_asr.push_text(app.handle(), x_text, true, false);
+        assert!(x_asr.closed_units.is_empty());
+        assert_eq!(x_asr.stable_len, x_text.len());
+    }
+
+    #[test]
+    fn pause_flush_preserves_last_token_and_runs_only_once_per_silence() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        let text = "one two three four five six seven eight Dr. Smith 3.14 Hatha";
+        flow.push_text(app.handle(), text, false, false);
+        flow.note_audio(1.0, 0.2);
+        flow.note_audio(5.0, 0.0);
+        flow.tick(app.handle());
+        assert_eq!(
+            flow.closed_units,
+            vec!["one two three four five six seven eight Dr. Smith 3.14".to_string()]
+        );
+        assert_eq!(flow.tail().trim(), "Hatha");
+        flow.note_audio(5.5, 0.0);
+        flow.tick(app.handle());
+        assert_eq!(flow.closed_units.len(), 1, "同一段停顿不得每 500ms 再冲刷");
+
+        flow.finish(app.handle());
+        assert_eq!(flow.closed_units.last().map(String::as_str), Some("Hatha"));
+        assert_eq!(flow.committed, text, "停止必须收齐尾巴，不丢字");
+    }
+
+    #[test]
+    fn soft_and_hard_age_fallbacks_do_not_freeze_incomplete_tail() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        flow.push_text(
+            app.handle(),
+            "one two three four five six seven eight nine part",
+            false,
+            false,
+        );
+        flow.unit_started_at = Instant::now() - Duration::from_secs(12);
+        flow.tick(app.handle());
+        assert!(
+            flow.closed_units.is_empty(),
+            "12 秒无安全自然边界时不得硬切"
+        );
+
+        flow.unit_started_at = Instant::now() - Duration::from_secs(21);
+        flow.tick(app.handle());
+        assert_eq!(
+            flow.closed_units,
+            vec!["one two three four five six seven eight nine".to_string()]
+        );
+        assert_eq!(flow.tail().trim(), "part");
+    }
+
+    #[test]
+    fn stall_fallback_commits_safe_prefix_and_finish_commits_remainder() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        flow.push_text(
+            app.handle(),
+            "one two three four five six seven eight nine unfinished",
+            false,
+            false,
+        );
+        flow.last_text_growth = Instant::now() - STALL_TIMEOUT - Duration::from_secs(1);
+        flow.tick(app.handle());
+        assert_eq!(
+            flow.closed_units,
+            vec!["one two three four five six seven eight nine".to_string()]
+        );
+        assert_eq!(flow.tail().trim(), "unfinished");
+        flow.finish(app.handle());
+        assert_eq!(flow.closed_units.len(), 2);
+        assert_eq!(flow.closed_units[1], "unfinished");
+    }
+
+    #[test]
+    fn cjk_short_tail_closes_at_safe_character_boundary_without_waiting_for_finish() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        let text = "这是一段没有句末标点的中文尾巴";
+        flow.push_text(app.handle(), text, false, false);
+        flow.note_audio(1.0, 0.2);
+        flow.note_audio(5.0, 0.0);
+        flow.tick(app.handle());
+        assert_eq!(flow.closed_units, vec![text.to_string()], "4 秒停顿即可按 CJK 字符边界闭合");
+        assert!(flow.tail().is_empty());
+        flow.finish(app.handle());
+        assert_eq!(flow.closed_units, vec![text.to_string()], "finish 不得重复提交");
+    }
+
+    #[test]
+    fn hard_fallback_without_progress_is_attempted_once_until_new_text_arrives() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        let text = "one/two/three/four/five/six/seven/eight";
+        flow.push_text(app.handle(), text, false, false);
+        flow.unit_started_at = Instant::now() - Duration::from_secs(21);
+        flow.tick(app.handle());
+        assert!(flow.hard_fallback_attempted);
+        assert!(flow.closed_units.is_empty());
+        flow.tick(app.handle());
+        flow.tick(app.handle());
+        assert!(flow.closed_units.is_empty());
+        assert!(flow.hard_fallback_attempted, "无进展不得重新武装 hard fallback");
+        flow.push_text(app.handle(), text, false, false);
+        assert!(flow.hard_fallback_attempted, "相同文本不算新进展");
+        flow.push_text(app.handle(), &format!("{text}/now"), false, false);
+        assert!(!flow.hard_fallback_attempted, "新文本才允许重试");
+    }
+
+    #[test]
+    fn abbreviation_and_decimal_periods_use_narrow_context_rules() {
+        let dr = "one two three four five six seven Dr. Smith arrived.";
+        let b = find_commit_boundary(dr, 1).unwrap();
+        assert_eq!(dr[..b].trim(), dr, "Dr. 不得被当句末");
+        let decimal = "one two three four five six seven 3.14 remains together";
+        assert_eq!(find_commit_boundary(decimal, 1), None, "3.14 不得切开");
+        let no = "one two three four five six seven No. 5 remains together";
+        assert_eq!(find_commit_boundary(no, 1), None, "No. + 数字不是句末");
+        for sentence in ["This is Plan A.", "This is the U.S."] {
+            let b = find_commit_boundary(sentence, 1).unwrap();
+            assert_eq!(sentence[..b].trim(), sentence, "明确句末必须闭合: {sentence}");
+        }
+        let plan = "This is Plan A. Next sentence follows.";
+        let b = find_commit_boundary(plan, 1).unwrap();
+        assert_eq!(plan[..b].trim(), "This is Plan A.");
     }
 }

@@ -23,6 +23,7 @@ import { toast } from 'sonner'
 import { dispatchRemoteConfigChanged, onRemoteConfigChanged } from '@/lib/remoteConfigSync'
 import { ClaimCreditsButton } from '@/components/remote/ClaimCreditsButton'
 import { RemoteServerStatus } from '@/components/remote/RemoteServerStatus'
+import { RemoteServiceSwitch } from '@/components/remote/RemoteServiceSwitch'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -93,6 +94,7 @@ export function WelcomeDialog() {
   const [remoteIsDefault, setRemoteIsDefault] = useState(true)
   const [remoteKey, setRemoteKey] = useState('')
   const [remoteEnable, setRemoteEnable] = useState(false)
+  const [remoteToggleSaving, setRemoteToggleSaving] = useState(false)
   // 远程配置是否已加载（未加载时不渲染领取按钮，防闪现）
   const [remoteCfgLoaded, setRemoteCfgLoaded] = useState(false)
   // 「我已有授权码」折叠入口
@@ -335,6 +337,8 @@ export function WelcomeDialog() {
 
   // 启用开关变化立即生效
   const handleToggleRemoteEnable = async (next: boolean) => {
+    if (remoteToggleSaving) return
+    setRemoteToggleSaving(true)
     setRemoteEnable(next)
     try {
       await setRemoteEnabled(next)
@@ -342,6 +346,8 @@ export function WelcomeDialog() {
     } catch (e) {
       setRemoteEnable(!next)
       toast.error(t.onbRemoteSaveFailed.replace('{error}', String(e)))
+    } finally {
+      setRemoteToggleSaving(false)
     }
   }
 
@@ -609,15 +615,17 @@ export function WelcomeDialog() {
               <div className="text-sm font-medium">{t.onbRemoteTitle}</div>
               <p className="mt-0.5 text-xs text-muted-foreground">{t.onbRemoteDesc}</p>
               <div className="mt-3 flex flex-col gap-2.5">
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
+                <div>
+                  <RemoteServiceSwitch
                     checked={remoteEnable}
-                    onChange={(e) => void handleToggleRemoteEnable(e.target.checked)}
-                    className="h-4 w-4"
+                    onChange={(next) => void handleToggleRemoteEnable(next)}
+                    label={t.onbRemoteEnable}
+                    onLabel={t.comOn}
+                    offLabel={t.comOff}
+                    disabled={remoteToggleSaving}
                   />
-                  <span>{t.onbRemoteEnable}</span>
-                </label>
+                  <p className="mt-1.5 text-xs text-muted-foreground">{t.onbRemoteToggleHint}</p>
+                </div>
                 {/* 只读服务器状态行 + 三态测试按钮（首次展示自动测一次） */}
                 <RemoteServerStatus
                   serverUrl={remoteUrl}

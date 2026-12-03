@@ -39,6 +39,12 @@ struct SummaryStreamEvent {
     /// 反序列化时没有该字段也不报错（契约见 2026-09-27 前后端约定）。
     #[serde(default)]
     truncated: bool,
+    /// 仅 kind="error" 时有意义：机器可读的失败类别，前端据此决定是否提供
+    /// 「改用云端总结」入口（2026-10-17）：
+    ///   local_model_missing / local_engine_missing / local_engine_failed
+    /// 旧版前端忽略未知字段，行为不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 pub(crate) fn emit_event<R: Runtime>(
@@ -74,6 +80,27 @@ fn emit_event_full<R: Runtime>(
             kind: kind.to_string(),
             text,
             truncated,
+            code: None,
+        },
+    );
+}
+
+/// error 事件专用：附带机器可读 code。前端据此区分「本地引擎失败」等情况，
+/// 决定是否提供「改用云端总结」入口（必须用户主动点击，绝不自动切换）。
+pub(crate) fn emit_error<R: Runtime>(
+    app: &AppHandle<R>,
+    request_id: &str,
+    text: String,
+    code: &str,
+) {
+    let _ = app.emit(
+        "summary-stream",
+        SummaryStreamEvent {
+            request_id: request_id.to_string(),
+            kind: "error".to_string(),
+            text,
+            truncated: false,
+            code: Some(code.to_string()),
         },
     );
 }
@@ -601,6 +628,13 @@ pub async fn summary_generate<R: Runtime>(
     {
         return Err(format!("Unknown summary protocol: {}", config.protocol));
     }
+    // 远程服务总开关（2026-10-17）：走网关的总结必须开启总开关；
+    // 用户自己的 OpenAI/Anthropic 端点（自定义 API）不受影响。
+    if config.protocol == "gateway" && !crate::audio::transcription::remote_enabled() {
+        return Err(
+            "远程服务已关闭，请在用户中心 → 远程服务中开启后再使用云端总结。".to_string(),
+        );
+    }
     // 入口日志只记模型/协议与 prompt 长度，不打 prompt 正文与授权信息
     log::info!(
         "📝 远程总结开始 request_id={} 协议={} 模型={} prompt {} 字",
@@ -709,5 +743,30 @@ mod tests {
         let p = parse_sse_data("[DONE]", true).unwrap();
         assert!(matches!(p.action, SseAction::Stop));
         assert!(!p.truncated);
+    }
+
+    /// 2026-10-17：error 事件带机器可读 code（前端据此提供「改用云端总结」）；
+    /// 非 error 事件不出现该字段 —— 旧版前端反序列化不受影响。
+    #[test]
+    fn summary_event_code_field_is_backward_compatible() {
+        let err = SummaryStreamEvent {
+            request_id: "r1".to_string(),
+            kind: "error".to_string(),
+            text: "boom".to_string(),
+            truncated: false,
+            code: Some("local_engine_failed".to_string()),
+        };
+        let j = serde_json::to_value(&err).unwrap();
+        assert_eq!(j["code"], "local_engine_failed");
+
+        let done = SummaryStreamEvent {
+            request_id: "r1".to_string(),
+            kind: "done".to_string(),
+            text: "ok".to_string(),
+            truncated: false,
+            code: None,
+        };
+        let j = serde_json::to_value(&done).unwrap();
+        assert!(j.get("code").is_none(), "非 error 事件不应出现 code 字段");
     }
 }

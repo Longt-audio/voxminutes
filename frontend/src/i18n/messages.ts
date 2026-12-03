@@ -67,4 +67,15 @@ export const MESSAGES: Record<Language, Messages> = {
     ...ACCOUNT_MESSAGES.ja,
     ...TTS_MESSAGES.ja,
   },
+  'zh-Hant': {
+    ...CORE_MESSAGES['zh-Hant'],
+    ...RECORDER_MESSAGES['zh-Hant'],
+    ...HISTORY_MESSAGES['zh-Hant'],
+    ...SETTINGS_MESSAGES['zh-Hant'],
+    ...TRANSLATE_MESSAGES['zh-Hant'],
+    ...SUMMARY_MESSAGES['zh-Hant'],
+    ...ONBOARDING_MESSAGES['zh-Hant'],
+    ...ACCOUNT_MESSAGES['zh-Hant'],
+    ...TTS_MESSAGES['zh-Hant'],
+  },
 }

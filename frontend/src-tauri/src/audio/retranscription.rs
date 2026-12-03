@@ -568,6 +568,25 @@ pub(crate) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
         }
     }
 
+    let checkpoints = folder.join(".checkpoints");
+    let has_recovery_inputs = std::fs::read_dir(&checkpoints)
+        .map(|entries| {
+            entries.filter_map(|entry| entry.ok()).any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("audio_chunk_")
+                    && (name.ends_with(".mp4") || name.ends_with(".recovery.wav"))
+                    && !name.contains(".tmp.")
+            })
+        })
+        .unwrap_or(false);
+    if has_recovery_inputs {
+        return Err(anyhow!(
+            "Audio is recoverable but not completed; recover the preserved checkpoints before retranscription: {}",
+            folder.display()
+        ));
+    }
+
     Err(anyhow!("No audio file found in: {}", folder.display()))
 }
 
@@ -625,6 +644,13 @@ async fn run_retranscription<R: Runtime>(
             .as_deref()
             .map(|m| m.starts_with("qwen3-asr-remote"))
             .unwrap_or(false);
+    // 远程服务总开关（2026-10-17）：即使用户之前存了远程离线模型，关闭后也绝不
+    // 静默走网关 —— 明确报错让用户改选本地模型（与流式 ASR 的「回落本地」同一目的）。
+    if is_remote && !crate::audio::transcription::remote_enabled() {
+        return Err(anyhow!(
+            "远程识别服务已关闭（用户中心 → 远程服务），请改用本地模型后重试。"
+        ));
+    }
     let is_xasr = model
         .as_deref()
         .map(|m| m.starts_with("x-asr-"))
@@ -1943,6 +1969,19 @@ mod tests {
         let raw = std::fs::read_to_string(folder.join("metadata.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v.get("retranscribed_model").and_then(|m| m.as_str()), Some("MiMo-ASR"));
+    }
+
+    #[test]
+    fn recoverable_checkpoints_are_not_reported_as_plain_missing_audio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path();
+        std::fs::create_dir(folder.join(".checkpoints")).unwrap();
+        let recovery = folder.join(".checkpoints/audio_chunk_000.recovery.wav");
+        std::fs::write(&recovery, b"preserved").unwrap();
+        let error = find_audio_file(folder).unwrap_err().to_string();
+        assert!(error.contains("recoverable"), "{error}");
+        assert!(error.contains("recover the preserved checkpoints"), "{error}");
+        assert!(recovery.is_file());
     }
 
     /// 2026-09-22 用户实测回归：「离线识别进度条到 50% 左右突然结束」。

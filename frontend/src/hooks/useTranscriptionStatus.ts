@@ -3,6 +3,7 @@
 import { useEffect } from 'react'
 import { onTranscriptionStatus, onRecordingStarted, onRecordingStopped } from '@/services/ipc'
 import { useAppStore } from '@/state'
+import { recordDiagEvent } from '@/lib/frontendDiag'
 
 /**
  * 识别链路状态的**全局**同步（2026-09-29）。
@@ -30,12 +31,20 @@ export function useTranscriptionStatus() {
         onTranscriptionStatus((s) => {
           const { setAsrStopReason: set } = useAppStore.getState()
           if (s?.running) {
+            recordDiagEvent('asr_status', 'running')
             set(null)
             return
           }
-          const reason = s?.reason === 'credits' || s?.reason === 'config' || s?.reason === 'unavailable'
-            ? s.reason
-            : 'ended'
+          const r = s?.reason
+          const reason =
+            r === 'credits' ||
+            r === 'config' ||
+            r === 'unavailable' ||
+            r === 'reconnecting' ||
+            r === 'audio_stalled'
+              ? r
+              : 'ended'
+          recordDiagEvent('asr_status', reason)
           // 「正常结束」（录音停止）不提示——那时胶囊本来就消失了
           set(reason === 'ended' ? null : reason)
         }),

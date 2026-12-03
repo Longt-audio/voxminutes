@@ -78,6 +78,83 @@ fn should_keep_retrying(channel_closed: bool, ever_connected: bool, failed: u32)
     }
 }
 
+/// 远程连接循环的暂停/停止闸门。音频测试不走录音 manager，因此必须用
+/// pause_aware 显式区分；不能把「没有活动录音」一律当成停止。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordingGate {
+    Running,
+    Paused,
+    /// 运行中停止：保留正常停止的尾帧重连。
+    Stopping,
+    /// 暂停中停止：WS 已断时不得为尾巴重新建连。
+    PausedStopping,
+    /// 输入 channel 已关闭（含热切换的旧 provider）：只能收尾，不能恢复重连。
+    InputClosed,
+}
+
+fn gate_from_snapshot(
+    pause_aware: bool,
+    stop_in_progress: bool,
+    stop_was_paused: bool,
+    recording_active: bool,
+    lifecycle_state: Option<(bool, bool)>,
+) -> RecordingGate {
+    if !pause_aware {
+        return RecordingGate::Running;
+    }
+    if stop_in_progress || !recording_active || lifecycle_state.is_none() {
+        return if stop_was_paused {
+            RecordingGate::PausedStopping
+        } else {
+            RecordingGate::Stopping
+        };
+    }
+    match lifecycle_state {
+        Some((manager_active, paused)) if manager_active => {
+            if paused {
+                RecordingGate::Paused
+            } else {
+                RecordingGate::Running
+            }
+        }
+        // report_error 可直接停掉 manager，而命令层 IS_RECORDING 尚未清理；
+        // 这种非用户停止快照的 inactive 必须终止，不能走允许重连的 Stopping。
+        _ => RecordingGate::InputClosed,
+    }
+}
+
+fn continue_after_pause_wait(gate: RecordingGate) -> bool {
+    matches!(gate, RecordingGate::Running | RecordingGate::Stopping)
+}
+
+/// 输入已关闭（热切换旧 receiver / feed close）时，旧 provider 只能收尾：
+/// 不得再发起 connect、补发 pending 或消耗失败次数。运行中停止仍允许 TAIL_ATTEMPTS。
+/// 用 `is_closed()` 而不是 `try_recv()` 探测，避免为了看状态而取走音频块。
+fn input_closed_terminates_provider(
+    pause_aware: bool,
+    gate: RecordingGate,
+    receiver_closed: bool,
+) -> bool {
+    pause_aware && receiver_closed && gate != RecordingGate::Stopping
+}
+
+async fn recording_gate(pause_aware: bool) -> RecordingGate {
+    if !pause_aware {
+        return RecordingGate::Running;
+    }
+    let (stop_in_progress, stop_was_paused) =
+        crate::audio::recording_commands::stop_state_snapshot();
+    let recording_active = crate::audio::recording_commands::is_recording().await;
+    let lifecycle_state = crate::audio::recording_commands::recording_lifecycle_state();
+    gate_from_snapshot(
+        pause_aware,
+        stop_in_progress,
+        stop_was_paused,
+        recording_active,
+        lifecycle_state,
+    )
+}
+
 /// 第 N 次重试的退避时长（纯函数，便于单测）：超界封顶。
 fn backoff_ms(attempt: u32) -> u64 {
     BACKOFFS_MS[(attempt as usize).min(BACKOFFS_MS.len() - 1)]
@@ -94,6 +171,45 @@ fn watchdog_trip(idle: std::time::Duration) -> bool {
 //    的片段上游本来就不会产帧 —— 那条规则会把正常会话判死（实测奏国歌期间每 ~35s 重连一次，
 //    之后再也没出过字）。现在 up_ok=false 只记日志；真要重建上游会话，交给 socket 级硬故障
 //    （网关关连接 → 本客户端的重连逻辑）。
+
+/// 网关 error 帧的终结性判定（纯函数，便于单测；2026-10-16，C1 终结判定收敛 ②③）。
+///
+/// 语义：返回 (fatal_billing, fatal_config, fatal_param)，true = 该会话不再重连。
+///   · **优先结构化 code**（网关 2026-10-16 起在 error 帧带 code）：
+///     billing=积分不足 | config=鉴权/模型/配置类 | param=参数类（如 language 被拒）；
+///     其它非空 code（upstream/unknown/…）= 瞬时错误，明确**不**终结
+///     —— 这正是本次收敛要修掉的「上游瞬时错误文案恰好命中中文子串 → 永久不重连」。
+///   · **无 code（旧网关）**：回退旧的文案匹配，保证客户端新版 + 网关旧版行为不劣化；
+///     其中 `-realtime` 模型不再无条件终结（旧行为），只在文案明确指向参数问题时终结。
+fn classify_gateway_error(model_name: &str, code: &str, message: &str) -> (bool, bool, bool) {
+    match code {
+        "billing" => (true, false, false),
+        "config" => (false, true, false),
+        "param" => (false, false, true),
+        c if !c.is_empty() => {
+            log::debug!("网关错误 code={} 非终结类，保持重连", c);
+            (false, false, false)
+        }
+        _ => {
+            let legacy_billing = message.contains("积分不足");
+            const FATAL_MARKERS: [&str; 6] = [
+                "授权码无效",
+                "账号已停用",
+                "未知 ASR 模型",
+                "已下架",
+                "暂不可用",
+                "不是流式",
+            ];
+            let legacy_config = FATAL_MARKERS.iter().any(|k| message.contains(k));
+            // 百炼 realtime 上游的参数类错误（如 language='auto' 被拒）：同参数重连必然再失败。
+            // 收窄为「模型名 + 文案明确指向参数问题」两个条件同时满足。
+            let lower = message.to_ascii_lowercase();
+            let legacy_param = model_name.ends_with("-realtime")
+                && (lower.contains("language") || message.contains("参数"));
+            (legacy_billing, legacy_config, legacy_param)
+        }
+    }
+}
 
 /// http(s)://host[:port] → ws(s)://host[:port]（纯函数，便于单测）。
 /// https 必须映射成 wss —— 客户端 tokio-tungstenite 因此必须编入 TLS feature，
@@ -138,6 +254,7 @@ async fn open_streaming_ws(
     free: bool,
     session: &str,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    crate::audio::transcription::ensure_remote_enabled()?;
     let url = build_streaming_ws_url(base, model, language, free);
     let req = url
         .parse::<tokio_tungstenite::tungstenite::http::Uri>()
@@ -237,7 +354,8 @@ impl RemoteAsrStreamingProvider {
 
     /// 断线期间给用户可见提示：首次立即提示，之后每 OUTAGE_WARN_EVERY_SECS 一次（不刷屏）。
     /// 提示只带 code，文案交给前端 i18n（中/英/日/韩）。
-    fn warn_outage<R: Runtime>(        app: &AppHandle<R>,
+    fn warn_outage<R: Runtime>(
+        app: &AppHandle<R>,
         down_since: &mut Option<std::time::Instant>,
         last_warn: &mut Option<std::time::Instant>,
         err: &str,
@@ -252,9 +370,22 @@ impl RemoteAsrStreamingProvider {
         }
         *last_warn = Some(now);
         let secs = now.duration_since(started).as_secs();
-        warn!("远程流式 ASR 断线 {}s，仍在自动重连（录音未中断）：{}", secs, err);
+        warn!(
+            "远程流式 ASR 断线 {}s，仍在自动重连（录音未中断）：{}",
+            secs, err
+        );
+        if secs == 0 {
+            // 2026-10-16（P1-① 第 5 项）：断线开始即把常驻状态改成「重连中」——
+            // 旧实现只在重连成功时 emit(true)，断线期界面一直显示「实时转写中」，
+            // 0 字节风暴里用户完全无感。恢复由首条文本/音频恢复上行时收回。
+            Self::emit_status(app, false, "reconnecting");
+        }
         // 首次用 recAsrReconnecting，之后用 recAsrReconnectingLong（前端 i18n）
-        let code = if secs == 0 { "reconnecting" } else { "reconnecting_long" };
+        let code = if secs == 0 {
+            "reconnecting"
+        } else {
+            "reconnecting_long"
+        };
         let _ = app.emit(
             "transcription-warning",
             serde_json::json!({ "code": code, "message": "" }).to_string(),
@@ -295,6 +426,62 @@ impl RemoteAsrStreamingProvider {
         );
     }
 
+    /// 本地音频采集断流（连续零字节会话）时上报：停止重连 + 明确指引。
+    /// 与 emit_giveup（网络重连失败）区分：这里的问题在本地链路，重新开始录音即可恢复。
+    fn emit_audio_feed_dead<R: Runtime>(app: &AppHandle<R>) {
+        let _ = app.emit(
+            "transcription-error",
+            serde_json::json!({
+                "error": "remote_asr_audio_feed_dead",
+                "userMessage": "音频采集异常：识别已停止（录音文件仍在保存）。请停止录音后重新开始。",
+                "actionable": true
+            }),
+        );
+    }
+
+    /// 暂停且 WS 已断开时等待恢复/停止。暂停期间不新建连接、不累计失败；
+    /// receiver 中若还有暂停前已排队的块则放入有界 pending，恢复后只补发一次。
+    /// 返回 (下一状态, input_closed)，不通过 try_recv 窥探而意外取丢音频。
+    async fn wait_for_resume(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
+        pending: &mut std::collections::VecDeque<AudioChunk>,
+        pause_aware: bool,
+        max_chunks: usize,
+    ) -> (RecordingGate, bool) {
+        loop {
+            match recording_gate(pause_aware).await {
+                RecordingGate::Paused => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                        chunk = receiver.recv() => {
+                            match chunk {
+                                Some(chunk) => {
+                                    pending.push_back(chunk);
+                                    while pending.len() > max_chunks {
+                                        pending.pop_front();
+                                    }
+                                }
+                                // None 可能来自热切换，也可能来自快速 resume→stop 的 feed close。
+                                // 必须复核当前 gate：运行中停止保留 TAIL，暂停中停止直接收尾；
+                                // 热切换后即使已恢复 Running，旧 provider 也只能 InputClosed 退出。
+                                None => {
+                                    let gate = recording_gate(pause_aware).await;
+                                    return match gate {
+                                        RecordingGate::Stopping | RecordingGate::PausedStopping => {
+                                            (gate, true)
+                                        }
+                                        _ => (RecordingGate::InputClosed, true),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                other => return (other, false),
+            }
+        }
+    }
+
     /// 持续喂音频 + 收 partial，直到音频流结束。返回完整文本。
     /// 远端会话在录音中途被关闭（上游抖动/网关重启/跨境链路假死）时自动重连：
     /// 退避期间继续接收音频并缓冲（上限约 15 秒），重连成功后先补发缓冲再继续实时喂。
@@ -318,8 +505,9 @@ impl RemoteAsrStreamingProvider {
         // 而 qwen / deepgram 的 final 本身是完整句子（标点在段尾），**不需要**这个处理，
         // 且用户明确反馈「其他 asr 状态还可以」——所以严格按模型名收窄，不动其他上游。
         let cur_model = crate::audio::transcription::get_remote_asr_model();
-        flow.set_upstream_final_punct_shifted(cur_model.contains("doubao"));
-        if cur_model.contains("doubao") {
+        let doubao_stream = cur_model.contains("doubao");
+        flow.set_upstream_final_punct_shifted(doubao_stream);
+        if doubao_stream {
             log::info!("豆包流式：已启用「句末标点优先」切分（修正标点错位）");
         }
         let mut channel_closed = false;
@@ -327,6 +515,8 @@ impl RemoteAsrStreamingProvider {
         const MAX_PENDING_CHUNKS: usize = 25;
         // 本轮断线已失败次数（同时用作退避档位；健康会话后归零）
         let mut failed_attempts: u32 = 0;
+        // 连续「零字节会话」计数（本地采集断流守卫，2026-10-16，见重连路径注释）
+        let mut zero_byte_sessions: u32 = 0;
         // 本次录音是否成功连上过：区分「配置错了一直连不上」（有限重试后报错）
         // 与「用着用着断了」（一直重试到录音结束）
         let mut ever_connected = false;
@@ -338,8 +528,41 @@ impl RemoteAsrStreamingProvider {
         // "credits" 积分不足 | "config" 鉴权/配置/参数类终结错误
         // | "unavailable" 重连耗尽放弃 | "ended" 正常结束（录音停止）
         let mut stop_reason: &'static str = "ended";
+        // 音频测试也复用本 provider，但不经过录音 manager；只有真实录音才启用暂停/停止闸门。
+        let pause_aware = crate::audio::recording_commands::is_recording().await
+            || crate::audio::recording_commands::recording_pause_state().is_some();
 
         'session: loop {
+            // 暂停时禁止进入 connect；暂停等待期间不计失败、不发重连提示。
+            // 输入已关闭（热切换旧 receiver / feed close）时同样不得再 connect。
+            let gate = recording_gate(pause_aware).await;
+            if input_closed_terminates_provider(pause_aware, gate, receiver.is_closed()) {
+                break 'session;
+            }
+            match gate {
+                RecordingGate::Paused => {
+                    let (next, input_closed) = Self::wait_for_resume(
+                        &mut receiver,
+                        &mut pending,
+                        pause_aware,
+                        MAX_PENDING_CHUNKS,
+                    )
+                    .await;
+                    channel_closed |= input_closed;
+                    if continue_after_pause_wait(next) {
+                        if next == RecordingGate::Running {
+                            Self::emit_status(&app, false, "reconnecting");
+                        }
+                        down_since = Some(std::time::Instant::now());
+                        continue 'session;
+                    }
+                    break 'session;
+                }
+                RecordingGate::PausedStopping | RecordingGate::InputClosed => break 'session,
+                // 运行中停止仍走现有 TAIL_ATTEMPTS 收尾，不一刀切禁连。
+                RecordingGate::Stopping | RecordingGate::Running => {}
+            }
+
             let mut ws = match self.connect().await {
                 Ok(w) => {
                     ever_connected = true;
@@ -347,9 +570,43 @@ impl RemoteAsrStreamingProvider {
                 }
                 Err(e) => {
                     warn!("远程流式 ASR 连接失败: {}", e);
+                    if !crate::audio::transcription::remote_enabled() {
+                        stop_reason = "disabled";
+                        break 'session;
+                    }
+                    // connect 期间用户可能已暂停/停止；先处理状态，再计失败和提示。
+                    let gate = recording_gate(pause_aware).await;
+                    if input_closed_terminates_provider(pause_aware, gate, receiver.is_closed()) {
+                        break 'session;
+                    }
+                    match gate {
+                        RecordingGate::Paused => {
+                            let (next, input_closed) = Self::wait_for_resume(
+                                &mut receiver,
+                                &mut pending,
+                                pause_aware,
+                                MAX_PENDING_CHUNKS,
+                            )
+                            .await;
+                            channel_closed |= input_closed;
+                            if continue_after_pause_wait(next) {
+                                if next == RecordingGate::Running {
+                                    Self::emit_status(&app, false, "reconnecting");
+                                }
+                                down_since = Some(std::time::Instant::now());
+                                continue 'session;
+                            }
+                            break 'session;
+                        }
+                        RecordingGate::PausedStopping | RecordingGate::InputClosed => {
+                            break 'session
+                        }
+                        RecordingGate::Stopping | RecordingGate::Running => {}
+                    }
                     let failed_next = failed_attempts + 1;
                     if !should_keep_retrying(channel_closed, ever_connected, failed_next) {
                         Self::emit_giveup(&app, failed_next, ever_connected, channel_closed);
+                        stop_reason = "unavailable";
                         break 'session;
                     }
                     failed_attempts = failed_next;
@@ -369,11 +626,25 @@ impl RemoteAsrStreamingProvider {
                 }
             };
 
+            // connect 期间若在暂停中停止、manager 已 inactive，或输入已被热切换关闭，
+            // 立即关闭新 WS，不得进入 pending flush；运行中停止仍允许尾帧重连。
+            let gate = recording_gate(pause_aware).await;
+            if matches!(
+                gate,
+                RecordingGate::PausedStopping | RecordingGate::InputClosed
+            ) || input_closed_terminates_provider(pause_aware, gate, receiver.is_closed())
+            {
+                Self::close_ws(&mut ws).await;
+                break 'session;
+            }
+
             // 重连成功：先补发退避期缓冲的音频
             let mut flush_failed = false;
             while let Some(chunk) = pending.pop_front() {
                 let pcm = Self::to_pcm16_16k(&chunk.data, chunk.sample_rate);
                 if ws.send(WsMessage::Binary(pcm.into())).await.is_err() {
+                    // 发送失败的块必须放回队首，否则下一次重连会永久丢这一块。
+                    pending.push_front(chunk);
                     flush_failed = true;
                     break;
                 }
@@ -382,13 +653,48 @@ impl RemoteAsrStreamingProvider {
                 // 刚连上就发不出去：跟连接失败同等对待（否则会在
                 // connect→flush 失败之间无退避地打转），同样受重试策略约束
                 warn!("远程流式 ASR 补发缓冲音频失败，连接已断");
+                let gate = recording_gate(pause_aware).await;
+                if input_closed_terminates_provider(pause_aware, gate, receiver.is_closed()) {
+                    Self::close_ws(&mut ws).await;
+                    break 'session;
+                }
+                match gate {
+                    RecordingGate::Paused => {
+                        Self::close_ws(&mut ws).await;
+                        let (next, input_closed) = Self::wait_for_resume(
+                            &mut receiver,
+                            &mut pending,
+                            pause_aware,
+                            MAX_PENDING_CHUNKS,
+                        )
+                        .await;
+                        channel_closed |= input_closed;
+                        if continue_after_pause_wait(next) {
+                            down_since = Some(std::time::Instant::now());
+                            continue 'session;
+                        }
+                        break 'session;
+                    }
+                    RecordingGate::PausedStopping | RecordingGate::InputClosed => {
+                        Self::close_ws(&mut ws).await;
+                        break 'session;
+                    }
+                    RecordingGate::Stopping | RecordingGate::Running => {}
+                }
                 let failed_next = failed_attempts + 1;
                 if !should_keep_retrying(channel_closed, ever_connected, failed_next) {
                     Self::emit_giveup(&app, failed_next, ever_connected, channel_closed);
+                    stop_reason = "unavailable";
+                    Self::close_ws(&mut ws).await;
                     break 'session;
                 }
                 failed_attempts = failed_next;
-                Self::warn_outage(&app, &mut down_since, &mut last_outage_warn, "补发缓冲音频失败");
+                Self::warn_outage(
+                    &app,
+                    &mut down_since,
+                    &mut last_outage_warn,
+                    "补发缓冲音频失败",
+                );
                 let backoff = backoff_ms(failed_attempts - 1);
                 Self::close_ws(&mut ws).await;
                 if !Self::drain_during_backoff(
@@ -404,15 +710,22 @@ impl RemoteAsrStreamingProvider {
                 continue 'session;
             }
             // 会话真的起来了：清空断线状态（退避档位 + 提示节流）
+            let was_down = down_since.is_some();
             failed_attempts = 0;
             down_since = None;
             last_outage_warn = None;
-            // 识别链路回到运行态（重连成功也算恢复）：界面据此把「识别已停止」收回。
-            Self::emit_status(&app, true, "");
+            // 识别链路回到运行态：**全新会话**（本次录音第一次连上）直接收回；
+            // 断线后的重连则等「首条文本到达」或「音频恢复上行 ~2s」才收回
+            // （2026-10-16 P1-① 第 5 项：0 字节风暴里不许一直显示「实时转写中」）。
+            if !was_down {
+                Self::emit_status(&app, true, "");
+            }
 
             let mut end_sent = false;
             let mut final_wait = 0u32;
             let session_start = std::time::Instant::now();
+            // 零字节守卫要看整个会话的历史暂停状态，不能只看处理 close 当下是否已恢复。
+            let mut pause_seen = recording_gate(pause_aware).await == RecordingGate::Paused;
             let mut got_text = false;
             // ── 诊断埋点（2026-09-30 加）──────────────────────────────────────
             // 这条链路此前**收到文本时一行日志都不打**：用户报「卡顿」「没有译文」，
@@ -424,6 +737,10 @@ impl RemoteAsrStreamingProvider {
             let mut first_text_at: Option<std::time::Instant> = None;
             let mut last_text_at: Option<std::time::Instant> = None;
             let mut last_heartbeat = std::time::Instant::now();
+            // 「≥15s 无文本」的 WARN 每会话只打一次（收到文本后重新武装）
+            let mut no_text_warned = false;
+            // 断线恢复中：等首条文本到达或音频恢复上行（≈2s）才把常驻状态收回「运行中」。
+            let mut recovery_pending = was_down;
             // 读看门狗（2026-09-23 首版，2026-09-24 接入应用层心跳）：
             // 跨境链路曾出现「能发不能收」的下行假死 —— 网关照常收到音频、照常下发文本，
             // 客户端 30+ 秒收不到任何帧，字幕一路冻结到停止录音才爆发式出现。
@@ -457,16 +774,60 @@ impl RemoteAsrStreamingProvider {
                                 let pcm = Self::to_pcm16_16k(&chunk.data, chunk.sample_rate);
                                 let pcm_len = pcm.len();
                                 if ws.send(WsMessage::Binary(pcm.into())).await.is_err() {
-                                    warn!("远程流式 ASR 发送音频失败，连接已断");
-                                    channel_closed = true;
+                                    // 2026-10-16（C1 终结判定收敛 ①）：发送失败 = 链路断了，
+                                    // 不是「客户端输入流已结束」。旧代码置 channel_closed
+                                    // （语义 = 输入已结束、不必重连）→ 会话伪装正常结束退出、
+                                    // receiver 掉落 → consumer_gone 闩锁，本场剩余音频静默丢弃
+                                    // （10-13 那 43 秒转写丢失即此路径）。现在置 ws_died 走重连，
+                                    // 并把这块未发出的音频放进补发缓冲。
+                                    warn!("远程流式 ASR 发送音频失败，连接已断（将走重连）");
+                                    ws_died = true;
+                                    pending.push_back(chunk);
+                                    while pending.len() > MAX_PENDING_CHUNKS {
+                                        pending.pop_front();
+                                    }
+                                    break;
                                 } else {
                                     chunks_sent += 1;
+                                    if recovery_pending && chunks_sent >= 3 {
+                                        // 重连后音频已恢复上行（≈2s）：收回「重连中」常驻状态。
+                                        recovery_pending = false;
+                                        Self::emit_status(&app, true, "");
+                                    }
                                     if chunks_sent == 1 {
                                         info!("🎙️ 远程流式 ASR 开始上行音频（首块 {} 字节）", pcm_len);
                                     }
                                     // 心跳挂在发送侧：音频块持续到达，所以无需往 select 里加定时分支
-                                    // （不动 select 结构 = 不去碰那条已经调好的重连/看门狗逻辑）
-                                    if last_heartbeat.elapsed() >= std::time::Duration::from_secs(10) {
+                                    // （不动 select 结构 = 不去碰那条已经调好的重连/看门狗逻辑）。
+                                    // 2026-10-16（C6）：异常方向取消节流 —— 健康时 10s 一条省日志；
+                                    // 「≥15s 收不到文本」时降到 2s 一条，并跨门槛打一条 WARN。
+                                    // 旧规则 10s 固定节流让「链路什么时候开始坏的」不可判（10-13 排查教训）。
+                                    let since_text = last_text_at
+                                        .map(|t| t.elapsed())
+                                        .unwrap_or_else(|| session_start.elapsed());
+                                    if since_text >= std::time::Duration::from_secs(15) {
+                                        if !no_text_warned {
+                                            no_text_warned = true;
+                                            warn!(
+                                                "⚠️ 远程流式 ASR 上游已 {:.0}s 未返回文本（已发音频 {} 块，连接仍存活）",
+                                                since_text.as_secs_f32(),
+                                                chunks_sent
+                                            );
+                                        }
+                                        if last_heartbeat.elapsed()
+                                            >= std::time::Duration::from_secs(2)
+                                        {
+                                            last_heartbeat = std::time::Instant::now();
+                                            info!(
+                                                "💓 远程流式 ASR 心跳（无文本 {:.0}s）：已发音频 {} 块 / 已收文本 {} 条",
+                                                since_text.as_secs_f32(),
+                                                chunks_sent,
+                                                texts_received
+                                            );
+                                        }
+                                    } else if last_heartbeat.elapsed()
+                                        >= std::time::Duration::from_secs(10)
+                                    {
                                         last_heartbeat = std::time::Instant::now();
                                         info!(
                                             "💓 远程流式 ASR 心跳：已发音频 {} 块 / 已收文本 {} 条 / 距上次文本 {}",
@@ -512,6 +873,12 @@ impl RemoteAsrStreamingProvider {
                                                     );
                                                 }
                                                 last_text_at = Some(now);
+                                                no_text_warned = false;
+                                                if recovery_pending {
+                                                    // 首条文本到达：重连恢复确认，收回常驻状态。
+                                                    recovery_pending = false;
+                                                    Self::emit_status(&app, true, "");
+                                                }
                                                 // 只记长度不记正文（日志可能被用户上传，避免带出会议内容）
                                                 info!(
                                                     "📝 远程流式 ASR 收到 {}（t+{:.2}s，{} 字，本会话第 {} 条）",
@@ -520,36 +887,44 @@ impl RemoteAsrStreamingProvider {
                                                     text_len,
                                                     texts_received
                                                 );
-                                                // final = 上游定稿边界；管线只在稳定文本内闭合单元
-                                                // 远程流式：final 既是「定稿」也是「语义边界」——上游的 final 是按
-                                                // 静音 endpointing 切出来的，本来就该作为分段依据
-                                                flow.push_text(&app, payload, kind == "final", kind == "final");
+                                                // final = 上游定稿；是否同时是语义边界必须按 provider 区分。
+                                                // Deepgram endpointing、FunASR sentence_end、Qwen completed/final
+                                                // 继续作为语义边界；Doubao definite 只推进 stable_len。
+                                                flow.push_text(
+                                                    &app,
+                                                    payload,
+                                                    kind == "final",
+                                                    kind == "final" && !doubao_stream,
+                                                );
                                             }
                                             "error" => {
+                                                let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
                                                 let m = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                                                warn!("远程流式 ASR 网关错误: {}", m);
+                                                warn!("远程流式 ASR 网关错误: code={} message={}", code, m);
                                                 let _ = app.emit("transcription-warning", m.to_string());
-                                                // 积分不足是终结性错误：网关随后会关闭连接，不做无意义重连
-                                                if m.contains("积分不足") {
-                                                    fatal_billing = true;
+                                                // 终结判定收敛（2026-10-16，C1）：优先结构化 code，
+                                                // 无 code 回退旧文案匹配（客户端新版 + 网关旧版不劣化）。
+                                                // 旧实现在这里用 6 个中文子串 + `-realtime` 无条件终结，
+                                                // 上游瞬时错误的文案一旦命中子串就会「永久不重连」。
+                                                let (bill, cfg, param) =
+                                                    classify_gateway_error(&self.model_name, code, m);
+                                                if bill && !fatal_billing {
+                                                    warn!("远程流式 ASR 终结判定：积分不足（code=billing）");
                                                 }
-                                                // 配置类终结性错误（授权码/模型/鉴权）：重连必然再失败。
-                                                // 必须判出来，否则「录音期间一直重试」会变成无限重连风暴。
-                                                const FATAL_MARKERS: [&str; 6] = [
-                                                    "授权码无效",
-                                                    "账号已停用",
-                                                    "未知 ASR 模型",
-                                                    "已下架",
-                                                    "暂不可用",
-                                                    "不是流式",
-                                                ];
-                                                if FATAL_MARKERS.iter().any(|k| m.contains(k)) {
-                                                    fatal_config = true;
+                                                if cfg && !fatal_config {
+                                                    warn!("远程流式 ASR 终结判定：配置/鉴权类错误（code=config），不再重连");
                                                 }
-                                                // 百炼 realtime 的上游错误（如 language='auto' 被拒）：
-                                                // 重连带同样的参数必然再失败，直接终结会话并保留已识别文本。
-                                                if self.model_name.ends_with("-realtime") {
-                                                    fatal_param = true;
+                                                if param && !fatal_param {
+                                                    warn!("远程流式 ASR 终结判定：参数类错误（code=param），不再重连");
+                                                }
+                                                fatal_billing |= bill;
+                                                fatal_config |= cfg;
+                                                fatal_param |= param;
+                                                // 终结错误不等待对端 close；否则暂停无音频时可能永久卡住。
+                                                // 标记 ws_died 以沿用现有终止原因与 close 路径。
+                                                if bill || cfg || param {
+                                                    ws_died = true;
+                                                    break;
                                                 }
                                             }
                                             "warning" => {
@@ -559,10 +934,17 @@ impl RemoteAsrStreamingProvider {
                                                 let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
                                                 let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
                                                 warn!("远程流式 ASR 网关提示 code={} message={}", code, msg);
-                                                let _ = app.emit(
-                                                    "transcription-warning",
-                                                    serde_json::json!({ "code": code, "message": msg }).to_string(),
-                                                );
+                                                // 用户主动暂停时不推音频是预期行为，audio_stall 不应报成采集故障。
+                                                if code == "audio_stall"
+                                                    && crate::audio::recording_commands::is_recording_paused().await
+                                                {
+                                                    info!("暂停期间的预期 audio_stall，已抑制用户告警");
+                                                } else {
+                                                    let _ = app.emit(
+                                                        "transcription-warning",
+                                                        serde_json::json!({ "code": code, "message": msg }).to_string(),
+                                                    );
+                                                }
                                             }
                                             "hb" => {
                                                 // 应用层心跳：任何帧都已重置 last_msg_at；这里只看上游活性
@@ -607,6 +989,9 @@ impl RemoteAsrStreamingProvider {
                     }
                     // 管线周期检查：停顿冲刷翻译、停顿分段、停滞兜底（录音进行中每 500ms）
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)), if !channel_closed && !end_sent => {
+                        if crate::audio::recording_commands::is_recording_paused().await {
+                            pause_seen = true;
+                        }
                         flow.tick(&app);
                         // 读看门狗：>15s 无任何下行帧（网关 5s 应用层心跳 + 10s WS ping 都缺席，
                         // = 连丢 3 次心跳）或网关心跳连续报上游假死 → 判假死，断开走重连，
@@ -631,27 +1016,99 @@ impl RemoteAsrStreamingProvider {
                 }
             }
 
-            // 健康会话（出过字或存活超过 10s）→ 退避档位归零：新一轮断线从小退避重来
-            if got_text || session_start.elapsed().as_secs() >= 10 {
+            // 健康会话（出过字，或发过音频且存活超过 10s）→ 退避档位归零：新一轮断线从小退避重来。
+            // 2026-10-16（P1-① 放大器 1）：旧条件只看存活时长 —— 0 字节的「饿死会话」
+            // 活过 10s 也会把退避归零，退避永远停在 1s → ~25s 一次的重连风暴（10-12 实例）。
+            if got_text || (session_start.elapsed().as_secs() >= 10 && chunks_sent > 0) {
                 failed_attempts = 0;
+            }
+
+            // 终结原因与 ws_died 解耦：fatal 帧主动 break 时也必须保留 credits/config。
+            if fatal_billing {
+                stop_reason = "credits";
+            } else if fatal_config || fatal_param {
+                stop_reason = "config";
             }
 
             // 正常结束（录音停止、输入流关闭）或终结性错误：退出大循环
             if !ws_died || fatal_billing || fatal_param || fatal_config {
-                if ws_died && fatal_billing {
+                if fatal_billing {
                     warn!("远程流式 ASR 因积分不足终止，不重连");
                 }
-                if ws_died && fatal_param {
+                if fatal_param {
                     warn!("远程流式 ASR 因上游参数错误终止，不重连（重连必然再失败）");
                 }
-                if ws_died && fatal_config {
+                if fatal_config {
                     warn!("远程流式 ASR 因配置/鉴权类错误终止，不重连（重连必然再失败）");
                 }
-                if ws_died && fatal_billing {
-                    stop_reason = "credits";
-                } else if ws_died && (fatal_config || fatal_param) {
-                    stop_reason = "config";
+                Self::close_ws(&mut ws).await;
+                break 'session;
+            }
+
+            // 网关静音收尾/网络断开后若正在暂停：不计零字节、不提示重连、不消耗失败次数，
+            // 等恢复或停止；暂停中停止绝不为尾巴重新建连，运行中停止仍保留尾帧重连。
+            let gate = recording_gate(pause_aware).await;
+            if input_closed_terminates_provider(pause_aware, gate, receiver.is_closed()) {
+                Self::close_ws(&mut ws).await;
+                break 'session;
+            }
+            match gate {
+                RecordingGate::Paused => {
+                    Self::close_ws(&mut ws).await;
+                    let (next, input_closed) = Self::wait_for_resume(
+                        &mut receiver,
+                        &mut pending,
+                        pause_aware,
+                        MAX_PENDING_CHUNKS,
+                    )
+                    .await;
+                    channel_closed |= input_closed;
+                    if continue_after_pause_wait(next) {
+                        if next == RecordingGate::Running {
+                            Self::emit_status(&app, false, "reconnecting");
+                        }
+                        down_since = Some(std::time::Instant::now());
+                        continue 'session;
+                    }
+                    break 'session;
                 }
+                RecordingGate::PausedStopping | RecordingGate::InputClosed => {
+                    Self::close_ws(&mut ws).await;
+                    break 'session;
+                }
+                RecordingGate::Stopping | RecordingGate::Running => {}
+            }
+
+            // ── 零字节会话守卫（2026-10-16，P1-① 第 1 项的保守版）─────────────────
+            // 连续多个会话「一个音频块都没发出去、也没收到文本」且都活过 8 秒
+            // ⇒ 本地采集 → 转写 feed 断流（10-12 的形态：本地没帧、上游每 23s 收割一次、
+            // 无限重连且一字不出）。暂停期间本来就不产帧（recording_state 丢弃 chunk），
+            // 不计入；连接建立失败（没进会话）也不在此路径。
+            // 连续 3 次 → 停止重连 + 用户可见提示；录音文件本就照常落盘，不受影响。
+            const ZERO_BYTE_SESSION_SECS: u64 = 8;
+            const ZERO_BYTE_SESSION_LIMIT: u32 = 3;
+            if chunks_sent == 0
+                && !got_text
+                && session_start.elapsed().as_secs() >= ZERO_BYTE_SESSION_SECS
+                && !pause_seen
+                && !crate::audio::recording_commands::is_recording_paused().await
+            {
+                zero_byte_sessions += 1;
+                warn!(
+                    "远程流式 ASR 零字节会话（连续第 {} 个：本会话存活 {:.0}s 未发出任何音频块）——本地采集疑似断流",
+                    zero_byte_sessions,
+                    session_start.elapsed().as_secs_f32()
+                );
+            } else if chunks_sent > 0 || got_text {
+                zero_byte_sessions = 0;
+            }
+            if zero_byte_sessions >= ZERO_BYTE_SESSION_LIMIT {
+                warn!(
+                    "连续 {} 个零字节会话，判定本地音频采集断流：停止重连并提示用户（录音文件仍在保存）",
+                    zero_byte_sessions
+                );
+                Self::emit_audio_feed_dead(&app);
+                stop_reason = "audio_stalled";
                 Self::close_ws(&mut ws).await;
                 break 'session;
             }
@@ -773,6 +1230,8 @@ pub async fn probe_streaming_channel() -> Result<(), String> {
     const CACHE_TTL: Duration = Duration::from_secs(300);
     const TIMEOUT: Duration = Duration::from_secs(10);
 
+    // 必须先于缓存命中：关闭开关后，旧预检成功缓存不能放行新会话。
+    crate::audio::transcription::ensure_remote_enabled()?;
     let base = crate::audio::transcription::remote_api_base()
         .ok_or_else(|| "远程服务未配置（缺少服务器地址）".to_string())?;
     let model = crate::audio::transcription::get_remote_asr_model();
@@ -828,6 +1287,41 @@ pub async fn probe_streaming_channel() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn streaming_connect_and_probe_refuse_before_network_when_disabled() {
+        let _guard = crate::audio::transcription::engine::lock_remote_enabled_for_test();
+        crate::audio::transcription::set_remote_enabled(false);
+
+        let connect_result = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            open_streaming_ws(
+                "http://127.0.0.1:9/v1",
+                "unused",
+                "unused",
+                "",
+                false,
+                "test",
+            ),
+        )
+        .await
+        .expect("关闭闸门必须立即返回，不得等待建连");
+        let connect_error = match connect_result {
+            Err(error) => error,
+            Ok(_) => panic!("关闭后不得建立 WebSocket"),
+        };
+        assert!(connect_error.contains("远程服务已关闭"));
+
+        let probe_result = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            probe_streaming_channel(),
+        )
+        .await
+        .expect("关闭后的预检不得等待网络或旧缓存");
+        assert!(probe_result
+            .expect_err("关闭后预检必须拒绝")
+            .contains("远程服务已关闭"));
+    }
 
     #[test]
     fn ws_scheme_follows_http_scheme() {
@@ -931,5 +1425,142 @@ mod tests {
         assert!(watchdog_trip(Duration::from_secs(IDLE_TIMEOUT_SECS)));
         // 注意：up_ok=false **不再**参与判定（音乐/掌声会让上游长时间无帧，据此断会话会误杀）
         // —— 回归见 2026-09-24 晚「奏国歌后再无字幕」事故。
+    }
+
+    #[test]
+    fn recording_gate_distinguishes_pause_stop_and_audio_test() {
+        // 音频测试没有录音 manager，不得被误判为停止。
+        assert_eq!(
+            gate_from_snapshot(false, false, false, false, None),
+            RecordingGate::Running
+        );
+        assert_eq!(
+            gate_from_snapshot(true, false, false, true, Some((true, false))),
+            RecordingGate::Running
+        );
+        assert_eq!(
+            gate_from_snapshot(true, false, false, true, Some((true, true))),
+            RecordingGate::Paused
+        );
+        // 运行中停止保留尾帧重连；暂停中停止不新建连接。
+        assert_eq!(
+            gate_from_snapshot(true, true, false, true, Some((true, false))),
+            RecordingGate::Stopping
+        );
+        assert_eq!(
+            gate_from_snapshot(true, true, true, true, Some((true, true))),
+            RecordingGate::PausedStopping
+        );
+        // manager 已被 take、停止已完成的竞态仍由终态快照区分。
+        assert_eq!(
+            gate_from_snapshot(true, false, false, true, None),
+            RecordingGate::Stopping
+        );
+        assert_eq!(
+            gate_from_snapshot(true, false, true, true, None),
+            RecordingGate::PausedStopping
+        );
+        // report_error 直接停掉 manager 时，命令层仍 active 也只能终止，不能重连。
+        assert_eq!(
+            gate_from_snapshot(true, false, false, true, Some((false, false))),
+            RecordingGate::InputClosed
+        );
+        // 热切换旧 receiver 已关闭时只能收尾，绝不能回到暂停等待/恢复重连。
+        assert!(!continue_after_pause_wait(RecordingGate::InputClosed));
+        assert!(!continue_after_pause_wait(RecordingGate::PausedStopping));
+        assert!(continue_after_pause_wait(RecordingGate::Running));
+        assert!(continue_after_pause_wait(RecordingGate::Stopping));
+    }
+
+    #[test]
+    fn input_closed_stops_old_provider_but_keeps_running_stop_tail() {
+        // 热切换旧 receiver / feed close：running 或 paused 都只能收尾。
+        assert!(input_closed_terminates_provider(
+            true,
+            RecordingGate::Running,
+            true
+        ));
+        assert!(input_closed_terminates_provider(
+            true,
+            RecordingGate::Paused,
+            true
+        ));
+        // 运行中停止仍保留 TAIL_ATTEMPTS。
+        assert!(!input_closed_terminates_provider(
+            true,
+            RecordingGate::Stopping,
+            true
+        ));
+        // 输入没关闭时不得误终止。
+        assert!(!input_closed_terminates_provider(
+            true,
+            RecordingGate::Running,
+            false
+        ));
+        // 音频测试没有录音 manager，不套录音闸门。
+        assert!(!input_closed_terminates_provider(
+            false,
+            RecordingGate::Running,
+            true
+        ));
+    }
+
+    // ── 终结判定收敛（2026-10-16，C1）──────────────────────────────────────
+    #[test]
+    fn classify_error_prefers_structured_code() {
+        // 有新网关的 code：code 说了算，message 里有什么都不影响
+        assert_eq!(
+            classify_gateway_error("qwen-x-realtime", "billing", "暂不可用"),
+            (true, false, false)
+        );
+        assert_eq!(
+            classify_gateway_error("qwen-x-realtime", "config", "任意文案"),
+            (false, true, false)
+        );
+        assert_eq!(
+            classify_gateway_error("qwen-x-realtime", "param", "任意文案"),
+            (false, false, true)
+        );
+        // 非终结类 code（瞬时错误）：即使文案命中旧子串也必须保持重连
+        assert_eq!(
+            classify_gateway_error("qwen-x-realtime", "upstream", "该模型暂不可用（瞬时）"),
+            (false, false, false)
+        );
+        assert_eq!(
+            classify_gateway_error("doubao-streaming", "unknown", "已下架"),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    fn classify_error_falls_back_to_legacy_markers() {
+        // 旧网关（无 code）：保持旧行为，子串匹配仍然有效
+        assert_eq!(
+            classify_gateway_error("qwen3-asr-flash-realtime", "", "积分不足，请充值"),
+            (true, false, false)
+        );
+        assert_eq!(
+            classify_gateway_error("qwen3-asr-flash-realtime", "", "未知 ASR 模型"),
+            (false, true, false)
+        );
+        // -realtime 不再无条件终结：普通错误文案不触发 param
+        assert_eq!(
+            classify_gateway_error("qwen3-asr-flash-realtime", "", "上游识别任务失败"),
+            (false, false, false)
+        );
+        // -realtime + 参数类文案（language 被拒）才终结
+        assert_eq!(
+            classify_gateway_error(
+                "qwen3-asr-flash-realtime",
+                "",
+                "Language code 'auto' is not recognized"
+            ),
+            (false, false, true)
+        );
+        // 非 -realtime 模型：同样的文案不触发 param（维持旧行为）
+        assert_eq!(
+            classify_gateway_error("doubao-asr-streaming-2.0", "", "Language code 错误"),
+            (false, false, false)
+        );
     }
 }

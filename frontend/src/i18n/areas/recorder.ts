@@ -3,6 +3,18 @@ import type { Language } from '../languages'
 /** 录音页文案：控制面板、录音设置弹窗、录音 hooks 的提示语。 */
 export interface RecorderMessages {
   recStop: string
+  /** 停止收尾中的按钮文案（正在保存…，2026-10-16） */
+  recStopSaving: string
+  /** 停止 ≤15s 仍未结束时的兜底提示（仍在保存） */
+  recStopStillSaving: string
+  recStopTranslations: string
+  recStopFinalizing: string
+  /** 录音中双路电平持续全零提醒（2026-10-16，B4） */
+  recNoSoundDetected: string
+  /** 孤儿录音恢复提示（{n} 条，2026-10-16，A5） */
+  recOrphanRecovered: string
+  /** 录音错误 toast（{error} 占位，2026-10-16） */
+  recRecordingError: string
   recPreparing: string
   recStart: string
   recResume: string
@@ -84,11 +96,27 @@ export interface RecorderMessages {
   recTranslateCheck: string
   recCurrentDefault: string
   recSoundSettings: string
+  /** 录音设置弹窗：检测到另一台设备正在出声、但将要录制的不是它（{dev}/{sys}） */
+  recPlayingElsewhere: string
+  /** 一键改录正在出声的设备（{dev}） */
+  recUsePlayingDevice: string
+  /** 录音中连续静音提醒：标题（{n} 秒） */
+  recSilenceTitle: string
+  recSilenceBody: string
+  /** 静音提醒：声音在别的设备上播放（{dev}/{sys}） */
+  recSilencePlayingHint: string
+  recSilenceMicMuted: string
+  /** 静音提醒：麦克风开着却没有信号（{mic}） */
+  recSilenceMicNoSignal: string
+  recSilenceUnmute: string
+  recSilenceDismiss: string
   /** 新录音默认标题前缀：语言无关常量 'Rec'（与录音文件夹 Rec_ 前缀一致），
    *  生成形如 Rec_2026-09-28_15-22；只影响新录音，历史记录标题不变 */
   recDefaultTitle: string
   recSavedToHistory: string
   recSaveFailed: string
+  recAudioRecoverable: string
+  recAudioSaveError: string
   recDeviceSwitched: string
   recDeviceSwitchedDesc: string
   recNone: string
@@ -137,6 +165,11 @@ export interface RecorderMessages {
   recTestIdleHint: string
   /** 音频测试：播放结束自动停止后的小字提示（远程模型按时长计费） */
   recTestAutoStopped: string
+  /** 测试语言下拉标题（2026-10-16 测试语言化） */
+  recTestLangLabel: string
+  /** 参考文本标题与差异说明小字 */
+  recTestRefText: string
+  recTestRefDisclaimer: string
   /** 全局录音指示条：正在转录（任何页面可见） */
   recLiveTranscribing: string
   /** 全局录音指示条：点击回到实时转录页（tooltip） */
@@ -188,6 +221,8 @@ export interface RecorderMessages {
   recAsrStoppedCredits: string
   /** 识别已停止：鉴权/配置类错误 */
   recAsrStoppedConfig: string
+  /** 识别因本地采集断流停止（零字节会话守卫，2026-10-16） */
+  recAsrStoppedAudioStalled: string
 }
 
 /**
@@ -202,38 +237,56 @@ const ASR_WARN_EN = {
   reconnecting: 'Remote recognition disconnected — reconnecting…',
   reconnectingLong: 'Remote recognition has been offline for a while — still reconnecting (recording continues)…',
   upstreamStalled: 'The recognition service stopped responding — rebuilding the connection…',
+  consumerGone: 'Transcription stopped unexpectedly. Please stop and restart the recording; recognized text so far will be saved.',
 }
 const ASR_WARN_ZH = {
   reconnecting: '远程识别连接中断，正在自动重连…',
   reconnectingLong: '远程识别已断线较久，仍在自动重连（录音未中断）…',
   upstreamStalled: '识别服务长时间无响应，正在重建连接…',
+  consumerGone: '转写已中断（识别任务意外退出）。建议停止录音后重新开始；已识别的文字会在停止时保存。',
+}
+const ASR_WARN_ZH_HANT = {
+  reconnecting: '遠端識別連線中斷，正在自動重連…',
+  reconnectingLong: '遠端識別已斷線較久，仍在自動重連（錄音未中斷）…',
+  upstreamStalled: '識別服務長時間無響應，正在重建連線…',
+  consumerGone: '轉寫已中斷（識別任務意外退出）。建議停止錄音後重新開始；已識別的文字會在停止時儲存。',
 }
 const ASR_WARN_KO = {
   reconnecting: '원격 인식 연결이 끊겨 자동으로 다시 연결합니다…',
   reconnectingLong: '원격 인식이 끊긴 지 오래되었습니다. 계속 다시 연결하는 중입니다(녹음은 계속됩니다)…',
   upstreamStalled: '인식 서비스가 응답하지 않습니다. 연결을 다시 만드는 중입니다…',
+  consumerGone: '전사가 예기치 않게 중단되었습니다. 녹음을 중지하고 다시 시작하세요. 지금까지 인식된 텍스트는 저장됩니다.',
 }
 const ASR_WARN_JA = {
   reconnecting: 'リモート認識が切断されました。自動で再接続しています…',
   reconnectingLong: 'リモート認識が長時間切断されています。引き続き再接続中です（録音は継続）…',
   upstreamStalled: '認識サービスが応答していません。接続を再構築しています…',
+  consumerGone: '文字起こしが予期せず停止しました。録音を停止して再開してください。認識済みのテキストは保存されます。',
 }
 
 /** code → 文案；未知 code 回退后端给的 message（网关直接下发的中文错误等）。 */
 function asrWarningText(
   code: string,
   fallback: string,
-  m: { reconnecting: string; reconnectingLong: string; upstreamStalled: string },
+  m: { reconnecting: string; reconnectingLong: string; upstreamStalled: string; consumerGone: string },
 ): string {
   if (code === 'reconnecting') return m.reconnecting
   if (code === 'reconnecting_long') return m.reconnectingLong
   if (code === 'upstream_stalled') return m.upstreamStalled
+  if (code === 'consumer_gone') return m.consumerGone
   return fallback
 }
 
 export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
   en: {
     recStop: 'Stop Recording',
+    recStopSaving: 'Saving…',
+    recStopStillSaving: 'Still finishing up (transcripts/translations may need a moment). Please wait and do not close the app.',
+    recStopTranslations: 'Finishing translations — normal cleanup, not stalled…',
+    recStopFinalizing: 'Draining audio and validating the recording…',
+    recNoSoundDetected: 'No sound detected from the microphone or system audio for a while — check your device selection and system permissions, or the recording may be empty.',
+    recOrphanRecovered: 'Recovered {n} interrupted recording(s) — you can find them in History.',
+    recRecordingError: 'Recording error: {error}',
     recPreparing: 'Preparing…',
     recStart: 'Start Recording',
     recResume: 'Resume',
@@ -310,9 +363,23 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTranslateCheck: 'Real-time translation (show translation under each segment)',
     recCurrentDefault: 'Current system default: {mic} / {speaker}',
     recSoundSettings: 'Sound Settings',
+    recPlayingElsewhere:
+      'Sound is playing on "{dev}", but "{sys}" will be recorded — that sound will not be captured.',
+    recUsePlayingDevice: 'Record "{dev}"',
+    recSilenceTitle: 'No sound captured for {n}s',
+    recSilenceBody: 'Nothing can be transcribed until audio reaches the app.',
+    recSilencePlayingHint:
+      'Sound is playing on "{dev}", but "{sys}" is being recorded. Set "{dev}" as the default output device in Sound Settings (applies immediately), or pick it as System Audio next time.',
+    recSilenceMicMuted: 'The microphone is muted, so your own voice is not recorded either.',
+    recSilenceMicNoSignal:
+      'The microphone "{mic}" is getting no signal. If you have been speaking, it is not the mic you are using — set the right one as the default input in Sound Settings.',
+    recSilenceUnmute: 'Unmute mic',
+    recSilenceDismiss: 'Dismiss',
     recDefaultTitle: 'Rec',
     recSavedToHistory: 'Saved to history',
     recSaveFailed: 'Failed to save transcript',
+    recAudioRecoverable: 'Text saved to history. Audio did not finalize; recovery chunks were preserved in the recording folder.',
+    recAudioSaveError: 'Text was preserved, but recording save failed. Recovery data was retained where available.',
     recDeviceSwitched: 'Audio device switched',
     recDeviceSwitchedDesc: 'Microphone: {mic} / System audio: {sys}',
     recNone: 'None',
@@ -357,6 +424,9 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTestRetest: 'Retest',
     recTestIdleHint: 'Pick a model, then click "Start Test"',
     recTestAutoStopped: 'Playback finished; the test stopped automatically. Cloud models are billed by audio duration.',
+    recTestLangLabel: 'Test language',
+    recTestRefText: 'Reference text',
+    recTestRefDisclaimer: 'Punctuation, script variants and number formats may differ slightly — that is normal.',
     recLiveTranscribing: 'Transcribing live…',
     recBackToLive: 'Back to live transcription',
     recAsrReconnecting: ASR_WARN_EN.reconnecting,
@@ -369,7 +439,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrSwitchFailed: 'Failed to switch model: {error}',
     recAsrSwitchStreamingOnly: 'Only streaming models can be switched while recording. This model applies to the next recording.',
     recModelPickTips: '💡 Local models run offline for free and nothing is uploaded. Qwen is a multilingual all-rounder — the top pick for mixed Chinese-English meetings. Doubao has the strongest Chinese and dialect recognition. Deepgram is more accurate for English and Western languages but weaker in Chinese (streaming mode requires selecting the language manually).',
-    recTranslateModelLabel: 'Translation Model',
+    recTranslateModelLabel: 'Realtime Translation Model',
     recLangsExpand: 'More',
     recLangsCollapse: 'Less',
     recCreditEstimate: 'Balance {credits} credits · about {duration} of live recognition left',
@@ -381,9 +451,17 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrStopped: 'Recognition stopped (recording continues)',
     recAsrStoppedCredits: 'Recognition stopped — out of credits. Recording continues; use offline recognition later.',
     recAsrStoppedConfig: 'Recognition stopped — service unavailable. Recording continues.',
+    recAsrStoppedAudioStalled: 'Recognition stopped — audio capture problem. Stop and restart the recording; recognized text so far is kept.',
   },
   zh: {
     recStop: '停止录音',
+    recStopSaving: '保存中…',
+    recStopStillSaving: '仍在保存录音（转写收尾/补译可能需要一会儿）。请稍候，不要关闭应用。',
+    recStopTranslations: '正在完成翻译（正常收尾，并非卡死）…',
+    recStopFinalizing: '正在排空音频并验证录音…',
+    recNoSoundDetected: '麦克风与系统声音持续无声：请检查设备选择与系统权限，否则这场录音可能是空白的。',
+    recOrphanRecovered: '已恢复 {n} 条中断的录音，可在历史记录中查看。',
+    recRecordingError: '录音出现错误：{error}',
     recPreparing: '准备中…',
     recStart: '开始录音',
     recResume: '继续',
@@ -460,9 +538,23 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTranslateCheck: '实时翻译（每段下方显示译文）',
     recCurrentDefault: '当前系统默认：{mic} / {speaker}',
     recSoundSettings: '声音设置',
+    recPlayingElsewhere:
+      '检测到「{dev}」正在播放声音，但将要录制的是「{sys}」——这些声音不会被录到。',
+    recUsePlayingDevice: '改录「{dev}」',
+    recSilenceTitle: '已连续 {n} 秒没有录到声音',
+    recSilenceBody: '没有声音进入软件，识别不会有结果。',
+    recSilencePlayingHint:
+      '声音正在「{dev}」上播放，但当前录的是「{sys}」。可在「声音设置」里把「{dev}」设为默认输出设备（立即生效），或下次开始录音时把「系统音频」选为它。',
+    recSilenceMicMuted: '麦克风处于静音状态，你自己说的话也不会被录到。',
+    recSilenceMicNoSignal:
+      '麦克风「{mic}」没有收到任何信号。如果你一直在说话，说明它不是你正在用的麦克风——请在「声音设置」里把正确的麦克风设为默认输入设备。',
+    recSilenceUnmute: '打开麦克风',
+    recSilenceDismiss: '知道了',
     recDefaultTitle: 'Rec',
     recSavedToHistory: '已保存到历史记录',
     recSaveFailed: '保存转录记录失败',
+    recAudioRecoverable: '文本已保存到历史记录；音频尚未完成，恢复分片已保留在录音目录中。',
+    recAudioSaveError: '文本已保留，但录音保存失败；可用的恢复数据已保留。',
     recDeviceSwitched: '音频设备已切换',
     recDeviceSwitchedDesc: '麦克风: {mic} / 系统音频: {sys}',
     recNone: '无',
@@ -507,6 +599,9 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTestRetest: '重新测试',
     recTestIdleHint: '选好模型后点击「开始测试」',
     recTestAutoStopped: '播放结束，测试已自动停止。远程模型按音频时长计费。',
+    recTestLangLabel: '测试语言',
+    recTestRefText: '参考文本',
+    recTestRefDisclaimer: '标点、简繁、数字形式可能与参考略有差异，属正常现象。',
     recLiveTranscribing: '实时转写中…',
     recBackToLive: '回到实时转录页',
     recAsrReconnecting: ASR_WARN_ZH.reconnecting,
@@ -519,7 +614,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrSwitchFailed: '切换模型失败：{error}',
     recAsrSwitchStreamingOnly: '录音中仅支持切换流式模型；该模型将在下次录音生效。',
     recModelPickTips: '💡 本地模型离线免费、隐私不上传；Qwen（千问）多语言全能，中英混说会议首选；Doubao（豆包）中文与方言识别最强；Deepgram 英文及西方语言更准，但中文支持较弱（流式模式需手动指定语言）。',
-    recTranslateModelLabel: '翻译模型',
+    recTranslateModelLabel: '实时翻译模型',
     recLangsExpand: '展开',
     recLangsCollapse: '收起',
     recCreditEstimate: '余额 {credits} 积分 · 约可录 {duration}',
@@ -531,9 +626,191 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrStopped: '识别已停止（录音继续）',
     recAsrStoppedCredits: '识别已停止：积分不足。录音继续，可稍后用离线识别补齐。',
     recAsrStoppedConfig: '识别已停止：服务不可用。录音继续。',
+    recAsrStoppedAudioStalled: '识别已停止：音频采集异常。请停止录音后重新开始；已识别的文字会保留。',
+  },
+  'zh-Hant': {
+    recStop: '停止錄音',
+    recStopSaving: '儲存中…',
+    recStopStillSaving: '仍在儲存錄音（轉寫收尾/補譯可能需要一會兒）。請稍候，不要關閉應用。',
+    recStopTranslations: '正在完成翻譯（正常收尾，並非卡住）…',
+    recStopFinalizing: '正在排空音訊並驗證錄音…',
+    recNoSoundDetected: '麥克風與系統聲音持續無聲：請檢查裝置選擇與系統許可權，否則這場錄音可能是空白的。',
+    recOrphanRecovered: '已恢復 {n} 條中斷的錄音，可在歷史記錄中檢視。',
+    recRecordingError: '錄音出現錯誤：{error}',
+    recPreparing: '準備中…',
+    recStart: '開始錄音',
+    recResume: '繼續',
+    recPause: '暫停',
+    recMuted: '已靜音',
+    recMute: '靜音',
+    recTranslate: '翻譯',
+    recTranslating: '翻譯中',
+    recTranslateTitle: '即時翻譯：每段識別結果下方顯示譯文',
+    recSubtitle: '字幕',
+    recSubtitleTitle: '顯示桌面字幕懸浮窗',
+    recTargetLang: '目標語言',
+    recTranslateAuto: '自動互譯',
+    recTranslateToEn: '譯成英文',
+    recTranslateToZh: '譯成中文',
+    recTranslateEngine: '翻譯引擎',
+    recEngineOpus: 'OPUS-MT（快速）',
+    recEngineHymt2: 'Hy-MT2（高質量）',
+    recEngineRemote: '遠端',
+    recEngineCustomApi: '自定義 API',
+    recRecommended: '【推薦】',
+    recBadgeLocalFree: '離線免費',
+    recBadgeRemote: '線上遠端',
+    recBadgeStreaming: '流式',
+    recBadgeBatch: '非流式',
+    recStreamingHint: '流式：邊說邊出字；非流式：說完一句話後出字',
+    recLangSupport: '支援語言',
+    recRemoteModel: '遠端模型',
+    recRemoteModelDesc: '走遠端閘道器的高精度語音識別',
+    recRemoteModelSelect: '選擇遠端模型',
+    recRemoteNoModels: '後臺尚未上架可用的遠端模型',
+    recModelXAsr: 'X-ASR 流式（中英）',
+    recModelSenseVoice: 'SenseVoice 多語言',
+    recNoModel: '未選擇',
+    recLabelAsr: '語音識別：',
+    recLabelLangs: '語言：',
+    recLangsXAsr: '中文 / English',
+    recLangsSenseVoice: '中 / 英 / 日 / 韓 / 粵',
+    recLabelMic: '錄製：',
+    recLabelSpeaker: '播放：',
+    recNoDevice: '未檢測到',
+    recAudioDevices: '音訊裝置',
+    recOpenSoundTitle: '開啟 Windows 聲音設定（音訊裝置頁面）',
+    recSourceHint: '同時錄製系統播放和麥克風輸入的音訊',
+    recNoModelTitle: '尚未安裝語音識別模型',
+    recNoModelPre: '請先到',
+    recNoModelLink: '設定頁',
+    recNoModelPost: '下載模型（約 600MB–900MB），下載完成後即可開始錄音轉寫。',
+    recPaused: '已暫停',
+    recMicShort: '麥',
+    recSysShort: '系',
+    recMicLevelTitle: '麥克風電平（說話時應有波動；恆為空說明系統未送到聲音）',
+    recMicMutedHint: '麥克風預設靜音，只錄系統聲音；需要自己發言或錄製面對面會議時，點此開啟麥克風',
+    recMicMutedHintDismiss: '不再顯示',
+    recSysLevelTitle: '系統音訊電平（播放聲音時應有波動）',
+    recSetupTitle: '開始錄音前確認',
+    recSetupDesc: '選擇本次錄音使用的模型與音訊裝置。',
+    recAsrModel: '語音識別模型',
+    recXAsrDesc: '流式識別，中文 / English',
+    recSenseVoiceDesc: '多語言識別（中/英/日/韓/粵）',
+    recNotDownloaded: '未下載',
+    recMic: '麥克風',
+    recSystemDefault: '系統預設（自動跟隨）',
+    recSystemAudio: '系統音訊',
+    recRecogLang: '識別語言',
+    recLangAuto: '自動檢測',
+    recLangZh: '中文',
+    recLangEn: 'English',
+    recXAsrLangTitle: 'X-ASR 為中英雙語模型，無需選擇語言',
+    recLangSupported: '支援：{list}',
+    recLangAutoOnly: '該模型未提供語言列表，僅支援自動檢測。',
+    recLangResetByModel: '新模型不支援原先選擇的語言，已重置為自動檢測。',
+    recMuteOnStart: '開始錄音時麥克風靜音',
+    recTranslateCheck: '即時翻譯（每段下方顯示譯文）',
+    recCurrentDefault: '當前系統預設：{mic} / {speaker}',
+    recSoundSettings: '聲音設定',
+    recPlayingElsewhere:
+      '偵測到「{dev}」正在播放聲音，但將要錄製的是「{sys}」，可能錄不到會議聲音。',
+    recUsePlayingDevice: '改錄「{dev}」',
+    recSilenceTitle: '已連續 {n} 秒沒有錄到聲音',
+    recSilenceBody: '沒有聲音進入軟體，識別不會有結果。',
+    recSilencePlayingHint:
+      '聲音正在「{dev}」上播放，但目前錄的是「{sys}」。可開啟「聲音設定」調整預設輸出裝置，或下次錄音時改選「{dev}」。',
+    recSilenceMicMuted: '麥克風處於靜音狀態，你自己說的話也不會被錄到。',
+    recSilenceMicNoSignal: '麥克風「{mic}」沒有訊號，可能不是你正在使用的那個麥克風。',
+    recSilenceUnmute: '開啟麥克風',
+    recSilenceDismiss: '知道了',
+    recDefaultTitle: 'Rec',
+    recSavedToHistory: '已儲存到歷史記錄',
+    recSaveFailed: '儲存轉錄記錄失敗',
+    recAudioRecoverable: '文字已儲存到歷史記錄；音訊尚未完成，恢復分片已保留在錄音目錄中。',
+    recAudioSaveError: '文字已保留，但錄音儲存失敗；可用的恢復資料已保留。',
+    recDeviceSwitched: '音訊裝置已切換',
+    recDeviceSwitchedDesc: '麥克風: {mic} / 系統音訊: {sys}',
+    recNone: '無',
+    recDeviceDisconnected: '音訊裝置已斷開',
+    recWaitingForDevice: '正在等待裝置恢復，錄製不會中斷',
+    recStartFailed: '啟動錄音失敗',
+    recStopFailed: '停止錄音失敗',
+    recActionFailed: '操作失敗',
+    recRecognizing: '正在識別…',
+    recRecognizingHint: '說話稍作停頓，文字會顯示在這裡',
+    recAudioSelfTest: '語音模型測試',
+    recTestTitle: '語音模型測試',
+    recTestEntryHint: '播放示例音訊，測試音訊採集與識別是否正常',
+    recTabAsr: '語音識別模型',
+    recTabTranslate: '翻譯模型',
+    recTabAudio: '音訊通路',
+    recInfoToggle: '資訊展示',
+    recInfoRemoteLabel: '遠端服務',
+    recInfoRemoteOnline: '線上',
+    recInfoRemoteOffline: '離線',
+    recInfoRemoteDisabled: '未啟用',
+    recInfoTranslateOff: '關',
+    recTestDesc: '測試音訊將透過系統揚聲器播放並被系統音訊捕獲識別，也可以對著麥克風說話。',
+    recTestReplay: '重新播放',
+    recTestPlaying: '播放中',
+    recTestResultLabel: '識別結果',
+    recTestWaiting: '等待識別結果…',
+    recTestLoadingModel: '正在載入識別模型…',
+    recTestEnergy: '音訊能量',
+    recTestErrorTitle: '自檢無法開始',
+    recTestErrorHint: '請返回更換模型後再試。',
+    recTestClose: '完成',
+    recAsrGroupLocal: '本地模型',
+    recAsrGroupRemote: '遠端模型',
+    recRemoteBenefits: '推薦：識別更準、支援更多語言、免下載免配置；按使用量扣積分。',
+    recRemoteEnableGuide: '遠端模型未開啟。可在「使用者中心 → 遠端服務」開啟後使用（識別更準、語言更多）。',
+    recRemoteNoStreaming: '暫無可用的流式遠端模型',
+    recRemoteNoBatch: '暫無可用的非流式遠端模型',
+    recOfflineHint: '離線重識別只使用非流式模型：整段識別更準確。',
+    recTestModelLabel: '測試模型',
+    recTestStart: '開始測試',
+    recTestRetest: '重新測試',
+    recTestIdleHint: '選好模型後點選「開始測試」',
+    recTestAutoStopped: '播放結束，測試已自動停止。遠端模型按音訊時長計費。',
+    recTestLangLabel: '測試語言',
+    recTestRefText: '參考文字',
+    recTestRefDisclaimer: '標點、簡繁、數字形式可能與參考略有差異，屬正常現象。',
+    recLiveTranscribing: '即時轉寫中…',
+    recBackToLive: '回到即時轉錄頁',
+    recAsrReconnecting: ASR_WARN_ZH_HANT.reconnecting,
+    recAsrReconnectingLong: ASR_WARN_ZH_HANT.reconnectingLong,
+    recAsrUpstreamStalled: ASR_WARN_ZH_HANT.upstreamStalled,
+    recAsrWarningText: (code, fallback) => asrWarningText(code, fallback, ASR_WARN_ZH_HANT),
+    recAsrSwitchLabel: '語音識別模型',
+    recAsrSwitching: '切換中…',
+    recAsrSwitched: '已切換識別模型',
+    recAsrSwitchFailed: '切換模型失敗：{error}',
+    recAsrSwitchStreamingOnly: '錄音中僅支援切換流式模型；該模型將在下次錄音生效。',
+    recModelPickTips: '💡 本地模型離線免費、隱私不上傳；Qwen（千問）多語言全能，中英混說會議首選；Doubao（豆包）中文與方言識別最強；Deepgram 英文及西方語言更準，但中文支援較弱（流式模式需手動指定語言）。',
+    recTranslateModelLabel: '即時翻譯模型',
+    recLangsExpand: '展開',
+    recLangsCollapse: '收起',
+    recCreditEstimate: '餘額 {credits} 積分 · 約可錄 {duration}',
+    recCreditTooLow: '餘額不足，無法開始即時識別（至少需要 {min} 積分）。錄音不受影響，可稍後用離線識別補齊。',
+    recCreditEstimateHint: '按所選識別模型的單價估算；靜音同樣計費，即時翻譯與會議總結另計。',
+    recDurHourMin: '{h} 小時 {m} 分鐘',
+    recDurMin: '{m} 分鐘',
+    recDurSec: '{s} 秒',
+    recAsrStopped: '識別已停止（錄音繼續）',
+    recAsrStoppedCredits: '識別已停止：積分不足。錄音繼續，可稍後用離線識別補齊。',
+    recAsrStoppedConfig: '識別已停止：服務不可用。錄音繼續。',
+    recAsrStoppedAudioStalled: '識別已停止：音訊採集異常。請停止錄音後重新開始；已識別的文字會保留。',
   },
   ko: {
     recStop: '녹음 중지',
+    recStopSaving: '저장 중…',
+    recStopStillSaving: '아직 저장 중입니다(전사 마무리/재번역에 시간이 걸릴 수 있습니다). 잠시만 기다려 주세요. 앱을 닫지 마세요.',
+    recStopTranslations: '번역을 마무리하는 중입니다(정상 종료 작업이며 멈춘 것이 아닙니다)…',
+    recStopFinalizing: '오디오를 모두 기록하고 파일을 검증하는 중입니다…',
+    recNoSoundDetected: '마이크와 시스템 오디오가 계속 무음입니다. 장치 선택과 권한을 확인하세요. 그렇지 않으면 녹음이 비어 있을 수 있습니다.',
+    recOrphanRecovered: '중단된 녹음 {n}건을 복구했습니다. 기록에서 확인할 수 있습니다.',
+    recRecordingError: '녹음 오류: {error}',
     recPreparing: '준비 중…',
     recStart: '녹음 시작',
     recResume: '계속',
@@ -610,9 +887,23 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTranslateCheck: '실시간 번역(각 문장 아래에 번역 표시)',
     recCurrentDefault: '현재 시스템 기본값: {mic} / {speaker}',
     recSoundSettings: '소리 설정',
+    recPlayingElsewhere:
+      '"{dev}"에서 소리가 재생 중이지만 녹음 대상은 "{sys}"입니다. 이 소리는 녹음되지 않습니다.',
+    recUsePlayingDevice: '"{dev}" 녹음',
+    recSilenceTitle: '{n}초 동안 소리가 수집되지 않음',
+    recSilenceBody: '앱에 소리가 들어오지 않아 받아쓰기를 할 수 없습니다.',
+    recSilencePlayingHint:
+      '소리는 "{dev}"에서 재생 중이지만 현재 "{sys}"을(를) 녹음하고 있습니다. 소리 설정에서 "{dev}"을(를) 기본 출력 장치로 지정하거나(즉시 적용), 다음 녹음 시 시스템 오디오로 선택하세요.',
+    recSilenceMicMuted: '마이크가 음소거되어 있어 본인 목소리도 녹음되지 않습니다.',
+    recSilenceMicNoSignal:
+      '마이크 "{mic}"에 신호가 없습니다. 계속 말하고 있었다면 사용 중인 마이크가 아닙니다. 소리 설정에서 올바른 마이크를 기본 입력 장치로 지정하세요.',
+    recSilenceUnmute: '마이크 켜기',
+    recSilenceDismiss: '닫기',
     recDefaultTitle: 'Rec',
     recSavedToHistory: '기록에 저장했습니다',
     recSaveFailed: '받아쓰기 기록 저장에 실패했습니다',
+    recAudioRecoverable: '텍스트는 기록에 저장했습니다. 오디오는 완료되지 않았으며 복구 조각은 녹음 폴더에 보존했습니다.',
+    recAudioSaveError: '텍스트는 보존했지만 녹음 저장에 실패했습니다. 복구 가능한 데이터는 유지했습니다.',
     recDeviceSwitched: '오디오 기기가 전환되었습니다',
     recDeviceSwitchedDesc: '마이크: {mic} / 시스템 오디오: {sys}',
     recNone: '없음',
@@ -657,6 +948,9 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTestRetest: '다시 테스트',
     recTestIdleHint: '모델을 선택한 후 "테스트 시작"을 누르세요',
     recTestAutoStopped: '재생이 끝나 테스트가 자동으로 중지되었습니다. 원격 모델은 오디오 길이 기준으로 과금됩니다.',
+    recTestLangLabel: '테스트 언어',
+    recTestRefText: '참조 텍스트',
+    recTestRefDisclaimer: '문장부호·번체·숫자 형식의 차이는 정상입니다.',
     recLiveTranscribing: '실시간 전사 중…',
     recBackToLive: '실시간 전사 화면으로 돌아가기',
     recAsrReconnecting: ASR_WARN_KO.reconnecting,
@@ -669,7 +963,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrSwitchFailed: '모델 전환 실패: {error}',
     recAsrSwitchStreamingOnly: '녹음 중에는 스트리밍 모델만 전환할 수 있습니다. 이 모델은 다음 녹음에 적용됩니다.',
     recModelPickTips: '💡 로컬 모델은 오프라인 무료이며 음성이 업로드되지 않습니다. Qwen(첸원)은 다국어 만능으로 중·영 혼합 회의에 가장 적합하고, Doubao(더우바오)는 중국어와 방언 인식이 가장 뛰어나며, Deepgram은 영어 등 서양 언어에 더 정확하지만 중국어 지원은 약합니다(스트리밍 모드에서는 언어를 수동으로 지정해야 합니다).',
-    recTranslateModelLabel: '번역 모델',
+    recTranslateModelLabel: '실시간 번역 모델',
     recLangsExpand: '더 보기',
     recLangsCollapse: '접기',
     recCreditEstimate: '잔액 {credits} 크레딧 · 약 {duration} 실시간 인식 가능',
@@ -681,9 +975,17 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrStopped: '인식 중지됨(녹음은 계속)',
     recAsrStoppedCredits: '인식 중지: 크레딧 부족. 녹음은 계속되며 나중에 오프라인 인식을 사용할 수 있습니다.',
     recAsrStoppedConfig: '인식 중지: 서비스를 사용할 수 없습니다. 녹음은 계속됩니다.',
+    recAsrStoppedAudioStalled: '인식 중지: 오디오 캡처 이상. 녹음을 중지하고 다시 시작하세요. 지금까지 인식된 텍스트는 유지됩니다.',
   },
   ja: {
     recStop: '録音停止',
+    recStopSaving: '保存中…',
+    recStopStillSaving: '保存処理中です（文字起こしの締めくくりに少し時間がかかります）。アプリを閉じずにお待ちください。',
+    recStopTranslations: '翻訳を完了しています（正常な終了処理で、停止しているわけではありません）…',
+    recStopFinalizing: '音声をすべて書き込み、録音を検証しています…',
+    recNoSoundDetected: 'マイクとシステム音声がしばらく無音です。デバイス選択と権限をご確認ください。録音が空になる可能性があります。',
+    recOrphanRecovered: '中断された録音を{n}件復元しました。履歴で確認できます。',
+    recRecordingError: '録音エラー: {error}',
     recPreparing: '準備中…',
     recStart: '録音開始',
     recResume: '再開',
@@ -760,9 +1062,23 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTranslateCheck: 'リアルタイム翻訳（各セグメントの下に訳文を表示）',
     recCurrentDefault: '現在のシステムデフォルト：{mic} / {speaker}',
     recSoundSettings: 'サウンド設定',
+    recPlayingElsewhere:
+      '「{dev}」で音声が再生されていますが、録音対象は「{sys}」です。この音声は録音されません。',
+    recUsePlayingDevice: '「{dev}」を録音',
+    recSilenceTitle: '{n}秒間、音声が取り込まれていません',
+    recSilenceBody: 'アプリに音声が届いていないため、文字起こしできません。',
+    recSilencePlayingHint:
+      '音声は「{dev}」で再生されていますが、録音中なのは「{sys}」です。サウンド設定で「{dev}」を既定の出力デバイスにする（すぐに反映）か、次回の録音でシステム音声として選択してください。',
+    recSilenceMicMuted: 'マイクがミュートされているため、ご自身の声も録音されません。',
+    recSilenceMicNoSignal:
+      'マイク「{mic}」に信号がありません。話していたのであれば、使用中のマイクではありません。サウンド設定で正しいマイクを既定の入力デバイスにしてください。',
+    recSilenceUnmute: 'マイクをオン',
+    recSilenceDismiss: '閉じる',
     recDefaultTitle: 'Rec',
     recSavedToHistory: '履歴に保存しました',
     recSaveFailed: '文字起こしの保存に失敗しました',
+    recAudioRecoverable: 'テキストは履歴に保存しました。音声は未完成のため、復元用の断片を録音フォルダに保持しています。',
+    recAudioSaveError: 'テキストは保持しましたが、録音の保存に失敗しました。復元可能なデータは保持しています。',
     recDeviceSwitched: 'オーディオデバイスが切り替わりました',
     recDeviceSwitchedDesc: 'マイク: {mic} / システム音声: {sys}',
     recNone: 'なし',
@@ -807,6 +1123,9 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recTestRetest: '再テスト',
     recTestIdleHint: 'モデルを選んで「テスト開始」をクリック',
     recTestAutoStopped: '再生が終了し、テストは自動停止しました。リモートモデルは音声の長さで課金されます。',
+    recTestLangLabel: 'テスト言語',
+    recTestRefText: '参照テキスト',
+    recTestRefDisclaimer: '句読点・字体・数字表記が多少異なる場合がありますが、正常です。',
     recLiveTranscribing: 'リアルタイム文字起こし中…',
     recBackToLive: 'リアルタイム文字起こし画面へ戻る',
     recAsrReconnecting: ASR_WARN_JA.reconnecting,
@@ -819,7 +1138,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrSwitchFailed: 'モデルの切り替えに失敗：{error}',
     recAsrSwitchStreamingOnly: '録音中はストリーミングモデルのみ切り替え可能です。このモデルは次回の録音に適用されます。',
     recModelPickTips: '💡 ローカルモデルはオフライン無料で、音声はアップロードされません。Qwen（千問）は多言語オールラウンダーで中英混在の会議に最適、Doubao（豆包）は中国語・方言の認識が最強、Deepgramは英語など欧米言語は高精度ですが中国語対応は弱めです（ストリーミングモードでは言語の手動指定が必要）。',
-    recTranslateModelLabel: '翻訳モデル',
+    recTranslateModelLabel: 'リアルタイム翻訳モデル',
     recLangsExpand: 'すべて表示',
     recLangsCollapse: '折りたたむ',
     recCreditEstimate: '残高 {credits} クレジット · 約 {duration} 認識可能',
@@ -831,5 +1150,6 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrStopped: '認識が停止しました（録音は継続）',
     recAsrStoppedCredits: '認識が停止しました：クレジット不足。録音は継続され、後でオフライン認識を利用できます。',
     recAsrStoppedConfig: '認識が停止しました：サービス利用不可。録音は継続します。',
+    recAsrStoppedAudioStalled: '認識が停止しました：音声取得エラー。録音を停止して再開してください。認識済みのテキストは保持されます。',
   },
 }

@@ -7,6 +7,7 @@ import {
   onRecordingResumed,
   onRecordingStarted,
   onRecordingStopped,
+  onRecordingShutdownProgress,
 } from '@/services/ipc'
 import { useAppStore } from '@/state'
 
@@ -27,12 +28,25 @@ export function useRecordingStateSync() {
     let unlisteners: Array<() => void> = []
 
     const register = async () => {
-      const { setRecording, setPaused } = useAppStore.getState()
+      const { setRecording, setPaused, setProcessing, setShutdownProgress } = useAppStore.getState()
       const us = await Promise.all([
         onRecordingStarted(() => setRecording(true)),
-        onRecordingStopped(() => setRecording(false)),
+        onRecordingStopped(() => {
+          setRecording(false)
+          setProcessing(false)
+          setShutdownProgress(null)
+        }),
         onRecordingPaused(() => setPaused(true)),
         onRecordingResumed(() => setPaused(false)),
+        onRecordingShutdownProgress((progress) => {
+          if (progress.stage === 'complete' || progress.stage === 'recoverable' || progress.stage === 'error') {
+            setProcessing(false)
+            setShutdownProgress(null)
+          } else {
+            setProcessing(true)
+            setShutdownProgress(typeof progress.progress === 'number' ? progress.progress : null, progress.stage)
+          }
+        }),
       ])
       if (disposed) {
         us.forEach((u) => {
@@ -46,6 +60,7 @@ export function useRecordingStateSync() {
         const state = await getRecordingState()
         setRecording(!!state.is_recording)
         setPaused(!!state.is_paused)
+        setProcessing(!!state.is_stopping)
       } catch {}
     }
 

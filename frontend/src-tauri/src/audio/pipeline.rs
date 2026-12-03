@@ -157,6 +157,17 @@ impl AudioMixerRingBuffer {
 
         Some((mic_window, sys_window))
     }
+
+    /// 停止时保留不足 600ms 的尾窗；不补静音，避免人为延长录音时长。
+    fn extract_final_window(&mut self) -> Option<(Vec<f32>, Vec<f32>)> {
+        if self.mic_buffer.is_empty() && self.system_buffer.is_empty() {
+            return None;
+        }
+        Some((
+            self.mic_buffer.drain(..).collect(),
+            self.system_buffer.drain(..).collect(),
+        ))
+    }
 }
 
 /// Simple audio mixer without aggressive ducking
@@ -829,9 +840,13 @@ impl AudioCapture {
 /// 旧转写任务的 receiver 收 None 优雅收尾），管线本身完全不动。
 /// consumer_gone：当前转写任务意外退出（receiver 掉线）时置位，
 /// 之后不再重试发送，避免每个 chunk 刷一条 warn（曾两分钟刷 190+ 条）。
+/// on_consumer_gone：消费端**意外死亡**时的一次性上报（2026-10-16，C7）——
+/// 10-13 事故里「连接活着、消费端已死」持续 43 秒而用户完全无感。
+/// 由录音路径注入（见 recording_commands），音频测试等路径不注入 = 静默。
 pub struct TranscriptionFeed {
     sender: Option<mpsc::UnboundedSender<AudioChunk>>,
     consumer_gone: bool,
+    on_consumer_gone: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub type SharedTranscriptionFeed = Arc<std::sync::Mutex<TranscriptionFeed>>;
@@ -841,7 +856,16 @@ impl TranscriptionFeed {
         Arc::new(std::sync::Mutex::new(Self {
             sender: Some(sender),
             consumer_gone: false,
+            on_consumer_gone: None,
         }))
+    }
+
+    /// 注入「消费端意外死亡」回调（一次性：触发后即移除，避免重复提示）。
+    pub fn set_consumer_gone_callback(
+        feed: &SharedTranscriptionFeed,
+        cb: Box<dyn FnOnce() + Send>,
+    ) {
+        feed.lock().unwrap().on_consumer_gone = Some(cb);
     }
 
     /// 热切换：换入新 sender（旧 sender 在此释放 → 旧任务 receiver 收 None 收尾）。
@@ -875,7 +899,7 @@ pub struct AudioPipeline {
     ring_buffer: AudioMixerRingBuffer,
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
-    recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    recording_sender_for_mixed: Option<super::recording_saver::RecordingAudioSender>,
     // Diagnostic: periodic RMS logging of mixed audio feeding VAD
     last_mixed_rms_log: std::time::Instant,
     // Diagnostic: 音频处理积压（字幕落后语音）告警节流
@@ -990,6 +1014,13 @@ impl AudioPipeline {
                 e
             );
             g.consumer_gone = true;
+            // 消费端**意外**死亡（非 close()）→ 一次性上报（C7，2026-10-16）。
+            // 在锁外调用回调，避免持锁执行事件发送。
+            let cb = g.on_consumer_gone.take();
+            drop(g);
+            if let Some(cb) = cb {
+                cb();
+            }
             return false;
         }
         true
@@ -1240,7 +1271,9 @@ impl AudioPipeline {
                                     chunk_id: self.chunk_id_counter,
                                     device_type: DeviceType::Microphone, // Mixed audio
                                 };
-                                let _ = sender.send(recording_chunk);
+                                if let Err(e) = sender.send(recording_chunk).await {
+                                    error!("Recording audio writer rejected mixed PCM: {}", e);
+                                }
                             }
                         }
                     }
@@ -1255,6 +1288,26 @@ impl AudioPipeline {
                 Err(_) => {
                     // Timeout - just continue, VAD handles all segmentation
                     continue;
+                }
+            }
+        }
+
+        // 保存不足一个 600ms 混音窗口的尾音；它不属于任何完整 window，旧路径会直接遗失。
+        if let Some((mic_tail, system_tail)) = self.ring_buffer.extract_final_window() {
+            let mixed_tail = self.mixer.mix_window(&mic_tail, &system_tail);
+            if !mixed_tail.is_empty() {
+                info!("Writer drain: flushing final partial mixer window ({} samples)", mixed_tail.len());
+                if let Some(sender) = &self.recording_sender_for_mixed {
+                    let tail = AudioChunk {
+                        data: mixed_tail,
+                        sample_rate: self.sample_rate,
+                        timestamp: self.state.get_recording_duration().unwrap_or(0.0),
+                        chunk_id: self.chunk_id_counter,
+                        device_type: DeviceType::Microphone,
+                    };
+                    if let Err(e) = sender.send(tail).await {
+                        error!("Failed to save final partial mixer window: {}", e);
+                    }
                 }
             }
         }
@@ -1353,7 +1406,7 @@ impl AudioPipelineManager {
         transcription_feed: SharedTranscriptionFeed,
         target_chunk_duration_ms: u32,
         sample_rate: u32,
-        recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+        recording_sender: Option<super::recording_saver::RecordingAudioSender>,
         mic_device_name: String,
         mic_device_kind: super::device_detection::InputDeviceKind,
         system_device_name: String,
@@ -1474,5 +1527,23 @@ impl AudioPipelineManager {
 impl Default for AudioPipelineManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tail_flush_tests {
+    use super::*;
+
+    #[test]
+    fn partial_mixer_window_is_preserved_without_zero_padding() {
+        let mut ring = AudioMixerRingBuffer::new(48000);
+        ring.add_samples(DeviceType::Microphone, vec![0.5; 12000]);
+        ring.add_samples(DeviceType::System, vec![0.25; 8000]);
+        let (mic, system) = ring.extract_final_window().unwrap();
+        assert_eq!(mic.len(), 12000);
+        assert_eq!(system.len(), 8000);
+        assert!(mic.iter().all(|sample| *sample == 0.5));
+        assert!(system.iter().all(|sample| *sample == 0.25));
+        assert!(ring.extract_final_window().is_none());
     }
 }

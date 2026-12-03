@@ -137,6 +137,8 @@ docs/promotion/
 # Sidecar binaries (platform-specific, built locally / not committed)
 frontend/src-tauri/binaries/
 !frontend/src-tauri/example_audio.wav
+# 测试音频（2026-10-16 语言化）：example_audio_<lang>.wav 共 12 个，随安装包分发
+!frontend/src-tauri/example_audio_*.wav
 
 # tauri icon 生成的移动端图标（桌面应用不用）
 frontend/src-tauri/icons/android/

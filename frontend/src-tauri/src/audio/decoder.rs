@@ -3,11 +3,10 @@
 // formats Symphonia can't handle (MKV, WebM, WMA)
 
 use anyhow::{anyhow, Result};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -17,7 +16,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use super::audio_processing::{audio_to_mono, resample, resample_audio};
-use super::ffmpeg::find_ffmpeg_path;
+use super::ffmpeg::find_existing_ffmpeg_path;
 use crate::win_short_path::to_short_path_string;
 
 /// Extensions requiring ffmpeg pre-conversion (Symphonia lacks these demuxers/codecs)
@@ -331,10 +330,9 @@ fn convert_to_wav_with_ffmpeg(
     input_path: &Path,
     progress_callback: Option<&ProgressCallback>,
 ) -> Result<tempfile::TempPath> {
-    let ffmpeg_path = find_ffmpeg_path().ok_or_else(|| {
+    let ffmpeg_path = find_existing_ffmpeg_path().ok_or_else(|| {
         anyhow!(
-            "FFmpeg not found. FFmpeg is required to decode .{} files. \
-             It will be downloaded automatically on next launch, or install it manually.",
+            "FFmpeg not found locally. Install FFmpeg before decoding .{} files; no download is attempted during decoding.",
             input_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -368,55 +366,21 @@ fn convert_to_wav_with_ffmpeg(
 
     let input_str = to_short_path_string(input_path);
     let output_str = to_short_path_string(&temp_path);
-
-    let mut command = Command::new(&ffmpeg_path);
-    command
-        .args([
-            "-i",
-            &input_str,
-            "-vn", // Strip video tracks
-            "-acodec",
-            "pcm_s16le", // Output PCM WAV (Symphonia handles natively)
-            "-y",        // Overwrite without prompt
-            &output_str,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // Hide console window on Windows
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    debug!("FFmpeg conversion command: {:?}", command);
-
-    #[allow(clippy::zombie_processes)]
-    let child = command
-        .spawn()
-        .map_err(|e| anyhow!("Failed to spawn ffmpeg process: {}", e))?;
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow!("Failed to wait for ffmpeg process: {}", e))?;
-
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
-    debug!("FFmpeg stderr: {}", stderr_text);
-
-    if !output.status.success() {
-        error!(
-            "FFmpeg conversion failed (exit code: {}): {}",
-            output.status, stderr_text
-        );
-        return Err(anyhow!(
-            "FFmpeg conversion failed with exit code: {}. \
-             The file may be corrupted or in an unsupported format.",
-            output.status
-        ));
-    }
+    let args = [
+        "-nostdin", "-v", "error", "-xerror", "-i", &input_str, "-vn", "-acodec",
+        "pcm_s16le", "-y", &output_str,
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect::<Vec<_>>();
+    super::encode::run_ffmpeg_bounded_blocking(
+        &ffmpeg_path,
+        &args,
+        None,
+        super::encode::VALIDATE_TIMEOUT,
+        "audio format conversion",
+    )
+    .map_err(|e| anyhow!("FFmpeg conversion failed: {e}"))?;
 
     // Verify output file exists and has content
     let output_meta = std::fs::metadata(&temp_path)

@@ -12,6 +12,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
@@ -72,6 +73,10 @@ struct HelperProcess {
     /// Rolling tail of the helper's stderr (drained on a background thread),
     /// appended to error messages for post-mortem context.
     stderr_tail: Arc<Mutex<String>>,
+    /// stderr 抽干线程是否已结束。进程刚退出时管道里可能还有没搬进 tail 的日志，
+    /// 取快照前最多等一小段时间，避免「崩溃原因恰好丢在最后几行」的竞态
+    /// （2026-10-17 用户本地总结崩溃排查：9 次失败只留下启动横幅）。
+    stderr_done: Arc<AtomicBool>,
 }
 
 impl HelperProcess {
@@ -80,10 +85,41 @@ impl HelperProcess {
     }
 
     fn stderr_tail(&self) -> String {
+        // 只在错误路径调用：等 stderr 抽干线程读完管道（最多 250ms）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while !self.stderr_done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         self.stderr_tail
             .lock()
             .map(|s| s.clone())
             .unwrap_or_default()
+    }
+
+    /// 子进程退出状态（供错误文案与日志）：同时给出十进制与十六进制 ——
+    /// Windows 异常终止（如 0xC0000005 访问冲突、0xC000001D 非法指令）一眼可辨。
+    fn exit_status_desc(&mut self) -> String {
+        // 2026-10-17：stdout EOF 与进程真正退出之间可能有毫秒级延迟，旧实现立即
+        // try_wait 常拿到 "still-running"，把「空闲超时/崩溃退出」显示成一个看不懂的
+        // 状态。这里最多等 1.5s 再判定（正常退出几乎立即返回）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    return match status.code() {
+                        Some(code) => format!("exit={} (0x{:08X})", code, code as u32),
+                        None => format!("exit={:?}", status),
+                    };
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        return "exit=still-running".to_string();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return format!("exit=unknown({})", e),
+            }
+        }
     }
 }
 
@@ -202,12 +238,25 @@ fn spawn_helper(exe: &Path) -> Result<HelperProcess, String> {
     // Drain stderr on a background thread so a chatty helper can never
     // deadlock on a full pipe; keep a bounded tail for error messages.
     let stderr_tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let stderr_done = Arc::new(AtomicBool::new(false));
     if let Some(stderr) = stderr {
         let tail = stderr_tail.clone();
+        let done = stderr_done.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines() {
                 let Ok(line) = line else { break };
+                // 关键引擎事件转写进应用日志（2026-10-18）：只保留少量标记行，
+                // 避免 llama.cpp 的几百行加载日志淹没用户日志。这样下次总结
+                // 失败时能直接看到 helper 版本、模型加载完成、token 数和上下文裁剪。
+                let key_event = line.contains("llama-helper starting")
+                    || line.contains("Model loaded successfully")
+                    || line.contains("Tokenized prompt")
+                    || line.contains("输出预算受限")
+                    || line.to_ascii_lowercase().contains("error");
+                if key_event {
+                    log::info!("🦙 helper: {}", line);
+                }
                 if let Ok(mut buf) = tail.lock() {
                     const MAX_TAIL: usize = 4000;
                     buf.push_str(&line);
@@ -221,14 +270,23 @@ fn spawn_helper(exe: &Path) -> Result<HelperProcess, String> {
                     }
                 }
             }
+            done.store(true, Ordering::SeqCst);
         });
+    } else {
+        stderr_done.store(true, Ordering::SeqCst);
     }
+    log::info!(
+        "🦙 llama-helper 已启动 pid={} exe={}",
+        child.id(),
+        exe.display()
+    );
 
     Ok(HelperProcess {
         child,
         stdin,
         stdout: BufReader::new(stdout),
         stderr_tail,
+        stderr_done,
     })
 }
 
@@ -248,7 +306,7 @@ pub(crate) fn kill_helper() {
     }
 }
 
-/// 后台监视 sidecar 进程：sidecar 闲置超时（LLAMA_IDLE_TIMEOUT，默认 60s）会
+/// 后台监视 sidecar 进程：sidecar 闲置超时（LLAMA_IDLE_TIMEOUT，默认 180s）会
 /// 自行退出释放模型，此时向前端发 model-loading unloaded 事件（reason="idle"）。
 /// 槽位被清空（kill_helper / 生成错误重置）时静默退出——那两条路径各自已发事件。
 fn spawn_exit_watcher() {
@@ -267,11 +325,18 @@ fn spawn_exit_watcher() {
             continue;
         }
         // sidecar 自行退出（闲置超时 / 崩溃）：回收并通知前端
+        let status = helper.exit_status_desc();
         let _ = guard.take();
         if let Ok(mut last) = LAST_HELPER_MODEL.lock() {
             if let Some(model) = last.take() {
-                log::info!("llama-helper 已退出，模型 {} 随进程卸载", model);
+                log::info!(
+                    "llama-helper 已退出 status={}，模型 {} 随进程卸载",
+                    status,
+                    model
+                );
                 emit_model_unloaded(&model, "idle");
+            } else {
+                log::info!("llama-helper 已退出 status={}（无驻留模型）", status);
             }
         }
         break;
@@ -442,7 +507,14 @@ pub(crate) fn blocking_generate(
                     .read_line(&mut line)
                     .map_err(|e| format!("读取本地推理引擎输出失败: {}", e))?;
                 if n == 0 {
-                    return Err(format!("本地推理引擎意外退出。{}", helper.stderr_tail()));
+                    let status = helper.exit_status_desc();
+                    let tail = helper.stderr_tail();
+                    log::warn!(
+                        "🦙 llama-helper 生成中退出 status={} stderr_tail={}",
+                        status,
+                        tail.trim().replace('\n', " | ")
+                    );
+                    return Err(format!("本地推理引擎意外退出（{}）。{}", status, tail));
                 }
                 match parse_helper_response(&line)? {
                     HelperLine::Token(text) => {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::mpsc;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
 /// 增量写盘合并窗口（2026-09-29）。
 ///
@@ -147,6 +147,7 @@ fn write_transcripts_json_snapshot(folder: &Path, segments: &[TranscriptSegment]
 }
 
 use super::audio_processing::create_meeting_folder;
+use super::encode::{abort_and_join_bounded, BoundedJoinOutcome};
 use super::incremental_saver::IncrementalAudioSaver;
 use super::recording_state::AudioChunk;
 
@@ -188,15 +189,62 @@ pub struct DeviceInfo {
     pub system_audio: Option<String>,
 }
 
+const AUDIO_WRITER_QUEUE_CAPACITY: usize = 32;
+
+enum AudioWriterCommand {
+    Chunk(AudioChunk),
+    Finish(tokio::sync::oneshot::Sender<Result<Option<PathBuf>, String>>),
+}
+
+/// 有界 PCM 写入口。队列满时 pipeline 等待背压，不得静默丢音频或无限占内存。
+#[derive(Clone)]
+pub struct RecordingAudioSender {
+    inner: mpsc::Sender<AudioWriterCommand>,
+}
+
+impl RecordingAudioSender {
+    pub async fn send(&self, chunk: AudioChunk) -> Result<(), String> {
+        self.inner
+            .send(AudioWriterCommand::Chunk(chunk))
+            .await
+            .map_err(|_| "Audio writer is closed; PCM was not accepted".to_string())
+    }
+
+    async fn finish(
+        self,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<Option<PathBuf>, String>>, String> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.inner
+            .send(AudioWriterCommand::Finish(reply))
+            .await
+            .map_err(|_| "Audio writer closed before Finish".to_string())?;
+        Ok(receiver)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordingSaveOutcome {
+    pub audio_path: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+}
+
 /// New recording saver using incremental saving strategy
 pub struct RecordingSaver {
-    incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
+    audio_sender: Option<RecordingAudioSender>,
+    audio_writer: Option<tokio::task::JoinHandle<Result<Option<PathBuf>, String>>>,
+    /// 与 writer task 共享，writer 结束后仍能回收嵌套 checkpoint encoder。
+    incremental_saver: Option<Arc<tokio::sync::Mutex<IncrementalAudioSaver>>>,
+    audio_cancellation: Option<CancellationToken>,
+    last_audio_result: Option<Result<Option<PathBuf>, String>>,
+    #[cfg(test)]
+    ffmpeg_for_test: Option<PathBuf>,
+    auto_save: bool,
+    checkpoint_count: Arc<std::sync::atomic::AtomicU32>,
     meeting_folder: Option<PathBuf>,
     meeting_name: Option<String>,
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
-    chunk_receiver: Option<mpsc::UnboundedReceiver<AudioChunk>>,
-    is_saving: Arc<Mutex<bool>>,
     /// 增量写盘的后台合并写线程（见 `TRANSCRIPT_WRITE_COALESCE_MS`）。
     /// 会议目录确定后启动；停止录音时先 shutdown 再做最终写。
     transcript_writer: Option<TranscriptIncrementalWriter>,
@@ -205,13 +253,19 @@ pub struct RecordingSaver {
 impl RecordingSaver {
     pub fn new() -> Self {
         Self {
+            audio_sender: None,
+            audio_writer: None,
             incremental_saver: None,
+            audio_cancellation: None,
+            last_audio_result: None,
+            #[cfg(test)]
+            ffmpeg_for_test: None,
+            auto_save: false,
+            checkpoint_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             meeting_folder: None,
             meeting_name: None,
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
-            chunk_receiver: None,
-            is_saving: Arc::new(Mutex::new(false)),
             transcript_writer: None,
         }
     }
@@ -313,100 +367,146 @@ impl RecordingSaver {
         &mut self,
         auto_save: bool,
         base_folder: PathBuf,
-    ) -> Result<mpsc::UnboundedSender<AudioChunk>> {
+    ) -> Result<RecordingAudioSender> {
+        self.auto_save = auto_save;
+        self.checkpoint_count
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         if auto_save {
-            info!("Initializing incremental audio saver for recording (auto-save ENABLED)");
+            info!("Initializing single-owner audio writer (auto-save ENABLED)");
         } else {
-            info!(
-                "Starting recording without audio saving (auto-save DISABLED - transcripts only)"
-            );
+            info!("Starting transcript-only recording (auto-save DISABLED)");
         }
 
-        // Create channel for receiving audio chunks
-        let (sender, receiver) = mpsc::unbounded_channel::<AudioChunk>();
-        self.chunk_receiver = Some(receiver);
-
-        // Initialize meeting folder and incremental saver ONLY if auto_save is enabled
-        if auto_save {
-            if let Some(name) = self.meeting_name.clone() {
-                self.initialize_meeting_folder(&base_folder, &name, true)?;
-                info!("Successfully initialized meeting folder with checkpoints");
-            }
-        } else {
-            // When auto_save is false, still create meeting folder for transcripts/metadata
-            // but skip .checkpoints directory
-            if let Some(name) = self.meeting_name.clone() {
-                self.initialize_meeting_folder(&base_folder, &name, false)?;
-                info!("Successfully initialized meeting folder (transcripts only)");
-            }
+        if let Some(name) = self.meeting_name.clone() {
+            self.initialize_meeting_folder(&base_folder, &name, auto_save)?;
         }
 
-        // Start accumulation task
-        let is_saving_clone = self.is_saving.clone();
-        let incremental_saver_arc = self.incremental_saver.clone();
-        let save_audio = auto_save;
-
-        if let Some(mut receiver) = self.chunk_receiver.take() {
-            tokio::spawn(async move {
-                info!(
-                    "Recording saver accumulation task started (save_audio: {})",
-                    save_audio
-                );
-
-                // 2026-10-02 加的诊断：真机出现「No audio checkpoints to merge」时，
-                // 完全看不出到底有没有音频块进来、进来多少 —— 这里把计数打出来。
-                // 判读：task ended 时 chunks_received=0 → 上游根本没喂（管线/设备问题）；
-                //       有计数但 checkpoints=0 → 块太小、始终没到 30 秒阈值。
-                let mut chunks_received: u64 = 0;
-                let mut samples_received: u64 = 0;
-
-                while let Some(chunk) = receiver.recv().await {
-                    // Check if we should continue
-                    let should_continue = if let Ok(is_saving) = is_saving_clone.lock() {
-                        *is_saving
-                    } else {
-                        false
-                    };
-
-                    if !should_continue {
-                        break;
+        #[cfg(not(test))]
+        let mut incremental_saver = if auto_save {
+            let folder = self.meeting_folder.clone().ok_or_else(|| {
+                anyhow::anyhow!("Meeting folder missing before audio writer start")
+            })?;
+            Some(IncrementalAudioSaver::new(folder, 48000)?)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let mut incremental_saver = if auto_save {
+            let folder = self.meeting_folder.clone().ok_or_else(|| {
+                anyhow::anyhow!("Meeting folder missing before audio writer start")
+            })?;
+            Some(IncrementalAudioSaver::new_with_ffmpeg(
+                folder,
+                48000,
+                self.ffmpeg_for_test.clone(),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+            )?)
+        } else {
+            None
+        };
+        let cancellation = CancellationToken::new();
+        if let Some(saver) = incremental_saver.as_mut() {
+            saver.set_cancellation_token(cancellation.clone());
+        }
+        let incremental_saver = incremental_saver
+            .map(|saver| Arc::new(tokio::sync::Mutex::new(saver)));
+        self.incremental_saver = incremental_saver.clone();
+        self.audio_cancellation = Some(cancellation.clone());
+        let (sender, mut receiver) =
+            mpsc::channel::<AudioWriterCommand>(AUDIO_WRITER_QUEUE_CAPACITY);
+        let sender = RecordingAudioSender { inner: sender };
+        self.audio_sender = Some(sender.clone());
+        let checkpoint_count = self.checkpoint_count.clone();
+        self.audio_writer = Some(tokio::spawn(async move {
+            info!("Audio writer started: single IncrementalAudioSaver owner, no saver mutex");
+            let mut chunks_received = 0u64;
+            let mut samples_received = 0u64;
+            let mut finish_reply = None;
+            let mut result = loop {
+                let command = tokio::select! {
+                    _ = cancellation.cancelled() => {
+                        warn!("Audio writer cancelled by owner; joining nested encoder before exit");
+                        break Err("Audio writer cancelled; recovery inputs preserved".to_string());
                     }
-
-                    chunks_received += 1;
-                    samples_received += chunk.data.len() as u64;
-
-                    // Only process audio chunks if auto_save is enabled
-                    if save_audio {
-                        // Add chunk to incremental saver
-                        if let Some(saver_arc) = &incremental_saver_arc {
-                            let mut saver_guard = saver_arc.lock().await;
-                            if let Err(e) = saver_guard.add_chunk(chunk) {
-                                error!("Failed to add chunk to incremental saver: {}", e);
-                            }
-                        } else {
-                            error!("Incremental saver not available while accumulating");
+                    command = receiver.recv() => command,
+                };
+                let Some(command) = command else {
+                    break Err("Audio writer channel closed without Finish".to_string());
+                };
+                match command {
+                    AudioWriterCommand::Chunk(chunk) => {
+                        chunks_received += 1;
+                        samples_received += chunk.data.len() as u64;
+                        let queue_remaining = receiver.capacity();
+                        if queue_remaining <= 4 || chunks_received % 32 == 0 {
+                            info!(
+                                "Audio writer queue: remaining={}/{} chunks_received={} samples_received={}",
+                                queue_remaining,
+                                AUDIO_WRITER_QUEUE_CAPACITY,
+                                chunks_received,
+                                samples_received
+                            );
                         }
-                    } else {
-                        // auto_save is false: discard audio chunk (no-op)
-                        // Transcription already happened in the pipeline before this point
+                        if let Some(saver) = incremental_saver.as_ref() {
+                            let mut saver = saver.lock().await;
+                            if let Err(e) = saver.add_chunk(chunk).await {
+                                error!(
+                                    "Audio writer failed; recoverable inputs must be preserved: {}",
+                                    e
+                                );
+                                break Err(format!("Audio writer failed: {e}"));
+                            }
+                            checkpoint_count.store(
+                                saver.get_checkpoint_count(),
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                        }
+                    }
+                    AudioWriterCommand::Finish(reply) => {
+                        info!(
+                            "Writer shutdown: Finish received after {} chunks / {} samples; queue remaining={}/{}; finalizing drained PCM",
+                            chunks_received,
+                            samples_received,
+                            receiver.capacity(),
+                            AUDIO_WRITER_QUEUE_CAPACITY
+                        );
+                        let result = match incremental_saver.as_ref() {
+                            Some(saver) => {
+                                let mut saver = saver.lock().await;
+                                saver.finalize().await.map(Some).map_err(|e| e.to_string())
+                            }
+                            None => Ok(None),
+                        };
+                        if let Err(e) = &result {
+                            error!("Audio finalize returned recoverable/error: {}", e);
+                        }
+                        finish_reply = Some(reply);
+                        break result;
                     }
                 }
-
-                info!(
-                    "Recording saver accumulation task ended — 收到 {} 个音频块 / {} 个采样点（{:.1}s），save_audio={}",
-                    chunks_received,
-                    samples_received,
-                    samples_received as f64 / 48000.0,
-                    save_audio
-                );
-            });
-        }
-
-        // Set saving flag
-        if let Ok(mut is_saving) = self.is_saving.lock() {
-            *is_saving = true;
-        }
-
+            };
+            // 无论是正常 Finish、取消、队列关闭还是 add_chunk 失败，writer 返回前都必须
+            // 确认嵌套 encoder 已 join；失败结果也不得绕过这层清理。
+            if let Some(saver) = incremental_saver.as_ref() {
+                let cleanup_error = {
+                    let mut saver = saver.lock().await;
+                    saver.abort_and_join_encode_task().await
+                };
+                if let Err(cleanup_error) = cleanup_error {
+                    error!("Nested encoder cleanup incomplete: {}", cleanup_error);
+                    result = match result {
+                        Ok(_) => Err(cleanup_error.to_string()),
+                        Err(original) => Err(format!("{original}; nested encoder cleanup: {cleanup_error}")),
+                    };
+                }
+            }
+            if let Some(reply) = finish_reply {
+                let _ = reply.send(result.clone());
+            }
+            info!("Writer shutdown: writer task ending after nested encoder cleanup");
+            result
+        }));
         Ok(sender)
     }
 
@@ -430,12 +530,9 @@ impl RecordingSaver {
             create_checkpoints,
         )?;
 
-        // Only initialize incremental saver if checkpoints are needed (auto_save is true)
         if create_checkpoints {
-            let incremental_saver = IncrementalAudioSaver::new(meeting_folder.clone(), 48000)?;
-            self.incremental_saver = Some(Arc::new(AsyncMutex::new(incremental_saver)));
             info!(
-                "✅ Incremental audio saver initialized for meeting: {}",
+                "✅ Checkpoint directory initialized for single-owner writer: {}",
                 meeting_name
             );
         } else {
@@ -514,45 +611,144 @@ impl RecordingSaver {
 
     // in frontend/src-tauri/src/audio/recording_saver.rs
     pub fn get_stats(&self) -> (usize, u32) {
-        if let Some(ref saver) = self.incremental_saver {
-            if let Ok(guard) = saver.try_lock() {
-                (guard.get_checkpoint_count() as usize, 48000)
-            } else {
-                (0, 48000)
+        (
+            self.checkpoint_count
+                .load(std::sync::atomic::Ordering::SeqCst) as usize,
+            48000,
+        )
+    }
+
+    async fn abort_nested_encoder(&mut self) -> Result<(), String> {
+        let Some(saver) = self.incremental_saver.clone() else {
+            return Ok(());
+        };
+        let mut saver = saver.lock().await;
+        saver
+            .abort_and_join_encode_task()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn shutdown_audio_writer(&mut self) -> Result<Option<PathBuf>, String> {
+        if self.audio_sender.is_none()
+            && self.audio_cancellation.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
+            if let Some(result) = &self.last_audio_result {
+                // 上次清理若连第二次 join 都超时，handle 仍保留；重复停止不得无界等待。
+                return result.clone();
             }
-        } else {
-            (0, 48000)
+        }
+        if self.audio_writer.is_none() {
+            if let Some(result) = &self.last_audio_result {
+                info!("Writer shutdown: repeated stop returns the previous outcome");
+                return result.clone();
+            }
+        }
+        info!("Writer shutdown: closing sender and sending Finish");
+        if let Some(sender) = self.audio_sender.take() {
+            match sender.finish().await {
+                Ok(receiver) => {
+                    // Finish 只需排队；最终结果由下方 writer JoinHandle 返回。reply 不再二次等待。
+                    drop(receiver);
+                }
+                Err(e) => warn!("Writer shutdown: Finish could not be sent: {}", e),
+            }
+        }
+        // 通过 &mut 等待，handle 在所有 await 期间都留在 self；外层 timeout drop future 后
+        // abort_audio_writer 仍找得到同一 writer，不会把 JoinHandle 局部 drop 成 detach。
+        let Some(handle) = self.audio_writer.as_mut() else {
+            return Ok(None);
+        };
+        let mut result = match handle.await {
+            Ok(result) => {
+                info!("Writer shutdown: writer JoinHandle awaited");
+                result
+            }
+            Err(e) => Err(format!("Audio writer task join failed: {e}")),
+        };
+        self.audio_writer.take();
+        if let Err(cleanup_error) = self.abort_nested_encoder().await {
+            result = match result {
+                Ok(_) => Err(format!("Nested encoder cleanup failed: {cleanup_error}")),
+                Err(original) => Err(format!("{original}; nested encoder cleanup: {cleanup_error}")),
+            };
+        }
+        self.last_audio_result = Some(result.clone());
+        result
+    }
+
+    pub(crate) fn audio_cancellation_token(&self) -> Option<CancellationToken> {
+        self.audio_cancellation.clone()
+    }
+
+    /// 外层 save backstop/Drop 的显式收尾：取消 + kill/wait FFmpeg + 有界 join writer。
+    pub async fn abort_audio_writer(&mut self) -> Result<(), String> {
+        // 给嵌套 encoder 的 5s + 2s 清理留下完整时间，不让外层先于它 abort。
+        self.abort_audio_writer_with_limits(
+            std::time::Duration::from_secs(8),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+    }
+
+    async fn abort_audio_writer_with_limits(
+        &mut self,
+        cooperative_grace: std::time::Duration,
+        abort_grace: std::time::Duration,
+    ) -> Result<(), String> {
+        self.audio_sender.take();
+        if let Some(cancellation) = &self.audio_cancellation {
+            cancellation.cancel();
+        }
+        if self.audio_writer.is_none() {
+            // writer join 后可能正在等待嵌套 encoder；外层 timeout 打断那一刻后，
+            // 这里仍必须进入共享 saver，不能因 writer=None 误报 cleanup 完成。
+            let nested_cleanup = self.abort_nested_encoder().await;
+            self.last_audio_result = Some(Err(
+                "Audio save was cancelled before completion; recovery inputs preserved".to_string(),
+            ));
+            return nested_cleanup;
+        }
+        let outcome = {
+            let handle = self.audio_writer.as_mut().expect("checked above");
+            abort_and_join_bounded(handle, cooperative_grace, abort_grace).await
+        };
+        self.last_audio_result = Some(Err(
+            "Audio save was cancelled before completion; recovery inputs preserved".to_string(),
+        ));
+        match outcome {
+            BoundedJoinOutcome::Joined(result) => {
+                self.audio_writer.take();
+                let nested_cleanup = self.abort_nested_encoder().await;
+                match (result, nested_cleanup) {
+                    (_, Err(cleanup)) => Err(format!(
+                        "Audio writer joined but nested encoder cleanup is incomplete: {cleanup}"
+                    )),
+                    (Ok(_), Ok(())) => Ok(()),
+                    (Err(e), Ok(())) => {
+                        Err(format!("Audio writer joined with cancellation/abort error: {e}"))
+                    }
+                }
+            }
+            BoundedJoinOutcome::TimedOut => Err(
+                "Audio writer did not finish after bounded abort; JoinHandle retained for retry"
+                    .to_string(),
+            ),
         }
     }
 
-    /// Stop and save using incremental saving approach
-    ///
-    /// # Arguments
-    /// * `app` - Tauri app handle for emitting events
-    /// * `recording_duration` - Actual recording duration in seconds (from RecordingState)
+    /// 文本、音频、metadata 分阶段提交；音频失败不能把文本一起拖丢。
     pub async fn stop_and_save<R: Runtime>(
         &mut self,
         app: &AppHandle<R>,
         recording_duration: Option<f64>,
-    ) -> Result<Option<String>, String> {
-        info!("Stopping recording saver");
+    ) -> Result<RecordingSaveOutcome, String> {
+        info!("Stopping recording saver: transcript writer first, then audio writer drain");
 
-        // 先停后台合并写线程：否则一个「旧快照」可能在最终写盘之后落盘，
-        // 把带译文的最终文件覆盖回去（两者共用一把写锁，但快照可能取早于译文回填）。
         if let Some(mut writer) = self.transcript_writer.take() {
             writer.shutdown();
+            info!("Transcript writer shutdown completed");
         }
-
-        // Stop accumulation
-        if let Ok(mut is_saving) = self.is_saving.lock() {
-            *is_saving = false;
-        }
-
-        // Give time for final chunks
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        // 回填最终译文：此刻翻译队列已排空（停止流程在摘监听后先 drain 再走到这里），
-        // 录音进行中的增量写没有译文，最终写盘前统一补齐。
         if let Ok(mut segments) = self.transcript_segments.lock() {
             for seg in segments.iter_mut() {
                 if seg.translation.is_empty() {
@@ -563,124 +759,115 @@ impl RecordingSaver {
             }
         }
 
-        // Check if incremental saver exists (indicates auto_save was enabled)
-        let should_save_audio = self.incremental_saver.is_some();
-
-        if !should_save_audio {
-            // auto-save 关闭时不会再有最终写：把带译文的 transcripts.json 补写一次
-            if let Some(folder) = &self.meeting_folder {
-                if let Err(e) = self.write_transcripts_json(folder) {
-                    warn!("Failed to write final transcripts (translations): {}", e);
-                }
-            }
-            info!("⚠️  No audio saver initialized (auto-save was disabled) - skipping audio finalization");
-            info!("✅ Transcripts and metadata already saved incrementally");
-            return Ok(None);
-        }
-
-        // Finalize incremental saver (merge checkpoints into final audio.mp4)
-        let final_audio_path = if let Some(saver_arc) = &self.incremental_saver {
-            let mut saver = saver_arc.lock().await;
-            match saver.finalize().await {
-                Ok(path) => {
-                    info!("✅ Successfully finalized audio: {}", path.display());
-                    path
+        let transcript_error = if let Some(folder) = &self.meeting_folder {
+            match self.write_transcripts_json(folder) {
+                Ok(()) => {
+                    let path = folder.join("transcripts.json");
+                    if path.is_file() {
+                        info!("History transcript file verified: {}", path.display());
+                        None
+                    } else {
+                        Some("Transcript file verification failed".to_string())
+                    }
                 }
                 Err(e) => {
-                    error!("❌ Failed to finalize incremental saver: {}", e);
-                    return Err(format!("Failed to finalize audio: {}", e));
+                    error!("❌ Final transcript save failed: {}", e);
+                    Some(format!("Failed to save transcripts: {e}"))
                 }
             }
         } else {
-            error!("No incremental saver initialized - cannot save recording");
-            return Err("No incremental saver initialized".to_string());
+            Some("Meeting folder missing for transcript save".to_string())
         };
 
-        // Save final transcripts.json with validation
-        if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
-                error!("❌ Failed to write final transcripts: {}", e);
-                return Err(format!("Failed to save transcripts: {}", e));
+        let audio_result = self.shutdown_audio_writer().await;
+        let (audio_path, audio_error) = match audio_result {
+            Ok(path) => {
+                if let Some(path) = &path {
+                    info!("✅ Audio finalize validated: {}", path.display());
+                }
+                (path, None)
             }
+            Err(e) => {
+                error!("❌ Audio save recoverable/error: {}", e);
+                (None, Some(e))
+            }
+        };
 
-            // Verify transcripts were written correctly
-            let transcript_path = folder.join("transcripts.json");
-            if !transcript_path.exists() {
-                error!(
-                    "❌ Transcript file was not created at: {}",
-                    transcript_path.display()
-                );
-                return Err("Transcript file verification failed".to_string());
-            }
-            info!(
-                "✅ Transcripts saved and verified at: {}",
-                transcript_path.display()
-            );
+        let status = if transcript_error.is_some() {
+            "error"
+        } else if audio_error.is_some() {
+            "recoverable"
+        } else {
+            "completed"
         }
+        .to_string();
+        let audio_path_string = audio_path.as_ref().map(|p| p.to_string_lossy().to_string());
+        let outcome_error = transcript_error.or(audio_error);
 
-        // Update metadata to completed status with actual recording duration
         if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
-            metadata.status = "completed".to_string();
-            metadata.completed_at = Some(chrono::Utc::now().to_rfc3339());
-
-            // Use actual recording duration from RecordingState (more accurate than transcript segments)
-            // Falls back to last transcript segment if duration not provided.
-            //
-            // 2026-09-22 补充：`recording_duration` 偶尔为 0/None（实测录音文件夹
-            // metadata.json 里 `duration_seconds: 0.0`，历史页因此显示不出音频长度）。
-            // 增加两级兜底：① 直接用 ffprobe 探测刚写好的音频文件（最准）；
-            // ② 退回最后一段转写的时间戳。
-            metadata.duration_seconds = recording_duration
-                .filter(|d| *d > 0.0)
-                .or_else(|| {
-                    crate::audio::decoder::probe_audio_duration(&final_audio_path)
+            metadata.status = status.clone();
+            metadata.completed_at = if status == "completed" {
+                Some(chrono::Utc::now().to_rfc3339())
+            } else {
+                None
+            };
+            metadata.audio_file = audio_path_string.clone().unwrap_or_default();
+            metadata.duration_seconds = recording_duration.filter(|d| *d > 0.0).or_else(|| {
+                audio_path.as_ref().and_then(|path| {
+                    crate::audio::decoder::probe_audio_duration(path)
                         .ok()
                         .filter(|d| *d > 0.0)
                 })
-                .or_else(|| {
-                    if let Ok(segments) = self.transcript_segments.lock() {
-                        segments
-                            .last()
-                            .map(|seg| seg.audio_end_time)
-                            .filter(|d| *d > 0.0)
-                    } else {
-                        None
-                    }
-                });
-
-            if let Err(e) = self.write_metadata(folder, &metadata) {
-                error!("❌ Failed to update metadata to completed: {}", e);
-                return Err(format!("Failed to update metadata: {}", e));
+            });
+            if metadata.duration_seconds.is_none() {
+                metadata.duration_seconds = self
+                    .transcript_segments
+                    .lock()
+                    .ok()
+                    .and_then(|segments| segments.last().map(|seg| seg.audio_end_time))
+                    .filter(|d| *d > 0.0);
             }
-
+            if let Err(e) = self.write_metadata(folder, &metadata) {
+                error!("❌ Failed to persist {} metadata: {}", status, e);
+                return Err(format!("Failed to update {status} metadata: {e}"));
+            }
             info!(
-                "✅ Metadata updated with duration: {}",
-                metadata
-                    .duration_seconds
-                    .map_or_else(|| "None".to_string(), |d| format!("{:.1}s", d))
+                "History metadata persisted: status={} folder={}",
+                status,
+                folder.display()
+            );
+            self.metadata = Some(metadata);
+        }
+
+        if status == "completed" {
+            if let Some(path) = &audio_path {
+                let save_event = serde_json::json!({
+                    "audio_file": path.to_string_lossy(),
+                    "transcript_file": self.meeting_folder.as_ref()
+                        .map(|f| f.join("transcripts.json").to_string_lossy().to_string()),
+                    "meeting_name": self.meeting_name,
+                    "meeting_folder": self.meeting_folder.as_ref()
+                        .map(|f| f.to_string_lossy().to_string())
+                });
+                if let Err(e) = app.emit("recording-saved", &save_event) {
+                    warn!("Failed to emit recording-saved event: {}", e);
+                }
+            }
+            if let Ok(mut segments) = self.transcript_segments.lock() {
+                segments.clear();
+            }
+        } else {
+            warn!(
+                "Recording save did not complete: status={} error={:?}; recovery data retained",
+                status, outcome_error
             );
         }
 
-        // Emit save event with audio and transcript paths
-        let save_event = serde_json::json!({
-            "audio_file": final_audio_path.to_string_lossy(),
-            "transcript_file": self.meeting_folder.as_ref()
-                .map(|f| f.join("transcripts.json").to_string_lossy().to_string()),
-            "meeting_name": self.meeting_name,
-            "meeting_folder": self.meeting_folder.as_ref()
-                .map(|f| f.to_string_lossy().to_string())
-        });
-
-        if let Err(e) = app.emit("recording-saved", &save_event) {
-            warn!("Failed to emit recording-saved event: {}", e);
-        }
-
-        // Clean up transcript segments
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            segments.clear();
-        }
-
-        Ok(Some(final_audio_path.to_string_lossy().to_string()))
+        Ok(RecordingSaveOutcome {
+            audio_path: audio_path_string,
+            status,
+            error: outcome_error,
+        })
     }
 
     /// Get the meeting folder path (for passing to backend)
@@ -706,6 +893,20 @@ impl RecordingSaver {
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for RecordingSaver {
+    fn drop(&mut self) {
+        // 同步 Drop 只能做最后防线，不能冒充 async join/reap 已完成。
+        // 正常停止、外层 backstop 和关窗都必须在到达这里前调用 abort_audio_writer。
+        self.audio_sender.take();
+        if let Some(cancellation) = &self.audio_cancellation {
+            cancellation.cancel();
+        }
+        if let Some(handle) = self.audio_writer.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -809,5 +1010,337 @@ mod transcript_writer_tests {
         assert_eq!(landed[0].translation, "译文", "最终写盘后不得被旧快照覆盖");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audio_writer_tests {
+    use super::*;
+    use crate::audio::ffmpeg::find_existing_ffmpeg_path;
+    use crate::audio::recording_state::DeviceType;
+
+    fn chunk(seconds: f64, id: u64) -> AudioChunk {
+        AudioChunk {
+            data: vec![if id % 2 == 0 { 0.2 } else { 0.4 }; (seconds * 48000.0) as usize],
+            sample_rate: 48000,
+            timestamp: id as f64 * seconds,
+            chunk_id: id,
+            device_type: DeviceType::Microphone,
+        }
+    }
+
+    fn start_saver(base: &Path, program: PathBuf) -> (RecordingSaver, RecordingAudioSender) {
+        let mut saver = RecordingSaver::new();
+        saver.set_meeting_name(Some("writer-test".to_string()));
+        saver.ffmpeg_for_test = Some(program);
+        let sender = saver.start_accumulation(true, base.to_path_buf()).unwrap();
+        (saver, sender)
+    }
+
+    #[tokio::test]
+    async fn finish_drains_backlog_and_repeated_stop_returns_same_completed_audio() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = find_existing_ffmpeg_path().expect("测试需要 FFmpeg");
+        let (mut saver, sender) = start_saver(temp.path(), program.clone());
+        for id in 0..200 {
+            sender.send(chunk(0.01, id)).await.unwrap();
+        }
+        drop(sender);
+        let path = saver
+            .shutdown_audio_writer()
+            .await
+            .unwrap()
+            .expect("必须生成音频");
+        let measured = crate::audio::encode::validate_audio_file_with(
+            &program,
+            &path,
+            Some(2.0),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!((measured - 2.0).abs() < 0.3, "不得截断队列尾音：{measured}");
+        let repeated = saver.shutdown_audio_writer().await.unwrap().unwrap();
+        assert_eq!(repeated, path);
+        assert!(path.parent().unwrap().join(".checkpoints").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn audio_failure_still_persists_transcript_and_translation() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut script = tempfile::NamedTempFile::new().unwrap();
+        script.write_all(b"#!/bin/sh\nexit 9\n").unwrap();
+        script.flush().unwrap();
+        let mut permissions = script.as_file().metadata().unwrap().permissions();
+        permissions.set_mode(0o755);
+        script.as_file().set_permissions(permissions).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut saver, sender) = start_saver(temp.path(), script.path().to_path_buf());
+        saver.add_transcript_segment(TranscriptSegment {
+            id: "seg-with-translation".to_string(),
+            text: "source text".to_string(),
+            audio_start_time: 0.0,
+            audio_end_time: 0.1,
+            duration: 0.1,
+            display_time: "[00:00]".to_string(),
+            confidence: 0.9,
+            sequence_id: 42,
+            translation: "saved translation".to_string(),
+        });
+        sender.send(chunk(0.1, 0)).await.unwrap();
+        drop(sender);
+        let app = tauri::test::mock_app();
+        let outcome = saver
+            .stop_and_save(app.handle(), Some(0.1))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "recoverable");
+        let folder = saver.get_meeting_folder().unwrap();
+        let transcript = std::fs::read_to_string(folder.join("transcripts.json")).unwrap();
+        assert!(transcript.contains("source text"));
+        assert!(transcript.contains("saved translation"));
+        let metadata = std::fs::read_to_string(folder.join("metadata.json")).unwrap();
+        assert!(metadata.contains("recoverable"));
+        assert!(!folder.join("audio.mp4").exists());
+        assert!(folder
+            .join(".checkpoints/audio_chunk_000.recovery.wav")
+            .is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_during_hung_encode_with_backlog_is_bounded_recoverable_and_idempotent() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut script = tempfile::NamedTempFile::new().unwrap();
+        script
+            .write_all(b"#!/bin/sh\nexec /bin/sleep 30\n")
+            .unwrap();
+        script.flush().unwrap();
+        let mut permissions = script.as_file().metadata().unwrap().permissions();
+        permissions.set_mode(0o755);
+        script.as_file().set_permissions(permissions).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut saver, sender) = start_saver(temp.path(), script.path().to_path_buf());
+        let feeding_started = std::time::Instant::now();
+        for id in 0..61 {
+            sender.send(chunk(0.5, id)).await.unwrap();
+        }
+        assert!(
+            feeding_started.elapsed() < std::time::Duration::from_millis(1500),
+            "后台 FFmpeg 卡死不得重新阻塞 PCM writer / 上行背压: {:?}",
+            feeding_started.elapsed()
+        );
+        drop(sender);
+        let started = std::time::Instant::now();
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            saver.shutdown_audio_writer(),
+        )
+        .await
+        .expect("停止必须有界返回");
+        assert!(first.is_err(), "FFmpeg 卡死不得报告 completed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let repeated = saver.shutdown_audio_writer().await;
+        assert_eq!(first.unwrap_err(), repeated.unwrap_err());
+
+        let folder = saver.get_meeting_folder().unwrap();
+        let recovery0 = folder.join(".checkpoints/audio_chunk_000.recovery.wav");
+        let recovery1 = folder.join(".checkpoints/audio_chunk_001.recovery.wav");
+        assert!(
+            recovery0.is_file() && recovery1.is_file(),
+            "30s + 0.5s 都必须保留"
+        );
+        let program = find_existing_ffmpeg_path().expect("验证 WAV 需要 FFmpeg");
+        let first_duration = crate::audio::encode::validate_audio_file_with(
+            &program,
+            &recovery0,
+            Some(30.0),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let tail_duration = crate::audio::encode::validate_audio_file_with(
+            &program,
+            &recovery1,
+            Some(0.5),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!((first_duration - 30.0).abs() < 0.3);
+        assert!((tail_duration - 0.5).abs() < 0.3);
+        assert!(!folder.join("audio.mp4").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outer_timeout_can_reclaim_cancel_join_writer_and_repeat_stop_without_detached_work() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let pid_file = tempfile::NamedTempFile::new().unwrap();
+        let mut script = tempfile::NamedTempFile::new().unwrap();
+        script
+            .write_all(
+                format!(
+                    "#!/bin/sh\necho $$ > '{}'\nfor arg in \"$@\"; do last=$arg; done\n: > \"$last\"\nexec /bin/sleep 30\n",
+                    pid_file.path().display()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        script.flush().unwrap();
+        let mut permissions = script.as_file().metadata().unwrap().permissions();
+        permissions.set_mode(0o755);
+        script.as_file().set_permissions(permissions).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut saver, sender) = start_saver(temp.path(), script.path().to_path_buf());
+        sender.send(chunk(30.5, 0)).await.unwrap();
+        for _ in 0..100 {
+            if !std::fs::read_to_string(pid_file.path())
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(sender);
+        // 外层 timeout 必须真正获胜，而不是等内部 2s 超时；随后显式清理同一 writer。
+        let outer = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            saver.shutdown_audio_writer(),
+        )
+        .await;
+        assert!(outer.is_err(), "测试必须覆盖外层 future 被取消");
+        assert!(saver.audio_writer.is_some(), "timeout 后 JoinHandle 必须仍可由 owner 回收");
+        let started = std::time::Instant::now();
+        saver.abort_audio_writer().await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(saver.audio_writer.is_none());
+        let first_error = saver.last_audio_result.clone().unwrap().unwrap_err();
+        let repeated = saver.shutdown_audio_writer().await.unwrap_err();
+        assert_eq!(repeated, first_error);
+
+        let pid = std::fs::read_to_string(pid_file.path()).unwrap();
+        let alive = std::process::Command::new("ps")
+            .args(["-p", pid.trim(), "-o", "stat="])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&alive.stdout).trim().is_empty());
+        let folder = saver.get_meeting_folder().unwrap();
+        for directory in [folder.clone(), folder.join(".checkpoints")] {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().to_string();
+                assert!(!name.contains(".tmp.") && !name.starts_with(".concat."), "残留 {name}");
+            }
+        }
+        assert!(folder.join(".checkpoints/audio_chunk_000.recovery.wav").is_file());
+        assert!(!folder.join("audio.mp4").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_second_join_timeout_retains_handle_and_can_be_retried() {
+        let mut saver = RecordingSaver::new();
+        saver.audio_cancellation = Some(CancellationToken::new());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        saver.audio_writer = Some(tokio::spawn(async move {
+            let _ = started_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Ok::<Option<PathBuf>, String>(None)
+        }));
+        started_rx.await.unwrap();
+        let started = std::time::Instant::now();
+        let error = saver
+            .abort_audio_writer_with_limits(
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("JoinHandle retained"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(300));
+        assert!(saver.audio_writer.is_some(), "第二次超时不得 drop 所有权");
+        let repeated = saver.shutdown_audio_writer().await.unwrap_err();
+        assert!(repeated.contains("cancelled before completion"));
+
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let _ = saver
+            .abort_audio_writer_with_limits(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+        assert!(saver.audio_writer.is_none(), "阻塞结束后同一 handle 必须可重试 join");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abort_after_writer_join_still_cleans_nested_encoder() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let pid_file = tempfile::NamedTempFile::new().unwrap();
+        let mut script = tempfile::NamedTempFile::new().unwrap();
+        script
+            .write_all(
+                format!(
+                    "#!/bin/sh\necho $$ > '{}'\nfor arg in \"$@\"; do last=$arg; done\n: > \"$last\"\nexec /bin/sleep 30\n",
+                    pid_file.path().display()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        script.flush().unwrap();
+        let mut permissions = script.as_file().metadata().unwrap().permissions();
+        permissions.set_mode(0o755);
+        script.as_file().set_permissions(permissions).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("already-joined-writer");
+        std::fs::create_dir_all(folder.join(".checkpoints")).unwrap();
+        let mut incremental = IncrementalAudioSaver::new_with_ffmpeg(
+            folder.clone(),
+            48000,
+            Some(script.path().to_path_buf()),
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        incremental.add_chunk(chunk(30.0, 0)).await.unwrap();
+        for _ in 0..100 {
+            if !std::fs::read_to_string(pid_file.path())
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut saver = RecordingSaver::new();
+        saver.incremental_saver = Some(Arc::new(tokio::sync::Mutex::new(incremental)));
+        saver.audio_cancellation = Some(CancellationToken::new());
+        assert!(saver.audio_writer.is_none(), "精确模拟 writer 已 join 的竞态");
+
+        saver.abort_audio_writer().await.unwrap();
+        let pid = std::fs::read_to_string(pid_file.path()).unwrap();
+        let process = std::process::Command::new("ps")
+            .args(["-p", pid.trim(), "-o", "stat="])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&process.stdout).trim().is_empty(),
+            "writer=None 不得跳过嵌套 FFmpeg 清理"
+        );
+        for entry in std::fs::read_dir(folder.join(".checkpoints")).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp.") && !name.starts_with(".concat."));
+        }
     }
 }

@@ -33,6 +33,9 @@ pub async fn tts_synthesize(
     instructions: Option<String>,
     language: Option<String>,
 ) -> Result<TtsSynthesisResult, String> {
+    // 远程服务总开关（2026-10-17）：TTS 全部走网关，开关关闭时必须硬拒绝，
+    // 否则「播放译文 / 语音合成页」仍会静默消耗积分。
+    crate::audio::transcription::ensure_remote_enabled()?;
     let base = crate::audio::transcription::remote_api_base()
         .ok_or_else(|| "远程服务未配置（缺少服务器地址）".to_string())?;
     let license = crate::audio::transcription::get_remote_license();
@@ -246,5 +249,20 @@ fn extension_from_mime(mime: &str) -> String {
         "audio/aac" => "aac".to_string(),
         "audio/webm" => "webm".to_string(),
         _ => "mp3".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 2026-10-17：远程服务总开关关闭时，TTS 必须在发起任何网络请求前拒绝
+    /// （此前「播放译文 / 语音合成页」会绕过开关静默消耗积分）。
+    #[tokio::test]
+    async fn tts_refuses_when_remote_service_disabled() {
+        let _guard = crate::audio::transcription::engine::lock_remote_enabled_for_test();
+        crate::audio::transcription::set_remote_enabled(false);
+        let err = super::tts_synthesize("你好".to_string(), None, None, None, None)
+            .await
+            .expect_err("关闭远程服务后 TTS 必须拒绝");
+        assert!(err.contains("远程服务已关闭"), "实际错误: {}", err);
     }
 }

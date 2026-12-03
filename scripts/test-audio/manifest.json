@@ -1,0 +1,233 @@
+{
+  "af": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_af_39879080.mp3",
+    "tar": "audio/af/test/af_test_0.tar",
+    "text": "Dit is dus belangrik dat jou akademiese gedrag altyd eties is.",
+    "file": "example_audio_af.wav"
+  },
+  "as": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_as_25111102.mp3",
+    "tar": "audio/as/test/as_test_0.tar",
+    "text": "আমাৰ ঘৰত তলা মৰা অৱস্থাত ওছৰৰে ঘৰত মানুহ নথকা সময়ত চুৰি হৈছিল।",
+    "file": "example_audio_as.wav"
+  },
+  "be": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_be_29793303.mp3",
+    "tar": "audio/be/test/be_test_0.tar",
+    "text": "І на гэтым кірунку нас чакаюць вялікія складанасці.",
+    "file": "example_audio_be.wav"
+  },
+  "bn": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_bn_31741347.mp3",
+    "tar": "audio/bn/test/bn_test_0.tar",
+    "text": "তবে কয়েক মাস পর তিনি অবসর নেন।",
+    "file": "example_audio_bn.wav"
+  },
+  "ca": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_ca_37581982.mp3",
+    "tar": "audio/ca/test/ca_test_0.tar",
+    "text": "Boca sense queixals, molí sense mola.",
+    "file": "example_audio_ca.wav"
+  },
+  "fa": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_fa_37417377.mp3",
+    "tar": "audio/fa/test/fa_test_0.tar",
+    "text": "از همه مهمتر، مهمترین همه",
+    "file": "example_audio_fa.wav"
+  },
+  "he": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_he_39350851.mp3",
+    "tar": "audio/he/test/he_test_0.tar",
+    "text": "הטנור שלנו שכח את קולו בביתו.",
+    "file": "example_audio_he.wav"
+  },
+  "ka": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_ka_40136952.mp3",
+    "tar": "audio/ka/test/ka_test_0.tar",
+    "text": "სორბონის თეოლოგიის ფაკულტეტმა ბერძნულის სწავლა აკრძალა და რაბლეს ჯგუფი დაიშალა.",
+    "file": "example_audio_ka.wav"
+  },
+  "kk": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_kk_38980518.mp3",
+    "tar": "audio/kk/test/kk_test_0.tar",
+    "text": "Әйел күйеуін сыйлауды білмесе де, қызғануды біледі.",
+    "file": "example_audio_kk.wav"
+  },
+  "mk": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_mk_30547979.mp3",
+    "tar": "audio/mk/test/mk_test_0.tar",
+    "text": "Старецот се фати за главата.",
+    "file": "example_audio_mk.wav"
+  },
+  "mn": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_mn_21091014.mp3",
+    "tar": "audio/mn/test/mn_test_0.tar",
+    "text": "Эрчүүдийн ганцаардлыг эмэгтэйчүүд ойлгох нь ховор юм.",
+    "file": "example_audio_mn.wav"
+  },
+  "mr": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_mr_31140512.mp3",
+    "tar": "audio/mr/test/mr_test_0.tar",
+    "text": "गोविंदपंत व मीराबाई हे त्यांचे आजोबा आजी होत.",
+    "file": "example_audio_mr.wav"
+  },
+  "ps": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_ps_39757042.mp3",
+    "tar": "audio/ps/test/ps_test_0.tar",
+    "text": "خبري ښې کوې ، لکۍ يې کږۍ کوې.",
+    "file": "example_audio_ps.wav"
+  },
+  "sr": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_sr_39212846.mp3",
+    "tar": "audio/sr/test/sr_test_0.tar",
+    "text": "И понесе шест товара блага;",
+    "file": "example_audio_sr.wav"
+  },
+  "ta": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_ta_30465365.mp3",
+    "tar": "audio/ta/test/ta_test_0.tar",
+    "text": "கிரேக்கர்கள் இந்த மாதிரியான வீண் கனவு காண்பதில் பெரிய ஆட்கள்தான்.",
+    "file": "example_audio_ta.wav"
+  },
+  "te": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_te_39975488.mp3",
+    "tar": "audio/te/test/te_test_0.tar",
+    "text": "బద్దకంపు మొద్దు బల్లపై నెక్కెరా",
+    "file": "example_audio_te.wav"
+  },
+  "th": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_th_25722081.mp3",
+    "tar": "audio/th/test/th_test_0.tar",
+    "text": "การที่จะทำเค้กแต่งงานชั้นเลิศคุณจะต้องใช้น้ำตาลไอซิ่ง",
+    "file": "example_audio_th.wav"
+  },
+  "ur": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_ur_38501431.mp3",
+    "tar": "audio/ur/test/ur_test_0.tar",
+    "text": "اس کا مخمصہ یہ ہے کہ عوامی تائید نوازشریف کے ساتھ ہے۔",
+    "file": "example_audio_ur.wav"
+  },
+  "bs": {
+    "source": "fleurs",
+    "license": "CC-BY-4.0",
+    "config": "bs_ba",
+    "clip": "13273055025468413795.wav",
+    "tar": "data/bs_ba/audio/dev.tar.gz",
+    "text": "Rezultat analize zapleta će bit objavljen na javnoj web stranici.",
+    "file": "example_audio_bs.wav"
+  },
+  "hy": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_hy-AM_31719719.mp3",
+    "tar": "audio/hy-AM/test/hy-AM_test_0.tar",
+    "text": "Միջպետական հարաբերություններում կարևոր դեր էին խաղում քաղաքական ամուսնությունները։",
+    "file": "example_audio_hy.wav"
+  },
+  "ne": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_ne-NP_39608586.mp3",
+    "tar": "audio/ne-NP/test/ne-NP_test_0.tar",
+    "text": "यहाँहरुको दिन सुखद अनि फलदायी होस् ।",
+    "file": "example_audio_ne.wav"
+  },
+  "pa": {
+    "source": "common_voice_17",
+    "license": "CC0",
+    "clip": "common_voice_pa-IN_25244497.mp3",
+    "tar": "audio/pa-IN/test/pa-IN_test_0.tar",
+    "text": "ਬਾਬੇ ਦੀ ਸ਼ੋਹਰਤ ਸਾਰੀ ਦੁਨੀਆ ਵਿੱਚ ਫੈਲ ਗਈ",
+    "file": "example_audio_pa.wav"
+  },
+  "gu": {
+    "source": "fleurs",
+    "license": "CC-BY-4.0",
+    "config": "gu_in",
+    "clip": "7822698385126718813.wav",
+    "tar": "data/gu_in/audio/dev.tar.gz",
+    "text": "મૂળભૂત વસ્તી સહેજ પણ બદલાઈ નથી, તેમને હજુ પણ પહેલાં જેવી જ અનુરૂપતાની જરૂર છે.",
+    "file": "example_audio_gu.wav"
+  },
+  "kn": {
+    "source": "fleurs",
+    "license": "CC-BY-4.0",
+    "config": "kn_in",
+    "clip": "5464748053147021256.wav",
+    "tar": "data/kn_in/audio/dev.tar.gz",
+    "text": "ಈ ಸೀಸನ್‌ನಲ್ಲಿನ ರೋಗದ ಮೊದಲ ಪ್ರಕರಣವು ಜುಲೈ ಕೊನೆಯಲ್ಲಿ ವರದಿಯಾಯಿತು.",
+    "file": "example_audio_kn.wav"
+  },
+  "ms": {
+    "source": "fleurs",
+    "license": "CC-BY-4.0",
+    "config": "ms_my",
+    "clip": "4180880990796587820.wav",
+    "tar": "data/ms_my/audio/dev.tar.gz",
+    "text": "Polis mengatakan bahawa mayat itu telah berada di sana selama satu hari.",
+    "file": "example_audio_ms.wav"
+  },
+  "tl": {
+    "source": "fleurs",
+    "license": "CC-BY-4.0",
+    "config": "fil_ph",
+    "clip": "14107614808673422907.wav",
+    "tar": "data/fil_ph/audio/dev.tar.gz",
+    "text": "Katumbas ng kalahating oras ang pamamasyal sa makakatawag ng pansin na lugar.",
+    "file": "example_audio_tl.wav"
+  },
+  "no": {
+    "source": "fleurs",
+    "license": "CC-BY-4.0",
+    "config": "nb_no",
+    "clip": "12228475624169480883.wav",
+    "tar": "data/nb_no/audio/dev.tar.gz",
+    "text": "Grunnet Aucklands 2 havner er det flere strender. De mest populære er på 3 steder.",
+    "file": "example_audio_no.wav"
+  },
+  "is": {
+    "source": "fleurs",
+    "license": "CC-BY-4.0",
+    "config": "is_is",
+    "clip": "16674087111102605341.wav",
+    "tar": "data/is_is/audio/dev.tar.gz",
+    "text": "Almenningsgarðurinn nær yfir 19.500 km² og skiptist í 14 mismunandi vistkerfi sem styðja mismunandi dýralíf.",
+    "file": "example_audio_is.wav"
+  }
+}

@@ -130,6 +130,11 @@ fn set_audio_processing_flags(agc: Option<bool>, rnnoise: Option<bool>, ebu: Opt
 static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
     std::sync::LazyLock::new(|| StdMutex::new("auto".to_string()));
 
+/// 音频测试的语言覆盖（2026-10-16 测试语言化）：测试会话期间置位，
+/// 由 get_language_preference_internal 优先读取；测试结束/取消时清除。
+static AUDIO_TEST_LANGUAGE_OVERRIDE: std::sync::LazyLock<StdMutex<Option<String>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(None));
+
 #[derive(Debug, Deserialize)]
 struct RecordingArgs {
     save_path: String,
@@ -244,6 +249,14 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
     .await
     {
         Ok(_) => {
+            // 重复调用守卫（2026-10-16，A4）：若这次调用只是「另一路停止正在进行」时的
+            // 幂等返回（STOP_IN_PROGRESS 仍为 true），不落收尾标志 —— 由真正执行停止
+            // 流程的那一路负责 RECORDING_FLAG / 托盘 / 字幕清理；否则关窗兜底会在
+            // 第一路 stop 还没跑完时就看到标志落地而提前退出。
+            if audio::recording_commands::is_stop_in_progress() {
+                log_info!("stop_recording 与另一路停止流程并行：由执行中的那一路负责收尾标志");
+                return Ok(());
+            }
             RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
             subtitle_overlay::clear_subtitle_segments_internal();
@@ -342,17 +355,29 @@ async fn save_transcript(file_path: String, content: String) -> Result<(), Strin
 }
 
 // Audio level monitoring commands
+/// 前端不再传设备名：之前靠设备名里是否含 "mic" 判断输入/输出，中文/日文系统的
+/// 「耳机 (USB Audio)」「麦克风阵列」「マイク」都匹配不上，麦克风电平条永远为 0。
+/// 现在由后端按「当前录音实际使用的设备」（无录音时为系统默认设备）显式区分。
 #[tauri::command]
-async fn start_audio_level_monitoring<R: Runtime>(
-    app: AppHandle<R>,
-    device_names: Vec<String>,
-) -> Result<(), String> {
+async fn start_audio_level_monitoring<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    if !audio::recording_commands::audio_level_monitoring_allowed() {
+        log_info!("Skipping audio level monitoring start while recording shutdown is in progress");
+        return Ok(());
+    }
+    let (mic, system) = audio::recording_commands::current_recording_device_names()
+        .unwrap_or_else(|| {
+            (
+                audio::devices::default_input_device().ok().map(|d| d.name),
+                audio::devices::default_output_device().ok().map(|d| d.name),
+            )
+        });
     log_info!(
-        "Starting audio level monitoring for devices: {:?}",
-        device_names
+        "Starting audio level monitoring: mic={:?}, system={:?}",
+        mic,
+        system
     );
 
-    audio::simple_level_monitor::start_monitoring(app, device_names)
+    audio::simple_level_monitor::start_monitoring(app, mic, system)
         .await
         .map_err(|e| format!("Failed to start audio level monitoring: {}", e))
 }
@@ -397,6 +422,17 @@ fn get_default_audio_devices() -> DefaultDevicesInfo {
         microphone: default_input_device().ok().map(|d| d.name),
         speaker: default_output_device().ok().map(|d| d.name),
     }
+}
+
+/// 当前正在出声的播放设备（按响度降序；仅 Windows 有值）。
+/// 录音设置弹窗用它提示「声音在 X 上播放，但要录的是 Y」。
+#[tauri::command]
+async fn get_playing_output_devices() -> Vec<String> {
+    tokio::task::spawn_blocking(|| {
+        audio::devices::playing_output_devices(audio::devices::PLAYING_PEAK_THRESHOLD)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -603,6 +639,12 @@ async fn check_remote_asr_health_cmd(endpoint: String) -> Result<serde_json::Val
 /// 配置已加载时立即探测。幂等由 probe 的 5 分钟成功缓存保证（重复触发命中缓存不再真握）。
 #[tauri::command]
 fn warm_remote_streaming() {
+    // 远程服务总开关优先（2026-10-17）：用户明确关闭后，不做任何远程预热/预检
+    // ——此前 AppShell / 录制设置弹窗会无条件调用本函数，关掉开关仍会连一次网关。
+    if !audio::transcription::remote_enabled() {
+        log_info!("Remote service disabled — skip streaming channel warm-up");
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         // 配置加载是启动 setup 的同步环节，正常毫秒级完成；30s 上限只是防御
         // （超时也照样探测一次——此时多半会报「未配置」，仅记日志不影响别的）。
@@ -681,6 +723,7 @@ async fn get_remote_config() -> Result<serde_json::Value, String> {
 }
 
 /// 设置各能力的远程模型（模型选择器）。asr_offline 为历史记录离线重识别专用（非流式）。
+/// translate_rt 为录音中逐句实时翻译专用（0.2.2 起与普通翻译 translate 分开）。
 #[tauri::command]
 async fn set_remote_model_choice(
     asr: Option<String>,
@@ -689,8 +732,9 @@ async fn set_remote_model_choice(
     tts: Option<String>,
     asr_offline: Option<String>,
     summary: Option<String>,
+    translate_rt: Option<String>,
 ) -> Result<(), String> {
-    audio::transcription::set_remote_models(asr, asr_mode, translate, tts, asr_offline, summary)
+    audio::transcription::set_remote_models(asr, asr_mode, translate, tts, asr_offline, summary, translate_rt)
 }
 
 /// 读回各能力的远程模型（模型选择器回显）。
@@ -700,24 +744,81 @@ async fn get_remote_model_choice() -> Result<serde_json::Value, String> {
         "asr": audio::transcription::get_remote_asr_model(),
         "asr_offline": audio::transcription::get_remote_asr_offline_model(),
         "translate": audio::transcription::get_remote_translate_model(),
+        // 实时翻译用的模型（0.2.2 起独立；未设置时返回空串，由请求侧 remote 哨兵按 rt_translate 选路）
+        "translate_rt": audio::transcription::get_remote_translate_rt_model(),
         // 会议总结用的模型（2026-09-23 起独立；未设置时后端回退到 translate 值）
         "summary": audio::transcription::get_remote_summary_model(),
         "tts": audio::transcription::get_remote_tts_model(),
     }))
 }
 
+/// 先持久化，成功后才提交进程内开关；失败时调用方和 UI 都保留旧值。
+fn persist_remote_enabled_then_commit<F>(enabled: bool, persist: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    persist()?;
+    audio::transcription::set_remote_enabled(enabled);
+    Ok(())
+}
+
 /// 远程服务总开关（持久化到 tauri store 的 settings.json）。
 #[tauri::command]
 async fn set_remote_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
-    audio::transcription::set_remote_enabled(enabled);
     use tauri_plugin_store::StoreExt;
-    let store = app
-        .store("settings.json")
-        .map_err(|e| format!("打开设置存储失败: {}", e))?;
-    store.set("remote.enabled".to_string(), serde_json::json!(enabled));
-    store.save().map_err(|e| format!("保存设置失败: {}", e))?;
+    persist_remote_enabled_then_commit(enabled, || {
+        let store = app
+            .store("settings.json")
+            .map_err(|e| format!("打开设置存储失败: {}", e))?;
+        let previous = store.get("remote.enabled");
+        store.set("remote.enabled".to_string(), serde_json::json!(enabled));
+        if let Err(e) = store.save() {
+            // Store 还有内存缓存；回滚缓存，避免之后保存其它设置时把本次失败值带入磁盘。
+            match previous {
+                Some(value) => store.set("remote.enabled".to_string(), value),
+                None => {
+                    store.delete("remote.enabled");
+                }
+            }
+            return Err(format!("保存设置失败: {}", e));
+        }
+        Ok(())
+    })?;
     log_info!("Remote service enabled: {}", enabled);
     Ok(())
+}
+
+#[cfg(test)]
+mod remote_enabled_tests {
+    #[test]
+    fn failed_persistence_never_commits_either_direction() {
+        let _guard = super::audio::transcription::engine::lock_remote_enabled_for_test();
+        for initial in [false, true] {
+            super::audio::transcription::set_remote_enabled(initial);
+            let result = super::persist_remote_enabled_then_commit(!initial, || {
+                Err("injected save failure".to_string())
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                super::audio::transcription::remote_enabled_raw(),
+                initial,
+                "保存失败必须保持 initial={initial}"
+            );
+        }
+    }
+
+    #[test]
+    fn successful_persistence_commits_either_direction() {
+        let _guard = super::audio::transcription::engine::lock_remote_enabled_for_test();
+        for initial in [false, true] {
+            super::audio::transcription::set_remote_enabled(initial);
+            super::persist_remote_enabled_then_commit(!initial, || Ok(())).unwrap();
+            assert_eq!(
+                super::audio::transcription::remote_enabled_raw(),
+                !initial
+            );
+        }
+    }
 }
 
 #[tauri::command]
@@ -728,6 +829,7 @@ async fn get_remote_enabled() -> Result<bool, String> {
 /// 从网关 /v1/models 拉取当前启用的 ASR/翻译/TTS 模型名（kind → id）。
 #[tauri::command]
 async fn get_remote_models() -> Result<serde_json::Value, String> {
+    audio::transcription::ensure_remote_enabled()?;
     let base =
         audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
     let license = audio::transcription::get_remote_license();
@@ -765,6 +867,10 @@ async fn get_remote_models() -> Result<serde_json::Value, String> {
 /// 拉取网关 /v1/models 全量列表（供模型选择器下拉）。
 #[tauri::command]
 async fn list_remote_models() -> Result<serde_json::Value, String> {
+    // 总开关关闭时不允许任何远程目录请求（TTS 页等直接调用本命令的路径）。
+    if !audio::transcription::remote_enabled() {
+        return Err("远程服务已关闭，请在用户中心 → 远程服务中开启。".to_string());
+    }
     let base =
         audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
     let license = audio::transcription::get_remote_license();
@@ -1075,12 +1181,19 @@ async fn submit_feedback(
 /// `max_files` / `since_hours`（2026-09-28）：用户可选附加范围——最近 1/2/5 次运行
 /// （按文件数）或最近一天（按 24 小时时间窗）；都不传 = 默认最近 2 个文件（旧行为）。
 #[tauri::command]
-async fn collect_diag_log(max_files: Option<usize>, since_hours: Option<u32>) -> Result<String, String> {
+async fn collect_diag_log(
+    max_files: Option<usize>,
+    since_hours: Option<u32>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> Result<String, String> {
     // 读文件是阻塞操作 → 丢到阻塞线程池，避免卡住 UI；收集失败也返回说明文本而不是报错，
     // 免得「拿不到日志」把用户的反馈提交整个挡掉。
-    tauri::async_runtime::spawn_blocking(move || diagnostics::collect_diag_log(max_files, since_hours))
-        .await
-        .map_err(|e| format!("收集日志失败: {}", e))
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::collect_diag_log(max_files, since_hours, since_ms, until_ms)
+    })
+    .await
+    .map_err(|e| format!("收集日志失败: {}", e))
 }
 
 /// 应用日志目录的绝对路径：反馈表单「附加日志文件…」对话框的 defaultPath 用。
@@ -1103,7 +1216,22 @@ async fn collect_manual_logs(paths: Vec<String>) -> Result<String, String> {
 
 // Internal helper function to get language preference (for use within Rust code)
 pub fn get_language_preference_internal() -> Option<String> {
+    // 音频测试的语言覆盖（2026-10-16 测试语言化）：测试会话期间优先返回所选语言；
+    // 只影响本次测试的引擎创建，不动用户全局偏好（录音路径继续用全局值）。
+    if let Ok(guard) = AUDIO_TEST_LANGUAGE_OVERRIDE.lock() {
+        if let Some(lang) = guard.as_ref() {
+            return Some(lang.clone());
+        }
+    }
     LANGUAGE_PREFERENCE.lock().ok().map(|lang| lang.clone())
+}
+
+/// 音频测试的语言覆盖（仅测试会话期间置位；见 audio_test.rs）。
+/// `None` = 清除覆盖，恢复用户全局语言偏好。
+pub fn set_audio_test_language(language: Option<String>) {
+    if let Ok(mut guard) = AUDIO_TEST_LANGUAGE_OVERRIDE.lock() {
+        *guard = language;
+    }
 }
 
 /// 启动期致命错误提示。
@@ -1198,6 +1326,21 @@ pub fn run() {
                 log::error!("Failed to create system tray: {}", e);
             }
 
+            // 孤儿录音恢复（2026-10-16，A5 / P1-③ 第 5 项）：扫描中断的录音
+            // （metadata.json status=recording 且有 checkpoint 分片），合并音频并
+            // 登记进历史库 —— 10-13 关窗事故里「文件都在、历史里没有」的兜底。
+            // spawn 不阻塞窗口显示；无孤儿时基本零开销。
+            {
+                let app_for_recovery = _app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let recovered =
+                        audio::orphan_recovery::recover_orphan_recordings(app_for_recovery).await;
+                    if !recovered.is_empty() {
+                        log::info!("孤儿录音恢复：本次启动处理 {} 条", recovered.len());
+                    }
+                });
+            }
+
             // 关闭主窗口 = 彻底退出。
             //
             // 2026-09-30 真机反馈：点右上角 X 后主窗口没了，但托盘图标和悬浮球还在、
@@ -1206,12 +1349,105 @@ pub fn run() {
             // "Could not find main window"），用户只能去任务管理器杀进程。
             // 这里显式接住主窗口的关闭请求并退出整个应用（RunEvent::Exit 里的
             // 数据库 checkpoint 等清理逻辑照常执行）。
+            //
+            // 关窗兜底（2026-10-16，A4 / P1-③ 第 3 项）：10-13 事故里用户在「停止录音
+            // 进行中」直接关窗，旧实现无条件 exit(0)，音频合并与历史写库都没跑 →
+            // 整场录音从历史列表消失。现在录音中（含停止流程进行中）关窗会先触发
+            // 优雅停止、等保存收尾（最长 180s）再退出；**再次点关闭 = 立即强退**（保命口）。
             if let Some(main_window) = _app.get_webview_window("main") {
                 let app_handle = _app.handle().clone();
                 main_window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { .. } = event {
-                        log::info!("Main window close requested — exiting application");
-                        app_handle.exit(0);
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        static GRACEFUL_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
+                        if GRACEFUL_EXIT_PENDING.load(Ordering::SeqCst) {
+                            log::warn!("再次收到主窗口关闭请求 —— 强制 exit(0)");
+                            app_handle.exit(0);
+                            return;
+                        }
+                        if !RECORDING_FLAG.load(Ordering::SeqCst) {
+                            log::info!("Main window close requested — exiting application");
+                            app_handle.exit(0);
+                            return;
+                        }
+                        // 录音中（或停止进行中）：拦住本次关闭，先优雅收尾。
+                        api.prevent_close();
+                        GRACEFUL_EXIT_PENDING.store(true, Ordering::SeqCst);
+                        log::warn!(
+                            "录音进行中收到关窗请求：先触发停止并等待保存收尾（最长 180s；再次点关闭可强制退出）"
+                        );
+                        let app_for_exit = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            // deadline 与停止任务同时生效，不能先 await 完再开始计时。
+                            let deadline = tokio::time::Instant::now()
+                                + std::time::Duration::from_secs(180);
+                            if audio::recording_commands::is_stop_in_progress() {
+                                log::info!("关窗兜底：检测到停止流程已在执行，等待其收尾");
+                            } else {
+                                // 停止任务由本关窗路径持有；180s 到期只发协作取消并 join，
+                                // 不再直接 drop 整个 future（那会让 manager/writer 脱离所有权）。
+                                let mut stop_task = tauri::async_runtime::spawn(stop_recording(
+                                    app_for_exit.clone(),
+                                    RecordingArgs {
+                                        save_path: String::new(),
+                                    },
+                                ));
+                                match tokio::time::timeout_at(deadline, &mut stop_task).await {
+                                    Ok(Ok(Ok(()))) => log::info!("关窗触发的停止流程已返回"),
+                                    Ok(Ok(Err(e))) => {
+                                        log::warn!("关窗触发的停止流程返回错误：{}", e)
+                                    }
+                                    Ok(Err(e)) => log::warn!("关窗停止任务 join 失败：{}", e),
+                                    Err(_) => {
+                                        log::warn!("关窗兜底：停止任务达到 180s，取消并等待 writer 收尾");
+                                        audio::recording_commands::cancel_audio_writer_during_stop();
+                                        let stop_task_inner = match &mut stop_task {
+                                            tauri::async_runtime::JoinHandle::Tokio(inner) => inner,
+                                        };
+                                        match audio::encode::abort_and_join_bounded(
+                                            stop_task_inner,
+                                            // 覆盖 writer 8+2s 与嵌套 encoder 5+2s 的完整清理链。
+                                            std::time::Duration::from_secs(20),
+                                            std::time::Duration::from_secs(2),
+                                        )
+                                        .await
+                                        {
+                                            audio::encode::BoundedJoinOutcome::Joined(_) => {
+                                                log::warn!("关窗停止任务已在取消/abort 后 join")
+                                            }
+                                            audio::encode::BoundedJoinOutcome::TimedOut => {
+                                                // 第二次 join 仍失败时不能 drop handle 脱离监督，也不能
+                                                // 无界等待；直接退出进程，由 OS 一次回收全部任务。
+                                                log::error!("关窗停止任务两次有界 join 均未完成；以非零状态退出并交由 OS 回收");
+                                                std::process::exit(1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            while RECORDING_FLAG.load(Ordering::SeqCst)
+                                && tokio::time::Instant::now() < deadline
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            }
+                            if RECORDING_FLAG.load(Ordering::SeqCst) {
+                                // 另一个调用方正在停止时没有本任务的 JoinHandle；仍先取消其音频
+                                // writer，并给共有停止路径一个有界清理窗口，不能立刻放任后台工作。
+                                audio::recording_commands::cancel_audio_writer_during_stop();
+                                let cleanup_deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(10);
+                                while RECORDING_FLAG.load(Ordering::SeqCst)
+                                    && tokio::time::Instant::now() < cleanup_deadline
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                }
+                            }
+                            if RECORDING_FLAG.load(Ordering::SeqCst) {
+                                log::warn!("关窗兜底：取消并等待清理后仍未收尾，强制退出；保留下次孤儿恢复材料");
+                            } else {
+                                log::info!("主窗口优雅退出：保存收尾完成，exit(0)");
+                            }
+                            app_for_exit.exit(0);
+                        });
                     }
                 });
             }
@@ -1419,30 +1655,72 @@ pub fn run() {
             //      不代表用户的真实意愿；一次性重置比让所有人手工打开更符合预期。
             {
                 use tauri_plugin_store::StoreExt;
-                if let Ok(store) = _app.store("settings.json") {
-                    const MIGRATION_KEY: &str = "remote.enabled.defaulted_v2";
-                    let migrated = store
-                        .get(MIGRATION_KEY)
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let enabled = if migrated {
-                        // 迁移已完成：完全按用户当前设置来（缺失时默认 true）
-                        store
-                            .get("remote.enabled")
+                match _app.store("settings.json") {
+                    Ok(store) => {
+                        const MIGRATION_KEY: &str = "remote.enabled.defaulted_v2";
+                        let migrated = store
+                            .get(MIGRATION_KEY)
                             .and_then(|v| v.as_bool())
-                            .unwrap_or(true)
-                    } else {
-                        // 第一次运行本版本：统一置为 true 并打标记
-                        let _ = store.set("remote.enabled", serde_json::json!(true));
-                        let _ = store.set(MIGRATION_KEY, serde_json::json!(true));
-                        let _ = store.save();
+                            .unwrap_or(false);
+                        let mut migration_failed = false;
+                        let enabled = if migrated {
+                            // 迁移已完成：完全按用户当前设置来（缺失时默认 true）
+                            store
+                                .get("remote.enabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true)
+                        } else {
+                            let previous_enabled = store.get("remote.enabled");
+                            let previous_marker = store.get(MIGRATION_KEY);
+                            store.set("remote.enabled", serde_json::json!(true));
+                            store.set(MIGRATION_KEY, serde_json::json!(true));
+                            match store.save() {
+                                Ok(()) => {
+                                    log::info!(
+                                        "首次运行本版本：远程服务开关已按新策略默认置为开启（一次性迁移，之后尊重用户修改）"
+                                    );
+                                    true
+                                }
+                                Err(e) => {
+                                    migration_failed = true;
+                                    match previous_enabled.as_ref() {
+                                        Some(value) => store.set("remote.enabled", value.clone()),
+                                        None => {
+                                            store.delete("remote.enabled");
+                                        }
+                                    }
+                                    match previous_marker {
+                                        Some(value) => store.set(MIGRATION_KEY, value),
+                                        None => {
+                                            store.delete(MIGRATION_KEY);
+                                        }
+                                    }
+                                    let previous = previous_enabled
+                                        .as_ref()
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    log::error!(
+                                        "远程开关默认开启迁移写盘失败：{}；本次运行沿用旧值 remote.enabled={}，下启会重试迁移",
+                                        e,
+                                        previous
+                                    );
+                                    previous
+                                }
+                            }
+                        };
+                        audio::transcription::set_remote_enabled(enabled);
                         log::info!(
-                            "首次运行本版本：远程服务开关已按新策略默认置为开启（一次性迁移，之后尊重用户修改）"
+                            "Restored remote.enabled = {} (migrated={}, migration_failed={})",
+                            enabled,
+                            migrated,
+                            migration_failed
                         );
-                        true
-                    };
-                    audio::transcription::set_remote_enabled(enabled);
-                    log::info!("Restored remote.enabled = {} (migrated={})", enabled, migrated);
+                    }
+                    Err(e) => {
+                        // 无法确认磁盘中的用户选择时保持关闭，避免意外产生云端请求。
+                        audio::transcription::set_remote_enabled(false);
+                        log::error!("打开远程开关设置存储失败：{}；本次运行保持关闭", e);
+                    }
                 }
             }
 
@@ -1480,6 +1758,8 @@ pub fn run() {
             subtitle_overlay::hide_subtitle_window,
             subtitle_overlay::toggle_subtitle_window,
             subtitle_overlay::get_subtitle_window_state,
+            subtitle_overlay::get_subtitle_overlay_always_on_top,
+            subtitle_overlay::set_subtitle_overlay_always_on_top,
             subtitle_overlay::set_subtitle_overlay_height,
             subtitle_overlay::start_subtitle_drag,
             floating_ball::show_floating_ball,
@@ -1515,6 +1795,7 @@ pub fn run() {
             model_download::summary_local_models,
             get_audio_devices,
             get_default_audio_devices,
+            get_playing_output_devices,
             open_system_sound_settings,
             trigger_microphone_permission,
             start_recording_with_devices,

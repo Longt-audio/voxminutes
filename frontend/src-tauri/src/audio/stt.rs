@@ -254,7 +254,9 @@ pub async fn create_whisper_channel(
                                 &output_path,
                                 &audio.device.to_string(),
                                 false,
-                            ) {
+                            )
+                            .await
+                            {
                                 Ok(file_path) => file_path,
                                 Err(e) => {
                                     error!("Error writing audio to file: {:?}", e);

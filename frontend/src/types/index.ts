@@ -45,6 +45,16 @@ export interface DefaultDevicesInfo {
   speaker: string | null
 }
 
+/** 录音中连续没有声音时后端推送的提醒（事件 audio-silence-warning） */
+export interface SilenceWarning {
+  silent_secs: number
+  mic_device: string | null
+  system_device: string | null
+  mic_muted: boolean
+  /** 实测正在出声、但不是当前录制设备的播放设备（声音在别处播放 → 录不到） */
+  playing_device: string | null
+}
+
 export interface RecordingPreferences {
   recordingsFolder: string
   autoSave: boolean
@@ -256,7 +266,7 @@ export interface RemoteAsrConfig {
 
 // ── 翻译 ──────────────────────────────────────────────────────────────────────
 
-export type TranslationDirection = 'auto' | 'zh-en' | 'en-zh'
+export type TranslationDirection = 'auto' | `${string}-${string}`
 
 /**
  * 实时翻译目标语言（home⇄target 互译的 target 一侧，不含 auto）。
@@ -332,6 +342,10 @@ export interface SummaryStreamEvent {
   /** 仅 kind='done' 时有意义：true = 输出顶到 max_tokens（finish_reason=length）被截断，
    *  总结正文不完整（2026-09-27 新增；旧版后端不下发该字段，按 false 处理） */
   truncated?: boolean
+  /** 仅 kind='error' 时有意义：机器可读的失败类别（2026-10-17）。
+   *  本地总结失败：local_model_missing / local_engine_missing / local_engine_failed；
+   *  前端据此提供「改用云端总结」入口（必须用户主动点击，绝不自动切换）。 */
+  code?: string
 }
 
 /** summary_local_models 返回的本地总结模型项 */

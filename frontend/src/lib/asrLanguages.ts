@@ -12,11 +12,15 @@
 export const LANGUAGE_ORDER = [
   'zh', 'en', 'yue',
   'ja', 'ko', 'vi', 'th', 'id', 'ms', 'tl',
-  'hi', 'ar',
-  'fr', 'de', 'es', 'pt', 'it', 'nl',
-  'ru', 'uk', 'pl', 'cs', 'sk', 'hu', 'ro', 'bg', 'hr',
-  'sv', 'da', 'fi', 'no', 'el',
+  'hi', 'ar', 'he', 'fa',
+  'fr', 'de', 'es', 'pt', 'it', 'nl', 'ca',
+  'ru', 'uk', 'be', 'pl', 'cs', 'sk', 'hu', 'ro', 'bg', 'hr', 'sr', 'sl', 'mk', 'bs',
+  'sv', 'da', 'fi', 'no', 'is', 'el',
   'tr',
+  'lt', 'lv', 'et',
+  'hy', 'ka', 'kk', 'mn', 'ne',
+  'as', 'bn', 'gu', 'kn', 'mr', 'pa', 'ta', 'te', 'ur',
+  'af', 'ps',
 ]
 
 /** 本地 ASR 模型支持的语言（远程模型用网关下发的 language_codes）。

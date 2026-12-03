@@ -1,0 +1,130 @@
+{
+  "note": "语音测试音频台词（2026-10-16，测试语言化）。第 1 句用女声（Supertonic sid 0），第 2 句用男声（sid 5），句间 0.5s 静音后拼接。zh/en/ja/ko/yue 使用 SenseVoice 官方 test_wavs（真人语音），不在本文件内。vi 因自建 TTS 越南语发音不过关，改用 FLEURS（CC-BY-4.0）真人样本（见 vi.source）。",
+  "speakers": {
+    "s1_voice": "female(sid=0)",
+    "s2_voice": "male(sid=5)",
+    "gap_seconds": 0.5
+  },
+  "languages": {
+    "es": {
+      "s1": "Hola, soy Ana. Bienvenida a la prueba de reconocimiento de voz.",
+      "s2": "La reunión de hoy es a las tres de la tarde, en la sala de reuniones tres."
+    },
+    "fr": {
+      "s1": "Bonjour, je m'appelle Anna. Bienvenue au test de reconnaissance vocale.",
+      "s2": "La réunion d'aujourd'hui est à trois heures de l'après-midi, dans la salle de réunion numéro trois."
+    },
+    "de": {
+      "s1": "Hallo, ich bin Anna. Willkommen zum Test der Spracherkennung.",
+      "s2": "Das heutige Meeting ist um drei Uhr nachmittags im Besprechungsraum drei."
+    },
+    "it": {
+      "s1": "Ciao, sono Anna. Benvenuto al test di riconoscimento vocale.",
+      "s2": "La riunione di oggi è alle tre del pomeriggio, nella sala riunioni numero tre."
+    },
+    "pt": {
+      "s1": "Olá, sou a Anna. Bem-vindo ao teste de reconhecimento de voz.",
+      "s2": "A reunião de hoje é às três da tarde, na sala de reuniões número três."
+    },
+    "ru": {
+      "s1": "Здравствуйте, меня зовут Анна. Добро пожаловать на тест распознавания речи.",
+      "s2": "Сегодняшняя встреча состоится в три часа дня, в зале номер три."
+    },
+    "vi": {
+      "source": "fleurs",
+      "source_detail": "google/fleurs vi_vn dev/10467396475561744099.wav（CC-BY-4.0，真人语音，单人声）",
+      "ref": "Nghiên cứu Trí tuệ nhân tạo bao gồm tạo ra những cỗ máy tự động hóa các tác vụ đòi hỏi hành vi thông minh.",
+      "note": "Supertonic 越南语发音经两轮回环验证不可用（Deepgram/Qwen 均识别为乱码），改用 FLEURS 真人样本；待未来 TTS/录音补齐再换回双声版本。"
+    },
+    "ar": {
+      "s1": "مرحبًا، أنا آنا. مرحبًا بك في اختبار التعرف على الكلام.",
+      "s2": "اجتماع اليوم الساعة الثالثة بعد الظهر في غرفة الاجتماعات الثالثة."
+    },
+    "bg": {
+      "s1": "Здравейте, аз съм Анна. Добре дошли в теста за разпознаване на реч.",
+      "s2": "Днешната среща е в три следобед в третата заседателна зала."
+    },
+    "cs": {
+      "s1": "Dobrý den, jsem Anna. Vítejte v testu rozpoznávání řeči.",
+      "s2": "Dnešní schůzka je ve tři odpoledne ve třetí zasedací místnosti."
+    },
+    "da": {
+      "s1": "Hej, jeg er Anna. Velkommen til testen af talegenkendelse.",
+      "s2": "Dagens møde er klokken tre om eftermiddagen i mødelokale tre."
+    },
+    "el": {
+      "s1": "Γεια σας, είμαι η Άννα. Καλώς ήρθατε στη δοκιμή αναγνώρισης ομιλίας.",
+      "s2": "Η σημερινή συνάντηση είναι στις τρεις το απόγευμα στην τρίτη αίθουσα συνεδριάσεων."
+    },
+    "et": {
+      "s1": "Tere, mina olen Anna. Tere tulemast kõnetuvastuse testi.",
+      "s2": "Tänane koosolek on kell kolm pärastlõunal kolmandas koosolekuruumis."
+    },
+    "fi": {
+      "s1": "Hei, olen Anna. Tervetuloa puheentunnistuksen testiin.",
+      "s2": "Tämän päivän kokous on kello kolme iltapäivällä kolmannessa kokoushuoneessa."
+    },
+    "hi": {
+      "s1": "नमस्ते, मैं अन्ना हूँ। वाक् पहचान परीक्षण में आपका स्वागत है।",
+      "s2": "आज की बैठक दोपहर तीन बजे तीसरे मीटिंग रूम में है।"
+    },
+    "hr": {
+      "s1": "Bok, ja sam Anna. Dobro došli na test prepoznavanja govora.",
+      "s2": "Današnji sastanak je u tri sata poslije podneva u trećoj sobi za sastanke."
+    },
+    "hu": {
+      "s1": "Helló, Anna vagyok. Üdvözlöm a beszédfelismerési tesztben.",
+      "s2": "A mai megbeszélés délután háromkor lesz a harmadik tárgyalóban."
+    },
+    "id": {
+      "s1": "Halo, saya Anna. Selamat datang di tes pengenalan suara.",
+      "s2": "Rapat hari ini pukul tiga sore di ruang rapat tiga."
+    },
+    "lt": {
+      "s1": "Sveiki, aš esu Ana. Sveiki atvykę į kalbos atpažinimo testą.",
+      "s2": "Šiandieninis susitikimas yra trečią valandą po pietų trečiajame posėdžių kambaryje."
+    },
+    "lv": {
+      "s1": "Sveiki, esmu Anna. Laipni lūdzam runas atpazīšanas testā.",
+      "s2": "Šodienas sanāksme ir pulksten trijos pēcpusdienā trešajā sanāksmju telpā."
+    },
+    "nl": {
+      "s1": "Hallo, ik ben Anna. Welkom bij de spraakherkenningstest.",
+      "s2": "De vergadering van vandaag is om drie uur 's middags in vergaderruimte drie."
+    },
+    "pl": {
+      "s1": "Dzień dobry, jestem Anna. Witamy w teście rozpoznawania mowy.",
+      "s2": "Dzisiejsze spotkanie jest o trzeciej po południu w trzeciej sali konferencyjnej."
+    },
+    "ro": {
+      "s1": "Bună, sunt Anna. Bine ați venit la testul de recunoaștere vocală.",
+      "s2": "Ședința de astăzi este la ora trei după-amiaza în sala de ședințe trei."
+    },
+    "sk": {
+      "s1": "Dobrý deň, som Anna. Vitajte v teste rozpoznávania reči.",
+      "s2": "Dnešné stretnutie je o tretej popoludní v tretej zasadačke."
+    },
+    "sl": {
+      "s1": "Pozdravljeni, jaz sem Anna. Dobrodošli v testu prepoznavanja govora.",
+      "s2": "Današnji sestanek je ob treh popoldne v tretji sejni sobi."
+    },
+    "sv": {
+      "s1": "Hej, jag heter Anna. Välkommen till testet för taligenkänning.",
+      "s2": "Dagens möte är klockan tre på eftermiddagen i mötesrum tre."
+    },
+    "tr": {
+      "s1": "Merhaba, ben Anna. Konuşma tanıma testine hoş geldiniz.",
+      "s2": "Bugünkü toplantı öğleden sonra saat üçte üçüncü toplantı odasında."
+    },
+    "uk": {
+      "s1": "Вітаю, мене звати Анна. Ласкаво просимо до тесту розпізнавання мовлення.",
+      "s2": "Сьогоднішня зустріч відбудеться о третій годині дня в третій переговорній кімнаті."
+    },
+    "zh": {
+      "s1": "你好，我是安娜，欢迎使用语音识别测试。",
+      "s2": "今天的会议定在下午三点，地点是第三会议室。",
+      "source": "mimo-tts",
+      "note": "2026-10-18 用户反馈 SenseVoice 官方中文样音口音较重 → 改为 MiMo TTS 标准普通话（冰糖女声 + 苏打男声）。"
+    }
+  }
+}

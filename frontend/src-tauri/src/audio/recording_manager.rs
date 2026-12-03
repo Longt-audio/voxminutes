@@ -2,6 +2,7 @@ use anyhow::Result;
 use log::{debug, error, info, warn};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tauri::Emitter;
 
 use super::devices::{
     default_input_device, default_output_device, list_audio_devices, AudioDevice,
@@ -12,9 +13,22 @@ use super::devices::get_safe_recording_devices_macos;
 
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent, DeviceMonitorType};
 use super::pipeline::{AudioPipelineManager, SharedTranscriptionFeed, TranscriptionFeed};
-use super::recording_saver::RecordingSaver;
+use super::recording_saver::{RecordingSaveOutcome, RecordingSaver};
 use super::recording_state::{AudioChunk, DeviceType as RecordingDeviceType, RecordingState};
 use super::stream::AudioStreamManager;
+
+/// 录音保存失败时给前端的用户可读提示（2026-10-18 日志排查）：
+/// 「No audio checkpoints」= 整场没有任何音频块（常见于没有麦克风、默认系统音频
+/// 设备是 HDMI 显示器且没有播放声音）。此前只写 ERROR 日志，前端仍显示停止成功，
+/// 用户不知道录音没保存。这里补发 recording-error，由全局 toast 明确告知。
+fn emit_save_error<R: tauri::Runtime>(app: &tauri::AppHandle<R>, raw: &str) {
+    let msg = if raw.contains("No audio checkpoints") {
+        "本次录音没有采集到任何音频（麦克风或系统音频设备可能不可用），未生成录音文件。请检查设备后重试。"
+    } else {
+        "音频未能完成保存；文本和可恢复音频分片已保留。请在历史记录中查看恢复状态，并附日志反馈。"
+    };
+    let _ = app.emit("recording-error", msg.to_string());
+}
 
 /// Stream manager type enumeration
 pub enum StreamManagerType {
@@ -34,6 +48,9 @@ pub struct RecordingManager {
     /// 当前转写喂送通道（录音中热切换流式引擎的换接点；停止时需显式关闭，
     /// 否则转写任务的 receiver 永远收不到 None 而无法收尾）
     transcription_feed: Option<SharedTranscriptionFeed>,
+    /// 「转写消费端意外死亡」上报回调（2026-10-16，C7）。录音路径注入；
+    /// 每次 start_recording 都挂到新建的 feed 上（设备重建等 restart 路径也覆盖）。
+    consumer_gone_callback: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// 停止流时在 cleanup() 之前抢出的有效录音时长（cleanup 会把 recording_start 清空，
     /// 之后 save_recording_only 再读 get_active_recording_duration 只能得到 None）
     last_stopped_duration: Option<f64>,
@@ -60,6 +77,7 @@ impl RecordingManager {
             follow_mic: false,
             follow_system: false,
             transcription_feed: None,
+            consumer_gone_callback: None,
             last_stopped_duration: None,
         }
     }
@@ -122,6 +140,12 @@ impl RecordingManager {
             mpsc::unbounded_channel::<AudioChunk>();
         // 共享 feed cell：管线经它喂转写；录音中可热切换（换 sender），停止时显式关闭
         let feed = TranscriptionFeed::new_shared(transcription_sender);
+        // 注入「消费端意外死亡」回调（C7）：把一次性回调包成可重复注入的 Arc 闭包，
+        // 这样设备重建等 restart 路径也能覆盖。
+        if let Some(cb) = &self.consumer_gone_callback {
+            let cb = cb.clone();
+            TranscriptionFeed::set_consumer_gone_callback(&feed, Box::new(move || cb()));
+        }
         self.transcription_feed = Some(feed.clone());
 
         // CRITICAL FIX: Create recording sender for pre-mixed audio from pipeline
@@ -410,10 +434,8 @@ impl RecordingManager {
     pub async fn save_recording_only<R: tauri::Runtime>(
         &mut self,
         app: &tauri::AppHandle<R>,
-    ) -> Result<()> {
+    ) -> Result<RecordingSaveOutcome> {
         debug!("Saving recording with transcript chunks");
-
-        // Get actual recording duration（优先用停止流时在 cleanup 前抢出的值）
         let recording_duration = self
             .last_stopped_duration
             .take()
@@ -423,26 +445,38 @@ impl RecordingManager {
             recording_duration.map_or_else(|| "None".to_string(), |d| format!("{:.1}s", d))
         );
 
-        // Save the recording with actual duration
-        match self
+        let outcome = self
             .recording_saver
             .stop_and_save(app, recording_duration)
             .await
-        {
-            Ok(Some(file_path)) => {
-                info!("Recording saved successfully to: {}", file_path);
+            .map_err(|e| anyhow::anyhow!(e))?;
+        match outcome.status.as_str() {
+            "completed" => {
+                if let Some(path) = &outcome.audio_path {
+                    info!("Recording audio and text saved successfully to: {}", path);
+                } else {
+                    info!("Transcript-only recording saved successfully");
+                }
             }
-            Ok(None) => {
-                debug!("Recording not saved (auto-save disabled or no audio data)");
-            }
-            Err(e) => {
-                error!("Failed to save recording: {}", e);
-                // Don't fail the stop operation if saving fails
+            _ => {
+                let message = outcome
+                    .error
+                    .as_deref()
+                    .unwrap_or("Recording save did not complete");
+                error!("Recording save status={} error={}", outcome.status, message);
+                emit_save_error(app, message);
             }
         }
+        Ok(outcome)
+    }
 
-        debug!("Recording save operation completed");
-        Ok(())
+    pub(crate) fn audio_cancellation_token(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.recording_saver.audio_cancellation_token()
+    }
+
+    /// 外层保存超时后必须显式回收 writer；不能依赖 Drop JoinHandle（那会 detach）。
+    pub async fn abort_audio_writer_after_timeout(&mut self) -> Result<(), String> {
+        self.recording_saver.abort_audio_writer().await
     }
 
     /// Stop recording and save audio (legacy method)
@@ -481,15 +515,17 @@ impl RecordingManager {
             .stop_and_save(app, recording_duration)
             .await
         {
-            Ok(Some(file_path)) => {
-                info!("Recording saved successfully to: {}", file_path);
+            Ok(outcome) if outcome.status == "completed" => {
+                info!("Recording save completed: audio_path={:?}", outcome.audio_path);
             }
-            Ok(None) => {
-                info!("Recording not saved (auto-save disabled or no audio data)");
+            Ok(outcome) => {
+                let message = outcome.error.as_deref().unwrap_or("save did not complete");
+                error!("Recording save status={}: {}", outcome.status, message);
+                emit_save_error(app, message);
             }
             Err(e) => {
                 error!("Failed to save recording: {}", e);
-                // Don't fail the stop operation if saving fails
+                emit_save_error(app, &e);
             }
         }
 
@@ -633,6 +669,13 @@ impl RecordingManager {
         self.state.get_active_recording_duration()
     }
 
+    /// 停止清理后保存/写库共用的有效时长：优先取 stop 时抢出的值，
+    /// 不消费 last_stopped_duration，保证 save_recording_only 与历史库拿到同一数值。
+    pub fn get_duration_for_save(&self) -> Option<f64> {
+        self.last_stopped_duration
+            .or_else(|| self.state.get_active_recording_duration())
+    }
+
     /// Get total pause duration
     pub fn get_total_pause_duration(&self) -> f64 {
         self.state.get_total_pause_duration()
@@ -659,6 +702,15 @@ impl RecordingManager {
         F: Fn(&super::recording_state::AudioError) + Send + Sync + 'static,
     {
         self.state.set_error_callback(callback);
+    }
+
+    /// 注入「转写消费端意外死亡」上报回调（C7，2026-10-16）：录音路径用它发前端
+    /// 可见告警；不注入（音频测试等短会话路径）= 只留日志。
+    pub fn set_consumer_gone_callback(
+        &mut self,
+        callback: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.consumer_gone_callback = Some(callback);
     }
 
     /// Check if there's a fatal error

@@ -8,7 +8,14 @@ import type { Language } from '@/i18n/messages'
 function detectSystemLanguage(): Language {
   if (typeof navigator === 'undefined') return 'en' // SSR / 静态导出环境
   const lang = (navigator.language || '').toLowerCase()
-  if (lang.startsWith('zh')) return 'zh'
+  if (lang.startsWith('zh')) {
+    // 2026-10-16：台/港/澳用户默认给繁体（此前全部归到简体）。
+    // 用户手动切换过的语言持久化在 localStorage，优先于系统语言。
+    if (lang.startsWith('zh-tw') || lang.startsWith('zh-hk') || lang.startsWith('zh-mo')) {
+      return 'zh-Hant'
+    }
+    return 'zh'
+  }
   if (lang.startsWith('ko')) return 'ko'
   if (lang.startsWith('ja')) return 'ja'
   return 'en'

@@ -6,6 +6,7 @@ import { toast } from 'sonner'
 import { Download, Loader2, RotateCcw, Sparkles, Star, Volume2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useMessages } from '@/i18n/useMessages'
+import type { Messages } from '@/i18n/messages'
 import { useLanguageStore } from '@/stores/languageStore'
 import { listRemoteModels, ttsSynthesize, saveTtsAudio, type RemoteModelItem } from '@/services/ipc'
 import { remoteModelDisplayName } from '@/lib/remoteModelChoice'
@@ -14,10 +15,14 @@ import { catalogByKind } from '@/stores/remoteCatalogStore'
 import { MIMO_TTS_VOICES, SUPERTONIC_FALLBACK_VOICES } from '@/lib/ttsVoices'
 import {
   ALL_TTS_LANGS,
+  canUseMimo,
+  canUseSupertonic,
   getLangName,
   isChineseLang,
+  resolveTtsConfig,
   useTtsDefaultVoiceStore,
   type LangVoiceConfig,
+  type TtsResolutionError,
 } from '@/stores/ttsDefaultVoiceStore'
 import { cn } from '@/lib/utils'
 
@@ -49,6 +54,15 @@ function pricePerK(m: RemoteModelItem | undefined, tpl: string, noPrice: string)
 }
 
 type TabKey = 'mimo' | 'supertonic' | 'defaults'
+
+function configErrorMessage(code: TtsResolutionError, t: Messages): string {
+  switch (code) {
+    case 'catalog-loading': return t.trTtsCatalogUnavailable
+    case 'model-unavailable': return t.trTtsModelUnavailable
+    case 'unsupported-language': return t.trTtsUnsupportedCombination
+    case 'invalid-voice': return t.trTtsInvalidVoice
+  }
+}
 
 // ── 2026-09-23 重做为三 tab ──────────────────────────────────────────────────
 // 用户要求（原文）：「该页面上方显示对两个 tts 模型的简单介绍，比如支持语言等；
@@ -134,13 +148,23 @@ export default function TtsPage() {
   // 切 tab / 切语种时，把音色恢复成「该语种的生效默认」，避免带着上一个语种的音色去合成
   useEffect(() => {
     if (tab !== 'mimo') return
-    setVoice(resolved(mimoLang).voice || '')
+    const config = resolved(mimoLang)
+    setVoice(
+      config.model === 'mimo-v2.5-tts'
+        ? config.voice
+        : isChineseLang(mimoLang)
+          ? '冰糖'
+          : mimoLang === 'en'
+            ? 'Mia'
+            : '',
+    )
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, mimoLang, byLang])
 
   useEffect(() => {
     if (tab !== 'supertonic') return
-    setStVoice(resolved(stLang).voice || '')
+    const config = resolved(stLang)
+    setStVoice(config.model === 'supertonic-3' ? config.voice : '0')
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, stLang, byLang])
 
@@ -171,9 +195,18 @@ export default function TtsPage() {
     if (!mimoModel || generating) return
     const content = text.trim()
     if (!content) return
+    const v = voice.trim() || undefined
+    const resolution = resolveTtsConfig(mimoLang, models, {
+      model: mimoModel.id,
+      voice: v || '',
+      ...(style.trim() ? { instructions: style.trim() } : {}),
+    })
+    if (resolution.error) {
+      toast.error(t.ttsGenerateFailed, { description: configErrorMessage(resolution.error, t) })
+      return
+    }
     setGenerating('mimo')
     try {
-      const v = voice.trim() || resolved(mimoLang).voice || undefined
       const result = await ttsSynthesize(content, v, mimoModel.id, style.trim() || undefined, mimoLang)
       playResult(
         result.audio_base64,
@@ -186,16 +219,21 @@ export default function TtsPage() {
     } finally {
       setGenerating(null)
     }
-  }, [mimoModel, generating, text, voice, style, mimoLang, resolved, playResult, t])
+  }, [mimoModel, models, generating, text, voice, style, mimoLang, playResult, t])
 
   /** Supertonic 合成（语种必传：它靠 language 决定发音） */
   const handleGenerateSuper = useCallback(async () => {
     if (!superModel || generating) return
     const content = stText.trim()
     if (!content) return
+    const v = stVoice.trim() || undefined
+    const resolution = resolveTtsConfig(stLang, models, { model: superModel.id, voice: v || '' })
+    if (resolution.error) {
+      toast.error(t.ttsGenerateFailed, { description: configErrorMessage(resolution.error, t) })
+      return
+    }
     setGenerating('supertonic')
     try {
-      const v = stVoice.trim() || resolved(stLang).voice || undefined
       const result = await ttsSynthesize(content, v, superModel.id, undefined, stLang)
       playResult(
         result.audio_base64,
@@ -208,7 +246,7 @@ export default function TtsPage() {
     } finally {
       setGenerating(null)
     }
-  }, [superModel, generating, stText, stVoice, stLang, resolved, playResult, t])
+  }, [superModel, models, generating, stText, stVoice, stLang, playResult, t])
 
   /** 音色设计：用一段自然语言描述生成全新音色并朗读给定文本 */
   const handleDesign = useCallback(async () => {
@@ -230,12 +268,22 @@ export default function TtsPage() {
   /** 把当前 tab 选中的音色设为**该语种**的默认。 */
   const handleSetDefaultForLang = useCallback(
     (targetLang: string, cfg: LangVoiceConfig, label: string) => {
+      const resolution = resolveTtsConfig(targetLang, models, cfg)
+      if (resolution.error) {
+        toast.error(t.ttsGenerateFailed, { description: configErrorMessage(resolution.error, t) })
+        return
+      }
       setForLang(targetLang, cfg)
+      const persistenceError = useTtsDefaultVoiceStore.getState().persistenceError
+      if (persistenceError) {
+        toast.error(t.ttsPersistenceFailed)
+        return
+      }
       toast.success(t.ttsSetDefaultDone.replace('{voice}', label), {
         description: t.ttsCurrentDefaultFor.replace('{lang}', getLangName(targetLang)),
       })
     },
-    [setForLang, t]
+    [models, setForLang, t]
   )
 
   const handleDownload = useCallback(async () => {
@@ -374,7 +422,7 @@ export default function TtsPage() {
                 <p className="text-sm text-muted-foreground">{t.ttsNoModelsHint}</p>
               ) : (
                 <>
-                  <LangPicker value={mimoLang} onChange={setMimoLang} options={langOptions} label={t.ttsSpokenLangLabel} />
+                  <LangPicker value={mimoLang} onChange={setMimoLang} options={langOptions.filter(canUseMimo)} label={t.ttsSpokenLangLabel} />
 
                   <div>
                     <p className="text-[11px] text-muted-foreground mb-1.5">{t.ttsVoiceGalleryHint}</p>
@@ -539,7 +587,7 @@ export default function TtsPage() {
                       disabled={generating !== null}
                     >
                       {langOptions
-                        .filter((l) => !isChineseLang(l))
+                        .filter(canUseSupertonic)
                         .map((l) => (
                           <option key={l} value={l}>
                             {getLangName(l)}（{l}）

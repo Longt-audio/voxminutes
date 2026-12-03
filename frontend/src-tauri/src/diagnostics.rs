@@ -9,7 +9,7 @@
 //!
 //! 三条设计约束：
 //!   ① **脱敏**：授权码、API key、Bearer token、系统用户名一律抹掉；
-//!   ② **有界**：按文件数模式每文件 ≤320KB，按时间窗（最近一天）模式每文件 ≤160KB
+//!   ② **有界**：按文件数模式每文件 ≤320KB，按时间窗（最近一天）模式每文件 ≤320KB
 //!      （文件多，总量要收住），不因为用户日志写了几个月就传一个 G；
 //!   ③ **不失败**：日志收集失败绝不能挡住反馈提交（返回说明文本，调用方照发文字）。
 
@@ -18,20 +18,33 @@ use std::path::{Path, PathBuf};
 
 /// 按文件数模式：每个文件最多取尾部多少字节
 const MAX_TAIL_BYTES: usize = 320 * 1024;
-/// 按时间窗模式（最近一天）：单文件上限收紧，防止一天内多次重启把总量撑爆
-const MAX_TAIL_BYTES_TIME_WINDOW: usize = 160 * 1024;
+/// 按时间窗模式（最近一天）：单文件上限与尾部模式一致（2026-10-18 用户反馈 160KB 太少）
+const MAX_TAIL_BYTES_TIME_WINDOW: usize = 320 * 1024;
+/// 按「录音期间」抽取（2026-10-16，C3）：单文件上限放宽到 512KB，
+/// 并给总输出设 1.5MB 预算（网关侧反馈上限 2MB，留出正文余量）。
+/// 10-13 事故包的缺失形态正是「40 分钟录音的前 32.4 分钟整段被裁」。
+const MAX_TAIL_BYTES_TIME_RANGE: usize = 512 * 1024;
+const MAX_TOTAL_TIME_RANGE: usize = 1_500_000;
+/// 按文件数/时间窗的总预算（2026-10-18）：网关 diag_log 上限约 2MB 字符，
+/// 超限时服务端会保留**末尾**、丢掉开头 —— 启动/总结失败段反而没了。
+/// 客户端主动在 1.5MB 收口，保证上传的是「最近的、完整的」那一段。
+const MAX_TOTAL_WINDOW: usize = 1_500_000;
 /// 默认回溯几个日志文件（跨重启的上下文：上一个文件尾部 + 当前文件）
 const DEFAULT_MAX_FILES: usize = 2;
 /// 按时间窗模式下的文件数硬上限（日志目录最多保留 30 个文件，见 main.rs cleanup_old_logs）
 const MAX_FILES_TIME_WINDOW: usize = 20;
 
-/// 用户选择的附加范围（反馈表单下拉框）。按文件数（最近 N 次运行）或按时间窗（最近 N 小时）。
+/// 用户选择的附加范围（反馈表单下拉框）。按文件数（最近 N 次运行）、
+/// 按时间窗（最近 N 小时）或按具体时间段（最近一次录音起止，2026-10-16 新增）。
 #[derive(Debug, Clone, Copy)]
 pub enum DiagRange {
     /// 最近 N 个日志文件（≈ 最近 N 次运行）；每文件 ≤320KB
     LastFiles(usize),
-    /// 最近 N 小时内修改过的日志文件；每文件 ≤160KB，总数 ≤20
+    /// 最近 N 小时内修改过的日志文件；每文件 ≤320KB，总数 ≤20
     LastHours(u32),
+    /// 指定时间区间（毫秒时间戳，含边界）；按行抽取、跨行续行跟随，
+    /// 单文件 ≤512KB、总量 ≤1.5MB（C3：录音类反馈默认带「本次录音期间」）
+    TimeRange { since_ms: i64, until_ms: i64 },
 }
 
 impl DiagRange {
@@ -39,19 +52,52 @@ impl DiagRange {
     fn describe(&self) -> String {
         match self {
             DiagRange::LastFiles(n) => format!("最近 {} 次运行（按文件数，每文件 ≤320KB）", n),
-            DiagRange::LastHours(h) => format!("最近 {} 小时（按时间窗，每文件 ≤160KB）", h),
+            DiagRange::LastHours(h) => format!("最近 {} 小时（按时间窗，每文件 ≤320KB）", h),
+            DiagRange::TimeRange { since_ms, until_ms } => format!(
+                "录音期间 {} ~ {}（按行抽取，每文件 ≤512KB）",
+                fmt_local(*since_ms),
+                fmt_local(*until_ms)
+            ),
         }
     }
 }
 
+/// 毫秒时间戳 → 本地时间文字（仅用于头部描述）。
+fn fmt_local(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
+
 /// 收集诊断日志文本。永不返回 Err —— 拿不到日志时返回一段说明，反馈照常能发。
 ///
-/// `max_files` / `since_hours` 二选一（都给了以时间窗为准）；都不给 = 默认最近 2 个文件，
-/// 保持 2026-09-25 以来的旧行为。
-pub fn collect_diag_log(max_files: Option<usize>, since_hours: Option<u32>) -> String {
-    let range = match since_hours {
-        Some(h) => DiagRange::LastHours(h),
-        None => DiagRange::LastFiles(max_files.unwrap_or(DEFAULT_MAX_FILES).clamp(1, MAX_FILES_TIME_WINDOW)),
+/// 范围三选一（优先级：时间区间 > 最近 N 小时 > 最近 N 个文件）：
+/// * `since_ms` / `until_ms`（2026-10-16，C3）：按具体时间段抽取（通常 = 最近一次录音
+///   的起止），按行过滤、跨行续行跟随 —— 长录音的**完整**日志不再被尾部模式裁掉；
+/// * `since_hours`：最近 N 小时内修改过的文件；
+/// * `max_files`：最近 N 个日志文件（默认 2，保持 2026-09-25 以来的旧行为）。
+pub fn collect_diag_log(
+    max_files: Option<usize>,
+    since_hours: Option<u32>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> String {
+    let range = match (since_ms, until_ms) {
+        (Some(since), until) => DiagRange::TimeRange {
+            since_ms: since,
+            until_ms: until.unwrap_or_else(|| chrono::Local::now().timestamp_millis()),
+        },
+        _ => match since_hours {
+            Some(h) => DiagRange::LastHours(h),
+            None => DiagRange::LastFiles(
+                max_files
+                    .unwrap_or(DEFAULT_MAX_FILES)
+                    .clamp(1, MAX_FILES_TIME_WINDOW),
+            ),
+        },
     };
     let files = recent_log_files(range);
     if files.is_empty() {
@@ -65,6 +111,7 @@ pub fn collect_diag_log(max_files: Option<usize>, since_hours: Option<u32>) -> S
     let per_file_cap = match range {
         DiagRange::LastFiles(_) => MAX_TAIL_BYTES,
         DiagRange::LastHours(_) => MAX_TAIL_BYTES_TIME_WINDOW,
+        DiagRange::TimeRange { .. } => MAX_TAIL_BYTES_TIME_RANGE,
     };
 
     let mut out = String::new();
@@ -79,24 +126,122 @@ pub fn collect_diag_log(max_files: Option<usize>, since_hours: Option<u32>) -> S
     ));
 
     for (idx, path) in files.iter().enumerate() {
-        let tail = read_tail(path, per_file_cap);
-        match tail {
-            Some(text) => {
-                out.push_str(&format!(
-                    "\n---- [{}] {} （尾部 {} 字节）----\n",
-                    idx + 1,
-                    path.display(),
-                    text.len()
-                ));
-                out.push_str(&redact(&text));
-                if !out.ends_with('\n') {
-                    out.push('\n');
+        // 总量预算：时间区间 1.5MB；按文件数/时间窗也收在 1.5MB，
+        // 避免网关侧 2MB 上限截掉**开头**（2026-10-18）。
+        let total_cap = if matches!(range, DiagRange::TimeRange { .. }) {
+            MAX_TOTAL_TIME_RANGE
+        } else {
+            MAX_TOTAL_WINDOW
+        };
+        if out.len() >= total_cap {
+            out.push_str(&format!(
+                "\n---- 已达诊断日志总量上限（{} 字节），其余文件未附加 ----\n",
+                total_cap
+            ));
+            break;
+        }
+        match range {
+            DiagRange::TimeRange { since_ms, until_ms } => {
+                match extract_time_range(path, since_ms, until_ms, per_file_cap) {
+                    Some((text, truncated)) => {
+                        out.push_str(&format!(
+                            "\n---- [{}] {} （录音期间 {} 字节{}）----\n",
+                            idx + 1,
+                            path.display(),
+                            text.len(),
+                            if truncated { "，达上限已截断" } else { "" }
+                        ));
+                        if text.is_empty() {
+                            out.push_str("（该文件在录音期间没有日志行）\n");
+                        } else {
+                            out.push_str(&redact(&text));
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        }
+                    }
+                    None => out.push_str(&format!(
+                        "\n---- [{}] {} 读取失败 ----\n",
+                        idx + 1,
+                        path.display()
+                    )),
                 }
             }
-            None => out.push_str(&format!("\n---- [{}] {} 读取失败 ----\n", idx + 1, path.display())),
+            _ => {
+                let tail = read_tail(path, per_file_cap);
+                match tail {
+                    Some(text) => {
+                        out.push_str(&format!(
+                            "\n---- [{}] {} （尾部 {} 字节）----\n",
+                            idx + 1,
+                            path.display(),
+                            text.len()
+                        ));
+                        out.push_str(&redact(&text));
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                    None => out.push_str(&format!(
+                        "\n---- [{}] {} 读取失败 ----\n",
+                        idx + 1,
+                        path.display()
+                    )),
+                }
+            }
         }
     }
     out
+}
+
+/// 从日志行首解析本地时间戳（`[YYYY-MM-DD HH:MM:SS.mmm]`）；失败返回 None。
+fn parse_line_ts(line: &str) -> Option<i64> {
+    use chrono::TimeZone;
+    let b = line.as_bytes();
+    if b.len() < 25 || b[0] != b'[' || b[24] != b']' {
+        return None;
+    }
+    let s = std::str::from_utf8(&b[1..24]).ok()?;
+    let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.3f").ok()?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// 按时间戳区间抽取日志行（2026-10-16，C3）。
+/// 跨行续行（无时间戳的行，如 System info 的 JSON 块）跟随上一行的取舍。
+/// 返回 (文本, 是否因单文件上限截断)；文件打不开返回 None。
+fn extract_time_range(
+    path: &Path,
+    since_ms: i64,
+    until_ms: i64,
+    cap: usize,
+) -> Option<(String, bool)> {
+    use std::io::BufRead;
+    let file = fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let mut out = String::new();
+    let mut last_ts: Option<i64> = None;
+    let mut truncated = false;
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(ts) = parse_line_ts(&line) {
+            last_ts = Some(ts);
+        }
+        let in_window = last_ts
+            .map(|t| t >= since_ms && t <= until_ms)
+            .unwrap_or(false);
+        if !in_window {
+            continue;
+        }
+        if out.len() + line.len() + 1 > cap {
+            truncated = true;
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Some((out, truncated))
 }
 
 /// 用户在反馈表单里手动挑选的日志文件（「附加日志文件…」按钮，对话框默认定位到 log_dir()）。
@@ -145,7 +290,16 @@ fn recent_log_files(range: DiagRange) -> Vec<PathBuf> {
     if let Some(dir) = dir {
         if let Ok(entries) = fs::read_dir(&dir) {
             let cutoff = match range {
-                DiagRange::LastHours(h) => Some(std::time::SystemTime::now() - std::time::Duration::from_secs(h as u64 * 3600)),
+                DiagRange::LastHours(h) => Some(
+                    std::time::SystemTime::now()
+                        - std::time::Duration::from_secs(h as u64 * 3600),
+                ),
+                // 时间区间模式：只要「区间开始之后还被写过」的文件——它的后半段
+                // 可能包含窗口内的行；具体按行过滤见 extract_time_range。
+                DiagRange::TimeRange { since_ms, .. } => Some(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_millis(since_ms.max(0) as u64),
+                ),
                 DiagRange::LastFiles(_) => None,
             };
             let mut logs: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -172,6 +326,7 @@ fn recent_log_files(range: DiagRange) -> Vec<PathBuf> {
     let cap = match range {
         DiagRange::LastFiles(n) => n,
         DiagRange::LastHours(_) => MAX_FILES_TIME_WINDOW,
+        DiagRange::TimeRange { .. } => MAX_FILES_TIME_WINDOW,
     };
     out.truncate(cap);
     out

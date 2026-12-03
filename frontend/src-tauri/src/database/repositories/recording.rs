@@ -93,6 +93,28 @@ impl RecordingsRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn update_recording_save_state(
+        pool: &SqlitePool,
+        id: &str,
+        duration_ms: Option<i64>,
+        audio_path: Option<&str>,
+        status: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE recordings
+             SET duration_ms = COALESCE(?, duration_ms), audio_path = ?, status = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(duration_ms)
+        .bind(audio_path)
+        .bind(status)
+        .bind(chrono::Utc::now())
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_recording(
         pool: &SqlitePool,
@@ -102,6 +124,7 @@ impl RecordingsRepository {
         source: Option<&str>,
         asr_engine: Option<&str>,
         folder_path: Option<&str>,
+        status: Option<&str>,
     ) -> Result<String, sqlx::Error> {
         let id = format!("recording-{}", uuid::Uuid::new_v4());
         let now = chrono::Utc::now();
@@ -121,7 +144,7 @@ impl RecordingsRepository {
         .bind(source.unwrap_or("realtime"))
         .bind(asr_engine)
         .bind(Option::<String>::None) // language
-        .bind("completed")
+        .bind(status.unwrap_or("completed"))
         .execute(pool)
         .await?;
 

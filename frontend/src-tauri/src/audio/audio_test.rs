@@ -1,14 +1,22 @@
 // audio/audio_test.rs
 //
 // Audio-test mode for the realtime-transcription setup dialog.
-// Plays example_audio.wav through the default output device while capturing
-// microphone + system audio through the same pipeline used by meeting recording.
-// The selected ASR model transcribes the mixed stream and results are streamed
-// to the frontend via the `audio-test-transcript` event.
+// Plays an `example_audio_<lang>.wav` (falling back to example_audio.wav) through
+// the default output device while capturing microphone + system audio through the
+// same pipeline used by meeting recording. The selected ASR model transcribes the
+// mixed stream and results are streamed to the frontend via the
+// `audio-test-transcript` event.
+//
+// 语言化（2026-10-16）：测试弹窗可选测试语言，前后端约定：
+//   · 前端传规范语言码（zh/en/ja/ko/yue/es/fr/de/it/pt/ru/vi）；
+//   · 后端按码选 `example_audio_<code>.wav`（缺文件回退默认 WAV）；
+//   · 测试期间引擎读「语言覆盖」（crate::set_audio_test_language），
+//     不改用户全局语言偏好 —— 录完测试不影响正式录音的识别语言。
 
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,10 +42,44 @@ static AUDIO_TEST_SESSION: Mutex<Option<AudioTestSession>> = Mutex::new(None);
 /// start 在关键检查点读取它并自行清理退出。会话注册后则走会话内的 cancelled 标志。
 static CURRENT_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
-/// 进程级缓存：example_audio.wav 的 24k→48k sinc 重采样耗时 ~5.6s，
-/// 每次测试都重做会让「点开始 → 出声」等待接近 9 秒（用户感知为「加载时间长」）。
-/// 文件内容固定，首次测试时算一次，之后的测试直接复用。
-static RESAMPLED_WAV_CACHE: OnceLock<Arc<Vec<f32>>> = OnceLock::new();
+/// 进程级缓存：测试 WAV 的重采样（16k/24k→48k sinc）耗时数秒，每次测试都重做
+/// 会让「点开始 → 出声」等待明显。文件内容固定，**按文件分键**缓存
+/// （2026-10-16 语言化：不同语言是不同的 WAV 文件）。
+static RESAMPLED_WAV_CACHE: std::sync::LazyLock<Mutex<HashMap<String, Arc<Vec<f32>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 测试会话环境复位：免计费 + 语言覆盖（所有退出路径共用，避免泄漏到正式录音）。
+fn reset_test_env() {
+    transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+    crate::set_audio_test_language(None);
+}
+
+/// 测试语言码 → 音频文件代码（只允许 [a-z0-9-]，防路径注入；空/非法 → "default"）。
+fn test_audio_code(language: Option<&str>) -> String {
+    let raw = language.unwrap_or("").trim().to_ascii_lowercase();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 解析测试 WAV 路径：优先打包资源目录，dev 模式回退源码目录（CARGO_MANIFEST_DIR）。
+fn resolve_test_wav<R: Runtime>(app: &AppHandle<R>, file_name: &str) -> Option<std::path::PathBuf> {
+    app.path()
+        .resource_dir()
+        .ok()
+        .map(|d| d.join(file_name))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(file_name);
+            p.exists().then_some(p)
+        })
+}
 
 struct WavPlaybackController {
     stop_flag: Arc<AtomicBool>,
@@ -63,6 +105,8 @@ struct AudioTestSession {
     wav_playback: Option<WavPlaybackController>,
     samples: Arc<Vec<f32>>,
     source_rate: u32,
+    /// 测试音播放到哪台设备：与本次采集的系统音频设备一致（None = 系统默认）。
+    playback_device: Option<String>,
     /// 会话被 stop 时置位；start 任务在等待/播放检查点读取并放弃继续。
     cancelled: Arc<AtomicBool>,
     /// 注销 transcript-update 监听的闭包（stop 与 Drop 二选一执行）。
@@ -94,6 +138,7 @@ pub async fn start_audio_test<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     remote_asr_model: Option<String>,
+    language: Option<String>,
 ) -> Result<f32, String> {
     // 先停掉任何残留会话再启动：前端「停止→启动」两步之间旧会话可能尚未清理完，
     // 直接返回「正在进行中」会让重新测试偶发失败。停旧开新保证只有一个采集管线。
@@ -113,6 +158,11 @@ pub async fn start_audio_test<R: Runtime>(
     // 音频测试免计费：测试期间的远程流式会话带 free=1（网关记 0 积分消耗）。
     // 所有提前返回路径都必须复位，否则下一次录音会被误判成免费。
     transcription::remote_asr_streaming_provider::set_asr_free_billing(true);
+    // 语言覆盖（2026-10-16 测试语言化）：本次测试期间引擎读所选语言；
+    // 不变更用户全局偏好（录音路径不受影响）。所有退出路径经 reset_test_env 复位。
+    crate::set_audio_test_language(Some(
+        language.clone().unwrap_or_else(|| "auto".to_string()),
+    ));
 
     // 取消信号：在会话注册进 AUDIO_TEST_SESSION 之前（校验/建流窗口）收到 stop 时，
     // stop 会把该标志置位，start 在检查点读到后自行清理退出。
@@ -160,40 +210,42 @@ pub async fn start_audio_test<R: Runtime>(
     // 2. Validate / load the model before opening the audio pipeline.
     if let Err(e) = transcription::validate_transcription_model_ready(&app).await {
         error!("Audio test model validation failed: {}", e);
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+        reset_test_env();
         return Err(format!(
             "ASR 模型加载失败：{}。请返回上一步更换模型后再试。",
             e
         ));
     }
 
-    // 3. Resolve the test WAV resource path.
+    // 3. Resolve the test WAV resource path（2026-10-16 语言化）。
     //    dev 模式下 app.path().resource_dir() 可能报 "unknown path"（未打包无资源目录），
     //    此时回退到源码目录（CARGO_MANIFEST_DIR = frontend/src-tauri）。
-    let wav_path = app
-        .path()
-        .resource_dir()
-        .ok()
-        .map(|d| d.join("example_audio.wav"))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("example_audio.wav")
-        });
+    //    按语言码找 example_audio_<code>.wav；该语言无文件时回退默认 example_audio.wav。
+    let audio_code = test_audio_code(language.as_deref());
+    let lang_file = format!("example_audio_{}.wav", audio_code);
+    let wav_path = resolve_test_wav(&app, &lang_file)
+        .or_else(|| resolve_test_wav(&app, "example_audio.wav"))
+        .ok_or_else(|| {
+            reset_test_env();
+            format!(
+                "找不到测试音频文件（{} 或 example_audio.wav）。请确认应用已正确打包。",
+                lang_file
+            )
+        })?;
+    info!(
+        "🔊 音频测试语料: {}（语言码 {}）",
+        wav_path.display(),
+        audio_code
+    );
 
-    if !wav_path.exists() {
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
-        return Err(format!(
-            "找不到测试音频文件: {}。请确认应用已正确打包。",
-            wav_path.display()
-        ));
-    }
-
-    // 预重采样到 48kHz（P0 修复 + 进程级缓存）：example_audio.wav 是 24kHz，
-    // sinc 重采样耗时 ~5.6s，原先每次测试都在这里重做，且「缓存进会话」随会话
-    // 结束即失效——每次测试都重新付这笔时间。改为进程级 OnceLock 缓存，首次算一次，
-    // 之后的测试（含 X-ASR/远程切换重启）零等待。
-    let samples: Arc<Vec<f32>> = if let Some(cached) = RESAMPLED_WAV_CACHE.get() {
-        cached.clone()
+    // 预重采样到 48kHz（P0 修复 + 进程级按文件缓存）：测试 WAV 常见 16k/24kHz，
+    // sinc 重采样耗时数秒，原先每次测试都在这里重做，且「缓存进会话」随会话
+    // 结束即失效——每次测试都重新付这笔时间。改为进程级**按文件**缓存，每个语言
+    // 首次算一次，之后（含切语言/切模型重启）零等待。
+    let cache_key = wav_path.to_string_lossy().to_string();
+    let cached = RESAMPLED_WAV_CACHE.lock().unwrap().get(&cache_key).cloned();
+    let samples: Arc<Vec<f32>> = if let Some(cached) = cached {
+        cached
     } else {
         let wav_bytes = std::fs::read(&wav_path).map_err(|e| format!("读取测试音频失败: {}", e))?;
         let (parsed, parsed_rate) =
@@ -209,7 +261,7 @@ pub async fn start_audio_test<R: Runtime>(
             match res {
                 Ok(v) => v,
                 Err(e) => {
-                    transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+                    reset_test_env();
                     return Err(e);
                 }
             }
@@ -222,9 +274,12 @@ pub async fn start_audio_test<R: Runtime>(
             resampled.len(),
             t_resample.elapsed()
         );
+        let arc = Arc::new(resampled);
         RESAMPLED_WAV_CACHE
-            .get_or_init(|| Arc::new(resampled))
-            .clone()
+            .lock()
+            .unwrap()
+            .insert(cache_key, arc.clone());
+        arc
     };
     let source_rate = 48000u32;
 
@@ -272,7 +327,7 @@ pub async fn start_audio_test<R: Runtime>(
             )
             .await
             .map_err(|e| {
-                transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+                reset_test_env();
                 format!("启动音频采集失败: {}", e)
             })?
     } else {
@@ -284,7 +339,7 @@ pub async fn start_audio_test<R: Runtime>(
             )
             .await
             .map_err(|e| {
-                transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+                reset_test_env();
                 format!("启动音频采集失败: {}", e)
             })?
     };
@@ -298,7 +353,7 @@ pub async fn start_audio_test<R: Runtime>(
     // 取消检查点：启动（校验/建流）期间用户已点停止 → 自行清理后静默退出。
     if cancel.load(Ordering::Relaxed) {
         info!("🎧 Audio test cancelled during startup (before transcription task)");
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+        reset_test_env();
         let _ = manager.stop_streams_and_force_flush().await;
         manager.cleanup_without_save().await;
         return Ok(duration_seconds);
@@ -345,15 +400,10 @@ pub async fn start_audio_test<R: Runtime>(
         .get_state()
         .get_system_device()
         .map(|d| d.name.clone());
-    let mut monitoring_names = Vec::new();
-    if let Some(name) = mic_name {
-        monitoring_names.push(name);
-    }
-    if let Some(name) = sys_name {
-        monitoring_names.push(name);
-    }
-    if !monitoring_names.is_empty() {
-        let _ = simple_level_monitor::start_monitoring(app.clone(), monitoring_names).await;
+    // 记下实际采集的系统音频设备：测试音要播放到同一台设备上才能被回环录到
+    let playback_device_name = sys_name.clone();
+    if mic_name.is_some() || sys_name.is_some() {
+        let _ = simple_level_monitor::start_monitoring(app.clone(), mic_name, sys_name).await;
     }
 
     // ⚠️ 关键：先注册会话再进入等待。此前注册推迟到播放开始之后，导致
@@ -369,6 +419,7 @@ pub async fn start_audio_test<R: Runtime>(
             wav_playback: None,
             samples: samples.clone(),
             source_rate,
+            playback_device: playback_device_name.clone(),
             cancelled: cancel.clone(),
             unlisten: Some(unlisten),
         });
@@ -390,9 +441,11 @@ pub async fn start_audio_test<R: Runtime>(
         remaining_ms -= step;
     }
 
-    // 9. Start playback of the test WAV on the default output device.  The
-    //    system-audio capture loopback will pick it up and mix it with the mic.
-    let (wav_playback, playback_ready) = spawn_wav_playback(samples.to_vec(), source_rate);
+    // 9. Start playback of the test WAV on the output device whose loopback we
+    //    are capturing (previously always the default device — when the user
+    //    picked another system-audio device the self-test could never hear it).
+    let (wav_playback, playback_ready) =
+        spawn_wav_playback(samples.to_vec(), source_rate, playback_device_name);
     let ready_result = tokio::task::spawn_blocking(move || {
         playback_ready.recv_timeout(Duration::from_secs(5)).ok()
     })
@@ -400,7 +453,7 @@ pub async fn start_audio_test<R: Runtime>(
     .unwrap_or(None);
     if cancel.load(Ordering::Relaxed) {
         // 播放流刚建好但用户已停止：立即停掉播放线程，避免测试音继续外放
-        transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+        reset_test_env();
         wav_playback.stop();
         wav_playback.join();
         return Ok(duration_seconds);
@@ -426,7 +479,7 @@ pub async fn start_audio_test<R: Runtime>(
                 session.wav_playback = Some(wav_playback);
             }
             None => {
-                transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+                reset_test_env();
                 wav_playback.stop();
                 wav_playback.join();
                 return Ok(duration_seconds);
@@ -450,8 +503,8 @@ async fn stop_internal() {
         guard.take()
     };
 
-    // 测试会话结束：复位免计费标志（无论是否有会话）
-    transcription::remote_asr_streaming_provider::set_asr_free_billing(false);
+    // 测试会话结束：复位测试环境（免计费标志 + 语言覆盖，无论是否有会话）
+    reset_test_env();
 
     let Some(mut session) = session_opt else {
         // 启动早期阶段（校验模型/建流中，会话尚未注册）：置位取消信号，
@@ -510,10 +563,14 @@ pub async fn stop_audio_test<R: Runtime>(_app: AppHandle<R>) -> Result<(), Strin
 pub async fn replay_audio_test<R: Runtime>(app: AppHandle<R>) -> Result<f32, String> {
     info!("🔁 Replaying audio test WAV");
 
-    let (samples, source_rate) = {
+    let (samples, source_rate, playback_device) = {
         let guard = AUDIO_TEST_SESSION.lock().unwrap();
         match guard.as_ref() {
-            Some(session) => (session.samples.clone(), session.source_rate),
+            Some(session) => (
+                session.samples.clone(),
+                session.source_rate,
+                session.playback_device.clone(),
+            ),
             None => return Err("没有正在进行的音频测试".to_string()),
         }
     };
@@ -530,7 +587,8 @@ pub async fn replay_audio_test<R: Runtime>(app: AppHandle<R>) -> Result<f32, Str
         }
     }
 
-    let (wav_playback, playback_ready) = spawn_wav_playback(samples.to_vec(), source_rate);
+    let (wav_playback, playback_ready) =
+        spawn_wav_playback(samples.to_vec(), source_rate, playback_device);
     let ready_result = tokio::task::spawn_blocking(move || {
         playback_ready.recv_timeout(Duration::from_secs(5)).ok()
     })
@@ -558,11 +616,34 @@ pub async fn replay_audio_test<R: Runtime>(app: AppHandle<R>) -> Result<f32, Str
     Ok(duration_seconds)
 }
 
+/// Find the output device to play the test WAV on: the named device when it is
+/// present (the one whose loopback is being captured), otherwise the default.
+fn resolve_playback_device(host: &cpal::Host, device_name: Option<&str>) -> Option<cpal::Device> {
+    if let Some(wanted) = device_name {
+        if let Ok(mut outputs) = host.output_devices() {
+            if let Some(device) = outputs.find(|d| {
+                d.name()
+                    .map(|n| super::devices::same_device_name(&n, wanted))
+                    .unwrap_or(false)
+            }) {
+                return Some(device);
+            }
+        }
+        warn!(
+            "🔊 WAV playback: output device '{}' not found, falling back to default",
+            wanted
+        );
+    }
+    host.default_output_device()
+}
+
 /// Spawn a CPAL playback thread that plays the decoded mono WAV samples through
-/// the default output device.  The returned controller can stop playback early.
+/// `output_device_name` (or the default output device when `None`).  The
+/// returned controller can stop playback early.
 fn spawn_wav_playback(
     samples: Vec<f32>,
     source_rate: u32,
+    output_device_name: Option<String>,
 ) -> (WavPlaybackController, std::sync::mpsc::Receiver<()>) {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_flag_thread = stop_flag.clone();
@@ -573,15 +654,16 @@ fn spawn_wav_playback(
         let host = match cpal::default_host() {
             h => h,
         };
-        let device = match host.default_output_device() {
+        let device = match resolve_playback_device(&host, output_device_name.as_deref()) {
             Some(d) => d,
             None => {
-                error!("No default output device for WAV playback");
+                error!("No output device for WAV playback");
                 return;
             }
         };
         info!(
-            "🔊 WAV playback: default output device resolved in {:.1?}",
+            "🔊 WAV playback: output device '{}' resolved in {:.1?}",
+            device.name().unwrap_or_default(),
             t0.elapsed()
         );
 

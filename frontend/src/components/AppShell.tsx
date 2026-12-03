@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
 import { FileText, History, Settings, Minus, Square, X, Copy, Languages, Eraser, User, Volume2, AlertTriangle } from 'lucide-react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -15,13 +15,15 @@ import { useRecordingStateSync } from '@/hooks/useRecordingStateSync'
 import { useTranscriptionStatus } from '@/hooks/useTranscriptionStatus'
 import { useTranscriptionErrorToasts } from '@/hooks/useTranscriptionErrorToasts'
 import { useRetranscriptionEvents } from '@/hooks/useRetranscriptionEvents'
+import { useOrphanRecoveryNotice } from '@/hooks/useOrphanRecoveryNotice'
 import { useRecordingTimer } from '@/hooks/useRecorder'
 import { WelcomeDialog } from '@/components/onboarding/WelcomeDialog'
 import { RemoteMessages } from '@/components/RemoteMessages'
 import { UpdateBanner } from '@/components/UpdateBanner'
 import { ImportantNoticeBanner } from '@/components/ImportantNoticeBanner'
 import { LowCreditBanner } from '@/components/LowCreditBanner'
-import { clearAllModelBackends, warmRemoteStreaming } from '@/services/ipc'
+import { clearAllModelBackends, warmRemoteStreaming, onRecordingError } from '@/services/ipc'
+import { recordDiagEvent } from '@/lib/frontendDiag'
 import { useRemoteCatalogStore } from '@/stores/remoteCatalogStore'
 import { useAppStore } from '@/state'
 import { useTranslatePageStore } from '@/stores/translatePageStore'
@@ -116,6 +118,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useTranscriptionStatus()
   // 离线（重）识别事件全局监听：切页面不丢进度、完成仍有提示（见该 hook 注释）
   useRetranscriptionEvents()
+  // 孤儿录音恢复提示（2026-10-16，A5：启动时恢复中断录音后给用户可见提示）
+  useOrphanRecoveryNotice()
+  // 录音错误全局监听（2026-10-16，P1-① 第 4 项）：后端 recording-error 事件
+  // （可恢复音频错误累计 / 设备异常）此前**没有任何前端消费者** —— 自动停录时
+  // 用户完全无感（10-12「半死录音」状态）。这里做全局 toast + 诊断留痕。
+  const tRef = useRef(t)
+  tRef.current = t
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    onRecordingError((msg) => {
+      recordDiagEvent('recording_error', msg)
+      toast.error(tRef.current.recRecordingError.replace('{error}', msg), { duration: 10000 })
+    })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [])
+
   // 版本号从 Tauri 运行时读取（跟随 tauri.conf.json，不再硬编码）
   const [version, setVersion] = useState('')
   useEffect(() => {
@@ -141,19 +168,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // 点击回到实时转录页。时长与录音页主计时器共用 recordingDuration（暂停时冻结）；
   // 计时器全局挂载在这里，切到别的页面也不会停走。
   const isRecording = useAppStore((s) => s.isRecording)
+  const isPaused = useAppStore((s) => s.isPaused)
   const recordingDuration = useAppStore((s) => s.recordingDuration)
   const asrStopReason = useAppStore((s) => s.asrStopReason)
+  // 暂停只覆盖健康/重连提示；积分、配置和真实采集故障优先，不能被暂停文案掩盖。
+  const showPaused =
+    isPaused && (!asrStopReason || asrStopReason === 'reconnecting')
   useRecordingTimer()
 
-  // 「识别已停止」胶囊文案：原因来自 Rust 事件（积分不足/服务不可用），
+  // 「识别已停止」胶囊文案：原因来自 Rust 事件（积分不足/服务不可用/重连中/采集异常），
   // 点击仍回到实时转录页（那里可切模型或停止录音）。
   const stoppedText =
     asrStopReason === 'credits'
       ? t.recAsrStoppedCredits
       : asrStopReason === 'config' || asrStopReason === 'unavailable'
         ? t.recAsrStoppedConfig
-        : t.recAsrStopped
+        : asrStopReason === 'reconnecting'
+          ? t.recAsrReconnecting
+          : asrStopReason === 'audio_stalled'
+            ? t.recAsrStoppedAudioStalled
+            : t.recAsrStopped
   const stoppedTitle = stoppedText
+  const showStopped = !!asrStopReason && !showPaused
 
   // 清空：实时转录/翻译页的显示文本随时可清（纯显示态，不影响后端录音数据与已保存文件）；
   // 模型后台只在非录音时清（录音中本地 ASR/翻译模型正在工作，卸载会中断转写——用户已拍板）
@@ -253,20 +289,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => router.push('/')}
               className={
-                asrStopReason
+                showStopped
                   ? 'flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium text-amber-700 transition-colors hover:bg-muted dark:text-amber-400'
                   : 'flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium text-red-600 transition-colors hover:bg-muted dark:text-red-400'
               }
-              title={asrStopReason ? stoppedTitle : t.recBackToLive}
+              title={showPaused ? t.recPaused : showStopped ? stoppedTitle : t.recBackToLive}
             >
-              {asrStopReason ? (
+              {showStopped ? (
                 // 识别已停止：不再脉冲（脉冲=还在识别），改成静态三角，颜色转琥珀
                 <AlertTriangle className="h-3 w-3" />
               ) : (
-                <span className="h-1.5 w-1.5 rounded-full bg-red-500 animate-pulse" />
+                <span className={showPaused ? 'h-1.5 w-1.5 rounded-full bg-amber-500' : 'h-1.5 w-1.5 rounded-full bg-red-500 animate-pulse'} />
               )}
               <span className="tabular-nums">{formatDuration(recordingDuration)}</span>
-              <span>{asrStopReason ? stoppedText : t.recLiveTranscribing}</span>
+              <span>{showPaused ? t.recPaused : showStopped ? stoppedText : t.recLiveTranscribing}</span>
             </button>
           )}
           {version && (

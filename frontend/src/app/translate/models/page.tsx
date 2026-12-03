@@ -14,14 +14,13 @@ import { useLanguageStore } from '@/stores/languageStore'
 import {
   useTtsDefaultVoiceStore,
   getLangName,
-  defaultConfigForLang,
+  resolveTtsConfig,
 } from '@/stores/ttsDefaultVoiceStore'
 import { useMessages } from '@/i18n/useMessages'
 import { defaultTargetLang, getTranslateTargetLangs } from '@/lib/translateTargetLangs'
 import {
   formatModelPrice,
   remoteModelDisplayName,
-  remoteModelOptionLabel,
   useRemoteModelChoice,
 } from '@/lib/remoteModelChoice'
 import { ModelSelectCard, type ModelCardBadge } from '@/components/models/ModelSelectCard'
@@ -42,7 +41,7 @@ export default function TranslateModelsPage() {
   const [remoteEnabled, setRemoteEnabled] = useState(false)
 
   // 远程翻译 / TTS 模型选择（与后端远程模型同步，目录按推荐置顶）
-  const remoteTranslate = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate' })
+  const remoteTranslate = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate_manual' })
   const remoteTts = useRemoteModelChoice('tts')
   // 语音播报的默认音色（2026-09-23 起**按语种**存，见 ttsDefaultVoiceStore）。
   // 这里展示「当前翻译目标语言」实际会用的音色，与翻译页播放译文的行为一致——
@@ -58,10 +57,11 @@ export default function TranslateModelsPage() {
   //   修法：selector 只取**稳定引用**（byLang 记录），派生对象交给 useMemo。
   //   同理：不要在任何 zustand selector 里调用会构造新对象/新数组的方法。
   const byLang = useTtsDefaultVoiceStore((s) => s.byLang)
-  const ttsDefault = useMemo(
-    () => byLang[targetLang] ?? defaultConfigForLang(targetLang, remoteTts.models),
+  const ttsResolution = useMemo(
+    () => resolveTtsConfig(targetLang, remoteTts.models, byLang[targetLang]),
     [byLang, targetLang, remoteTts.models],
   )
+  const ttsDefault = ttsResolution.config
   const ttsVoiceCustom = !!byLang[targetLang]
 
   useEffect(() => {
@@ -90,7 +90,15 @@ export default function TranslateModelsPage() {
     [setTargetLang],
   )
 
-  const selectedTtsModel = remoteTts.models.find((m) => m.id === remoteTts.value)
+  const selectedTtsModel = remoteTts.models.find((m) => m.id === ttsDefault.model)
+  const ttsErrorMessage = ttsResolution.error
+    ? {
+        'catalog-loading': t.trTtsCatalogUnavailable,
+        'model-unavailable': t.trTtsModelUnavailable,
+        'unsupported-language': t.trTtsUnsupportedCombination,
+        'invalid-voice': t.trTtsInvalidVoice,
+      }[ttsResolution.error]
+    : null
 
   const remoteBadges = (recommended?: boolean): ModelCardBadge[] => [
     { text: t.recBadgeRemote, tone: 'remote' },
@@ -141,18 +149,6 @@ export default function TranslateModelsPage() {
       {remoteEnabled && remoteTts.models.length > 0 && (
         <section className="shrink-0 flex flex-col gap-2">
           <h2 className="text-sm font-medium">{t.trTtsSection}</h2>
-          <select
-            className="h-8 w-full sm:max-w-[360px] rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none"
-            value={remoteTts.value}
-            onChange={(e) => remoteTts.set(e.target.value)}
-            title={`${t.trRemoteModel} (TTS)`}
-          >
-            {remoteTts.models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {remoteModelOptionLabel(m, t)}
-              </option>
-            ))}
-          </select>
           {selectedTtsModel && (
             <ModelSelectCard
               title={remoteModelDisplayName(selectedTtsModel)}
@@ -167,12 +163,13 @@ export default function TranslateModelsPage() {
             <span>
               {t.trDefaultVoice}（{getLangName(targetLang)}）：
               {ttsDefault.voice?.trim() || t.trVoiceProviderDefault}
-
+              {' · '}{ttsVoiceCustom ? t.ttsStatusCustom : t.ttsStatusDefault}
             </span>
             <Link href="/tts" className="text-primary hover:underline">
               {t.trGotoTtsPage}
             </Link>
           </div>
+          {ttsErrorMessage && <p className="text-xs text-destructive">{ttsErrorMessage}</p>}
         </section>
       )}
     </div>

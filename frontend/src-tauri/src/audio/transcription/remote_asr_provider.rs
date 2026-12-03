@@ -99,6 +99,8 @@ impl TranscriptionProvider for RemoteAsrProvider {
         audio: Vec<f32>,
         language: Option<String>,
     ) -> Result<TranscriptResult, TranscriptionError> {
+        crate::audio::transcription::ensure_remote_enabled()
+            .map_err(TranscriptionError::EngineFailed)?;
         let api_base = crate::audio::transcription::remote_api_base().ok_or_else(|| {
             TranscriptionError::EngineFailed("远程服务未配置（缺少服务器地址）".to_string())
         })?;
@@ -263,6 +265,29 @@ impl TranscriptionProvider for RemoteAsrProvider {
                 audio_end_time,
                 duration,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod remote_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_asr_refuses_before_network_when_remote_disabled() {
+        let _guard = crate::audio::transcription::engine::lock_remote_enabled_for_test();
+        crate::audio::transcription::set_remote_enabled(false);
+        let provider = RemoteAsrProvider::new(
+            "http://127.0.0.1:9/v1".to_string(),
+            "unused".to_string(),
+        );
+        let result = provider.transcribe(vec![0.0; 160], None).await;
+        match result {
+            Err(TranscriptionError::EngineFailed(message)) => {
+                assert!(message.contains("远程服务已关闭"), "实际错误：{message}")
+            }
+            Err(other) => panic!("预期关闭错误，实际：{other:?}"),
+            Ok(_) => panic!("关闭远程服务后批量 ASR 不得发起请求"),
         }
     }
 }

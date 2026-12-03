@@ -50,6 +50,9 @@ export function useSummaryGeneration(
   /** 思维链全文（2026-09-24）：面板里可折叠展示「AI 思考过程」，参考 mig 的
    *  AiSummaryResultPanel（amber 折叠块）。同样**绝不并入 result**。 */
   const [thinking, setThinking] = useState('')
+  /** 失败信息（2026-10-17）：本地总结失败时把 code 一起暴露给结果面板，
+   *  用于给「改用云端总结」入口 —— 只提示，绝不自动切换。 */
+  const [error, setError] = useState<{ text: string; code?: string } | null>(null)
   const requestIdRef = useRef<string | null>(null)
   const resultRef = useRef('')
   const thinkRef = useRef('')
@@ -88,11 +91,21 @@ export function useSummaryGeneration(
       // done 且 truncated=true：输出顶到 max_tokens 被截断（半截也照常保存，面板加警告）
       setTruncated(e.kind === 'done' && e.truncated === true)
       if (e.kind === 'error') {
+        setError({ text: e.text, code: e.code })
         toast.error(tRef.current.sumGenFailed.replace('{error}', e.text))
-      } else if (resultRef.current.trim()) {
-        summarySave(recordingId, source, resultRef.current)
-          .then(() => onSavedRef.current?.())
-          .catch(() => {})
+      } else {
+        // done 携带后端最终全文（已去掉 stop token / 模板尾巴）。
+        // 流式 token 是逐字发出的，可能短暂带出 <|im_end|> 之类的标记；
+        // 这里用最终全文覆盖一次，保证界面与保存内容干净。
+        if (e.kind === 'done' && e.text.trim()) {
+          resultRef.current = e.text
+          setResult(e.text)
+        }
+        if (resultRef.current.trim()) {
+          summarySave(recordingId, source, resultRef.current)
+            .then(() => onSavedRef.current?.())
+            .catch(() => {})
+        }
       }
     })
       .then((u) => {
@@ -117,10 +130,13 @@ export function useSummaryGeneration(
           : (params.apiConfig ?? null)
       // 思考模式的思维链**算在 completion 配额里**（2026-09-24 实测：4096 被推理吃光→正文 0 字），
       // 所以总结要留足正文余量。网关侧对 summary 另有 8192 兜底，这里保持一致。
+      // ⚠️ 本地 llama-helper 的上下文固定 8192：提示词（长会议可达 2~3k token）+
+      // 输出 8192 会直接顶穿上下文（2026-10-17 实测 2596 token 提示词）；本地给 3072
+      // 足够写完整纪要，也给预填充/生成留出余量，避免无谓的长耗时。
       const invokePromise =
         params.method === 'local'
           ? summaryLocalGenerate(requestId, params.prompt, {
-              maxTokens: 8192,
+              maxTokens: 3072,
               modelId: params.localModelId || undefined,
             })
           : summaryGenerate(requestId, apiConfig!, params.prompt, { maxTokens: 8192 })
@@ -131,6 +147,7 @@ export function useSummaryGeneration(
       setThinking('')
       setResult('')
       setTruncated(false)
+      setError(null)
       setStreaming(true)
       try {
         await invokePromise
@@ -158,6 +175,7 @@ export function useSummaryGeneration(
     setThinking('')
     setResult('')
     setTruncated(false)
+    setError(null)
   }, [])
 
   /** 直接回填内容（只读模式加载已保存总结） */
@@ -166,5 +184,5 @@ export function useSummaryGeneration(
     setResult(text)
   }, [])
 
-  return { result, streaming, thinkingChars, thinking, truncated, start, stop, reset, setContent }
+  return { result, streaming, thinkingChars, thinking, truncated, error, start, stop, reset, setContent }
 }

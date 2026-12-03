@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Check, Copy, Sparkles } from 'lucide-react'
 import { apiUpdateSegmentText, getSpeakerNames, setSpeakerName, summaryLoad, getOfflineRecognitionInfo } from '@/services/ipc'
@@ -13,6 +13,7 @@ import { ExportMenu } from './ExportMenu'
 import { SummaryDialog } from './SummaryDialog'
 import { SummaryResultDialog } from './SummaryResultDialog'
 import { formatSegmentTime } from './format'
+import { RecordingAudioPlayer, type RecordingAudioPlayerHandle } from './RecordingAudioPlayer'
 
 export type ResultTab = 'realtime' | 'offline'
 
@@ -68,11 +69,57 @@ export function RecordingDetail({
   const [hasSavedSummary, setHasSavedSummary] = useState(false)
   // 总结模板选中项（与 SummaryDialog 共享；主页面的行内选择器已移除，选择在弹窗内进行）
   const [summaryPromptId, setSummaryPromptId] = useState('simple')
+  // 播放器只汇报「当前段 id 变化」，而不是把每次 timeupdate 都提升到详情组件。
+  const playerRef = useRef<RecordingAudioPlayerHandle | null>(null)
+  const transcriptListRef = useRef<HTMLDivElement | null>(null)
+  const segmentRefs = useRef(new Map<string, HTMLDivElement>())
+  const autoScrollingRef = useRef(false)
+  const autoScrollTimerRef = useRef<number | null>(null)
+  // 单击 seek / 双击编辑的区分定时器（双击时取消单击 seek）
+  const clickTimerRef = useRef<number | null>(null)
+  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null)
+  const [followPlayback, setFollowPlayback] = useState(true)
+  const handleActiveSegmentChange = useCallback((segmentId: string | null) => {
+    setActiveSegmentId((previous) => (previous === segmentId ? previous : segmentId))
+  }, [])
 
   // 实时结果：录音时保存的段落（source 为 'Audio'/空）；离线结果：再次优化识别的段落
   const realtimeSegments = details?.segments.filter((s) => s.source !== 'offline_asr') ?? []
   const offlineSegments = details?.segments.filter((s) => s.source === 'offline_asr') ?? []
   const segments = activeTab === 'realtime' ? realtimeSegments : offlineSegments
+
+  useEffect(() => {
+    setActiveSegmentId(null)
+    setFollowPlayback(true)
+    // 换录音时丢弃上一条录音尚未触发的「单击 seek」。
+    if (clickTimerRef.current != null) {
+      window.clearTimeout(clickTimerRef.current)
+      clickTimerRef.current = null
+    }
+  }, [details?.id])
+
+  // 当前段变化时才滚动；用户用滚轮/触摸板或拖动滚动条后暂停跟随，可重新勾选恢复。
+  useEffect(() => {
+    if (!followPlayback || !activeSegmentId) return
+    const container = transcriptListRef.current
+    const element = segmentRefs.current.get(activeSegmentId)
+    if (!container || !element) return
+    const containerRect = container.getBoundingClientRect()
+    const elementRect = element.getBoundingClientRect()
+    const top = container.scrollTop + elementRect.top - containerRect.top -
+      (container.clientHeight - elementRect.height) / 2
+    autoScrollingRef.current = true
+    container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
+    if (autoScrollTimerRef.current != null) window.clearTimeout(autoScrollTimerRef.current)
+    autoScrollTimerRef.current = window.setTimeout(() => {
+      autoScrollingRef.current = false
+    }, 500)
+  }, [activeSegmentId, followPlayback])
+
+  useEffect(() => () => {
+    if (autoScrollTimerRef.current != null) window.clearTimeout(autoScrollTimerRef.current)
+    if (clickTimerRef.current != null) window.clearTimeout(clickTimerRef.current)
+  }, [])
 
   // 读会议文件夹里的说话人命名表（speakers.json）+ 离线识别摘要
   //
@@ -233,6 +280,11 @@ export function RecordingDetail({
     if (onTabChange) onTabChange(tab)
     else setInnerTab(tab)
     setEditingSegmentId(null)
+    // 切 tab 后段落时间轴变了：取消尚未触发的单击 seek，避免跳到另一套时间轴。
+    if (clickTimerRef.current != null) {
+      window.clearTimeout(clickTimerRef.current)
+      clickTimerRef.current = null
+    }
   }
 
   const tabCls = (tab: ResultTab) =>
@@ -273,6 +325,20 @@ export function RecordingDetail({
                 disabled={segments.length === 0}
               />
             </div>
+          </div>
+
+          {/* 两个结果 tab 共用同一播放器；放在条件内容外，切 tab 不暂停、不丢进度。 */}
+          <div className="mb-1 shrink-0">
+            <RecordingAudioPlayer
+              ref={playerRef}
+              recordingId={details.id}
+              audioPath={details.audio_path}
+              recordingStatus={details.status}
+              segments={segments}
+              onActiveSegmentChange={handleActiveSegmentChange}
+              followPlayback={followPlayback}
+              onFollowPlaybackChange={setFollowPlayback}
+            />
           </div>
 
           {/* 离线 tab：显示实际用于离线识别的模型 + 音频时长 + 识别耗时（metadata.json 记录） */}
@@ -341,7 +407,34 @@ export function RecordingDetail({
             )}
           </div>
 
-          <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
+          <div
+            ref={transcriptListRef}
+            className="flex-1 min-h-0 overflow-y-auto custom-scrollbar"
+            onWheel={() => {
+              autoScrollingRef.current = false
+              if (followPlayback && activeSegmentId) setFollowPlayback(false)
+            }}
+            onTouchMove={() => {
+              autoScrollingRef.current = false
+              if (followPlayback && activeSegmentId) setFollowPlayback(false)
+            }}
+            onScroll={() => {
+              // 平滑滚动可能持续超过 500ms：只要还在自动滚动就不断续期，
+              // 避免自动跟随自身触发的 onScroll 把「跟随播放」误关掉。
+              if (autoScrollingRef.current) {
+                if (autoScrollTimerRef.current != null) {
+                  window.clearTimeout(autoScrollTimerRef.current)
+                }
+                autoScrollTimerRef.current = window.setTimeout(() => {
+                  autoScrollingRef.current = false
+                }, 150)
+                return
+              }
+              if (followPlayback && activeSegmentId) {
+                setFollowPlayback(false)
+              }
+            }}
+          >
             {/* 说话人图例（离线识别开启说话人分离时显示；点击名字可重命名） */}
             {activeTab === 'offline' && speakerIds.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
@@ -450,16 +543,52 @@ export function RecordingDetail({
                 ) : (
                   <div
                     key={seg.id}
-                    className="flex items-start gap-3 px-2 py-1.5 rounded-md hover:bg-muted/60"
-                    title={t.histDoubleClickEdit}
-                    onDoubleClick={() => {
+                    ref={(element) => {
+                      if (element) segmentRefs.current.set(seg.id, element)
+                      else segmentRefs.current.delete(seg.id)
+                    }}
+                    className={cn(
+                      'flex items-start gap-3 rounded-md border border-transparent px-2 py-1.5 hover:bg-muted/60',
+                      activeSegmentId === seg.id && 'border-primary/20 bg-primary/10 hover:bg-primary/10',
+                    )}
+                    aria-current={activeSegmentId === seg.id ? 'true' : undefined}
+                    title={`${t.histAudioSeekSegment} · ${t.histDoubleClickEdit}`}
+                    onClick={(e) => {
+                      // 行内按钮（时间戳/说话人）和文本选择不触发整行 seek。
+                      const target = e.target as HTMLElement
+                      if (target.closest('button, a, input, textarea')) return
+                      const selection = window.getSelection()
+                      if (selection && selection.toString().length > 0) return
+                      if (clickTimerRef.current != null) {
+                        window.clearTimeout(clickTimerRef.current)
+                      }
+                      clickTimerRef.current = window.setTimeout(() => {
+                        clickTimerRef.current = null
+                        playerRef.current?.seekTo(seg.start_ms / 1000, true)
+                      }, 250)
+                    }}
+                    onDoubleClick={(e) => {
+                      if ((e.target as HTMLElement).closest('button, a, input, textarea')) return
+                      if (clickTimerRef.current != null) {
+                        window.clearTimeout(clickTimerRef.current)
+                        clickTimerRef.current = null
+                      }
                       setEditingSegmentId(seg.id)
                       setSegmentDraft(seg.text)
                     }}
                   >
-                    <span className="min-w-[50px] shrink-0 mt-0.5 text-right text-xs tabular-nums text-muted-foreground/60">
+                    <button
+                      type="button"
+                      className={cn(
+                        'mt-0.5 min-w-[50px] shrink-0 text-right text-xs tabular-nums text-muted-foreground/60 hover:text-primary hover:underline',
+                        activeSegmentId === seg.id && 'font-medium text-primary',
+                      )}
+                      title={t.histAudioSeekSegment}
+                      aria-label={`${t.histAudioSeekSegment}: ${formatSegmentTime(seg.start_ms)}`}
+                      onClick={() => playerRef.current?.seekTo(seg.start_ms / 1000, true)}
+                    >
                       {formatSegmentTime(seg.start_ms)}
-                    </span>
+                    </button>
                     <div className="flex-1 min-w-0">
                       {/* 说话人变化时显示名字徽标 */}
                       {seg.speaker && (index === 0 || segments[index - 1]?.speaker !== seg.speaker) && (

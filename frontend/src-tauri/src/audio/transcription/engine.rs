@@ -65,6 +65,16 @@ static REMOTE_ASR_MODE: std::sync::Mutex<String> = std::sync::Mutex::new(String:
 /// 与实时转录的 REMOTE_ASR_MODEL 分开：实时只放流式模型，离线只放非流式模型（2026-09-17 起的产品约定）。
 static REMOTE_ASR_OFFLINE_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static REMOTE_TRANSLATE_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// 远程「实时翻译」模型（2026-10-20 / 0.2.2 拆出，与 REMOTE_TRANSLATE_MODEL 分开）。
+///
+/// 为什么拆：实时翻译是录音中**逐句高频**调用（每用户 15~20 次/分钟），对上游并发/QPM
+/// 敏感 —— doubao-mt 上游试用版 QPM≈40，两个并发用户就打爆（2026-10-19 生产事故，
+/// 网关 HANDOVER §58）；普通翻译（翻译页手动）是低频操作，专用 MT 很合适。
+/// 网关 2026-10-20 起把 LLM 用途拆成 rt_translate / translate_manual / summary 三勾选，
+/// 实时请求带 feature=translate_rt、普通请求带 translate，网关按用途强制校验。
+/// 空串 = 未设置；不得回退普通翻译模型（doubao-mt / qwen-mt-flash 可能只允许普通翻译）。
+/// 请求侧会发送 remote 哨兵，由网关按 rt_translate 用途选择合法的实时模型。
+static REMOTE_TRANSLATE_RT_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// 远程「会议总结」模型。
 ///
 /// 为什么与 REMOTE_TRANSLATE_MODEL 分开（2026-09-23，与 REMOTE_ASR_OFFLINE_MODEL 同一先例）：
@@ -79,9 +89,21 @@ static REMOTE_TTS_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String
 static REMOTE_LICENSE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static REMOTE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub const REMOTE_SERVICE_DISABLED_ERROR: &str =
+    "远程服务已关闭，请在用户中心 → 远程服务中开启。";
+
 /// 设置远程服务总开关（开启 + 已配置 endpoint 才真正生效）。
 pub fn set_remote_enabled(v: bool) {
     REMOTE_ENABLED.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 在真正发起网络请求的 choke point 复核总开关，覆盖排队、重试和预热期间被关闭的竞态。
+pub fn ensure_remote_enabled() -> Result<(), String> {
+    if remote_enabled() {
+        Ok(())
+    } else {
+        Err(REMOTE_SERVICE_DISABLED_ERROR.to_string())
+    }
 }
 
 /// 远程服务是否可用（开关开启 && 已配置服务器地址——有内置默认地址兜底，
@@ -94,6 +116,33 @@ pub fn remote_enabled() -> bool {
 /// 远程开关的原始状态（不含「是否已配置 endpoint」判断，供设置页回显）。
 pub fn remote_enabled_raw() -> bool {
     REMOTE_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 所有会修改 REMOTE_ENABLED 的测试共用一把锁，并在 Drop 时恢复原值。
+#[cfg(test)]
+pub(crate) struct RemoteEnabledTestGuard {
+    previous: bool,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for RemoteEnabledTestGuard {
+    fn drop(&mut self) {
+        set_remote_enabled(self.previous);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_remote_enabled_for_test() -> RemoteEnabledTestGuard {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previous = remote_enabled_raw();
+    RemoteEnabledTestGuard {
+        previous,
+        _lock: lock,
+    }
 }
 
 pub fn set_remote_asr_config(endpoint: &str, model_name: &str) {
@@ -112,6 +161,10 @@ pub fn set_remote_asr_config(endpoint: &str, model_name: &str) {
             .map(|m| m.clone())
             .unwrap_or_default(),
         translate_model: get_remote_translate_model(),
+        translate_rt_model: REMOTE_TRANSLATE_RT_MODEL
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default(),
         summary_model: get_remote_summary_model(),
         tts_model: get_remote_tts_model(),
     };
@@ -154,6 +207,10 @@ pub fn set_remote_config(endpoint: &str, license: &str, model_name: &str) {
             .map(|m| m.clone())
             .unwrap_or_default(),
         translate_model: get_remote_translate_model(),
+        translate_rt_model: REMOTE_TRANSLATE_RT_MODEL
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default(),
         summary_model: get_remote_summary_model(),
         tts_model: get_remote_tts_model(),
     };
@@ -177,6 +234,10 @@ pub fn set_remote_endpoint(endpoint: &str) {
             .map(|m| m.clone())
             .unwrap_or_default(),
         translate_model: get_remote_translate_model(),
+        translate_rt_model: REMOTE_TRANSLATE_RT_MODEL
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default(),
         summary_model: get_remote_summary_model(),
         tts_model: get_remote_tts_model(),
     };
@@ -245,7 +306,7 @@ pub fn apply_explicit_remote_asr_model(explicit: &str) -> bool {
         "远程 ASR 模型配置滞后：配置里是 '{}'，调用方显式指定 '{}' —— 以显式指定为准并同步持久化",
         current, explicit
     );
-    if let Err(e) = set_remote_models(Some(explicit), None, None, None, None, None) {
+    if let Err(e) = set_remote_models(Some(explicit), None, None, None, None, None, None) {
         warn!("同步显式远程 ASR 模型失败: {}", e);
     }
     true
@@ -297,6 +358,15 @@ pub fn is_remote_asr_streaming() -> bool {
 
 pub fn get_remote_translate_model() -> String {
     REMOTE_TRANSLATE_MODEL
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default()
+}
+
+/// 实时翻译（录音中逐句）用的远程模型。未单独设置时返回空串，绝不回退普通翻译模型；
+/// 请求侧会把空串转成 remote 哨兵，由网关按 rt_translate 用途选择合法模型。
+pub fn get_remote_translate_rt_model() -> String {
+    REMOTE_TRANSLATE_RT_MODEL
         .lock()
         .map(|m| m.clone())
         .unwrap_or_default()
@@ -377,6 +447,7 @@ pub fn set_remote_license(license: &str) {
 /// 设置各能力的远程模型（模型选择器），并持久化到磁盘。
 /// `asr_mode` 由前端从网关 /v1/models 的 mode 字段透传，用于决定远程 ASR 走流式还是非流式。
 /// `asr_offline` 是历史记录离线重识别专用的远程模型（非流式），与实时选择分开存。
+/// `translate_rt` 是录音中逐句实时翻译专用（0.2.2 拆出；翻译页手动翻译用 translate）。
 pub fn set_remote_models(
     asr: Option<String>,
     asr_mode: Option<String>,
@@ -384,6 +455,7 @@ pub fn set_remote_models(
     tts: Option<String>,
     asr_offline: Option<String>,
     summary: Option<String>,
+    translate_rt: Option<String>,
 ) -> Result<(), String> {
     if let Some(m) = asr {
         if let Ok(mut g) = REMOTE_ASR_MODEL.lock() {
@@ -397,6 +469,11 @@ pub fn set_remote_models(
     }
     if let Some(m) = translate {
         if let Ok(mut g) = REMOTE_TRANSLATE_MODEL.lock() {
+            *g = m;
+        }
+    }
+    if let Some(m) = translate_rt {
+        if let Ok(mut g) = REMOTE_TRANSLATE_RT_MODEL.lock() {
             *g = m;
         }
     }
@@ -424,6 +501,10 @@ pub fn set_remote_models(
             .map(|m| m.clone())
             .unwrap_or_default(),
         translate_model: get_remote_translate_model(),
+        translate_rt_model: REMOTE_TRANSLATE_RT_MODEL
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default(),
         summary_model: get_remote_summary_model(),
         tts_model: get_remote_tts_model(),
     };
@@ -465,6 +546,9 @@ struct RemoteAsrPersistedConfig {
     asr_offline_model: String,
     #[serde(default)]
     translate_model: String,
+    /// 实时翻译专用模型（0.2.2 新增；旧配置文件无此字段 → 空串 → 回退 translate_model）
+    #[serde(default)]
+    translate_rt_model: String,
     #[serde(default)]
     summary_model: String,
     #[serde(default)]
@@ -668,6 +752,9 @@ pub fn load_remote_asr_config_from_disk() {
                     }
                     if let Ok(mut m) = REMOTE_TRANSLATE_MODEL.lock() {
                         *m = config.translate_model.clone();
+                    }
+                    if let Ok(mut m) = REMOTE_TRANSLATE_RT_MODEL.lock() {
+                        *m = config.translate_rt_model.clone();
                     }
                     if let Ok(mut m) = REMOTE_SUMMARY_MODEL.lock() {
                         *m = config.summary_model.clone();
@@ -1067,7 +1154,10 @@ fn format_timestamp_simple() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_explicit_remote_asr_model;
+    use super::*;
+
+    // 本文件唯一会修改远程翻译模型静态配置的测试；串行并在断言前恢复现场。
+    static TRANSLATE_MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn explicit_model_real_ids_are_authoritative() {
@@ -1099,5 +1189,29 @@ mod tests {
             resolve_explicit_remote_asr_model("qwen3-asr-remote-streaming"),
             None
         );
+    }
+
+    #[test]
+    fn remote_translate_rt_model_never_falls_back_to_manual_model() {
+        let _guard = TRANSLATE_MODEL_TEST_LOCK.lock().unwrap();
+        let saved_manual = get_remote_translate_model();
+        let saved_rt = get_remote_translate_rt_model();
+
+        *REMOTE_TRANSLATE_MODEL.lock().unwrap() = "doubao-mt".to_string();
+        *REMOTE_TRANSLATE_RT_MODEL.lock().unwrap() = String::new();
+        let empty_rt = get_remote_translate_rt_model();
+        let manual_with_empty_rt = get_remote_translate_model();
+
+        *REMOTE_TRANSLATE_RT_MODEL.lock().unwrap() = "qwen-flash".to_string();
+        let explicit_rt = get_remote_translate_rt_model();
+        let manual_with_explicit_rt = get_remote_translate_model();
+
+        *REMOTE_TRANSLATE_MODEL.lock().unwrap() = saved_manual;
+        *REMOTE_TRANSLATE_RT_MODEL.lock().unwrap() = saved_rt;
+
+        assert_eq!(empty_rt, "");
+        assert_eq!(explicit_rt, "qwen-flash");
+        assert_eq!(manual_with_empty_rt, "doubao-mt");
+        assert_eq!(manual_with_explicit_rt, "doubao-mt");
     }
 }

@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -362,6 +362,28 @@ impl ModelState {
 
         eprintln!("📝 Tokenized prompt: {} tokens", tokens_list.len());
 
+        // 上下文保护（2026-10-18）：长会议转写可能把提示词顶到上下文上限。
+        // 旧实现会等到 decode/generate 阶段才失败（甚至崩溃），错误不可读。
+        // 这里提前判定：留 256 token 余量；输出预算按剩余上下文收窄；
+        // 真的放不下时返回明确错误（客户端提示改用云端总结）。
+        let prompt_tokens = tokens_list.len();
+        let ctx_size = self.context_size as usize;
+        if prompt_tokens + 256 >= ctx_size {
+            return Err(anyhow::anyhow!(
+                "输入过长（{} tokens，上下文上限 {}）。请缩短输入，或改用云端总结。",
+                prompt_tokens,
+                ctx_size
+            ));
+        }
+        let requested_max = max_tokens;
+        let max_tokens = max_tokens.min((ctx_size - prompt_tokens - 32) as i32);
+        if max_tokens < requested_max {
+            eprintln!(
+                "✂️ 输出预算受限：max_tokens {} → {}（上下文 {}，提示词 {} tokens）",
+                requested_max, max_tokens, ctx_size, prompt_tokens
+            );
+        }
+
         // Longest common prefix with the previous prompt. KV positions
         // [0, hit) of seq 0 are still valid and can be skipped.
         let mut common = 0usize;
@@ -556,19 +578,39 @@ fn send_response(response: &Response) -> Result<()> {
     Ok(())
 }
 
+/// RAII：请求处理期间置 busy，空闲看门狗据此跳过（任何分支/continue/panic 都会恢复）。
+struct BusyGuard<'a>(&'a AtomicBool);
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn main() -> Result<()> {
-    // Get idle timeout from environment variable (default 60 seconds)
+    // Get idle timeout from environment variable (default 180 seconds)
+    // 2026-10-18: 该用户机器加载 3B 模型需 60–90s，60s 空闲超时太贴近边界；
+    // 提高到 180s，既保住模型热缓存，又避免刚加载完就被回收。
     let idle_timeout_secs = std::env::var("LLAMA_IDLE_TIMEOUT")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(60); // 60 seconds default
+        .unwrap_or(180);
 
+    // 构建标记：排障时从 stderr_tail 一眼确认装的是哪版引擎
+    const HELPER_BUILD_TAG: &str = "2026-10-18-busy-guard-idle180";
     eprintln!(
-        "🦙 llama-helper starting (idle timeout: {}s)",
-        idle_timeout_secs
+        "🦙 llama-helper starting (idle timeout: {}s, build: {})",
+        idle_timeout_secs, HELPER_BUILD_TAG
     );
 
     let mut state = ModelState::new()?;
+
+    // 2026-10-17 修复：空闲看门狗曾经只看「上次请求完成时间」，而一次生成
+    // （模型加载 + 预填充 + 逐 token 输出）在 CPU 机器上很容易超过 60s ——
+    // 实测 i5-10400F 上 2596 token 提示词的预填充就要 60s+，看门狗在生成中途
+    // `exit(0)`，客户端表现为「本地推理引擎意外退出」，本地总结必然失败。
+    // 现在用 busy 标志：只要请求在处理中，看门狗一律不杀；请求结束后才计时。
+    let request_active = Arc::new(AtomicBool::new(false));
+    let watchdog_busy = request_active.clone();
 
     // Idle watchdog: the stdin read below blocks indefinitely, so a separate
     // thread checks the idle timeout and exits the process (freeing the model)
@@ -577,9 +619,15 @@ fn main() -> Result<()> {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
+            if watchdog_busy.load(Ordering::SeqCst) {
+                continue; // 请求处理中（含长预填充）：不算闲置
+            }
             let idle = ModelState::current_timestamp() - watchdog_activity.load(Ordering::SeqCst);
             if idle > idle_timeout_secs {
-                eprintln!("💤 Idle timeout reached, shutting down");
+                eprintln!(
+                    "💤 Idle timeout reached (no request for {}s), shutting down",
+                    idle_timeout_secs
+                );
                 std::process::exit(0);
             }
         }
@@ -603,6 +651,11 @@ fn main() -> Result<()> {
                 if line.is_empty() {
                     continue;
                 }
+
+                // 请求开始：标忙 + 刷新活动时间（RAII 保证所有分支/continue 都会清掉 busy）。
+                state.update_activity();
+                request_active.store(true, Ordering::SeqCst);
+                let _busy = BusyGuard(&request_active);
 
                 // Parse request
                 match serde_json::from_str::<Request>(line) {

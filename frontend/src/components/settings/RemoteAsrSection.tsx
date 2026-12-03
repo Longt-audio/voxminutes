@@ -65,10 +65,12 @@ export function RemoteAsrSection() {
    *
    *  翻译与总结共用 kind='translate' 的目录，但**合法集合不相交**（网关后台按用途标注）：
    *  翻译下拉不列「只总结」的（deepseek-flash），总结下拉不列「只翻译」的（豆包机器翻译）。
-   *  与 SummaryDialog / 翻译页同一口径；缺 usage 字段的旧网关按 both 放行。 */
+   *  与 SummaryDialog / 翻译页同一口径；缺 usage 字段的旧网关按 both 放行。
+   *  ⚠️ 2026-10-20（0.2.2）：本组件已不在任何页面引用（保留备查）；「翻译」按普通翻译口径过滤。 */
   const optionsFor = (kind: 'asr' | 'translate' | 'summary' | 'tts') => {
     if (kind === 'translate' || kind === 'summary') {
-      return catalogByKind(modelList, 'translate').filter((m) => modelUsageAllows(m, kind))
+      return catalogByKind(modelList, 'translate').filter((m) =>
+        modelUsageAllows(m, kind === 'translate' ? 'translate_manual' : 'summary'))
     }
     return catalogByKind(modelList, kind)
   }

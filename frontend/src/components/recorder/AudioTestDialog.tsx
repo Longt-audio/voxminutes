@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -16,8 +16,13 @@ import {
   normalizeAsrModelName,
   localAsrModelLabel,
 } from '@/components/models/AsrModelPicker'
-import { ModelSelectCard } from '@/components/models/ModelSelectCard'
 import { remoteModelDisplayName, formatModelPrice } from '@/lib/remoteModelChoice'
+import { languageLabel } from '@/lib/asrLanguages'
+import {
+  TEST_AUDIO_LANGS,
+  pickTestLanguage,
+  testAudioReference,
+} from '@/lib/testAudioCorpus'
 import { pickLangSegment } from '@/lib/langSegment'
 import { useMessages } from '@/i18n/useMessages'
 import { useLanguageStore } from '@/stores/languageStore'
@@ -82,6 +87,9 @@ function TranscriptLine({ seg }: { seg: TranscriptSegment }) {
 const selectCls =
   'h-8 w-full rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50'
 
+/** 上次选择的测试语言（独立记忆，不影响每次录音的语言设置）。 */
+const LAST_TEST_LANG_KEY = 'vox.lastAudioTestLanguage'
+
 /** 音频链路自检弹窗（RecordingSetupDialog 的二级弹窗；点「完成」仅关闭本弹窗）。
  *  打开后处于待开始状态：用户选好模型/设备后点「开始测试」才启动链路；
  *  播放结束后自动停止（远程流式模型按时长计费，不能挂着空转）。
@@ -109,9 +117,39 @@ export function AudioTestDialog({
   const [started, setStarted] = useState(false)
   const [runId, setRunId] = useState(0)
   // 紧凑下拉的选项数据（实时场景：本地 + 远程流式）。选择状态仍由上级共享（asrValue / remoteAsrValue props）。
-  const { localModels, remoteAsr, remoteAvailable } = useAsrModelOptions('realtime')
+  const { localModels, remoteAsr, remoteAvailable, supportedLanguages } = useAsrModelOptions('realtime')
+
+  // 测试语言（2026-10-16 测试语言化）：默认跟随界面语言（zh-Hant→zh）；
+  // 只列出「模型支持 ∩ 有测试音频」的语言；独立持久化，不动录制语言偏好。
+  const [testLang, setTestLang] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(LAST_TEST_LANG_KEY) || ''
+    } catch {
+      return ''
+    }
+  })
+  const supportedTestLangs = supportedLanguages(asrValue)
+  const testLangPool = useMemo(
+    () => (TEST_AUDIO_LANGS as readonly string[]).filter((c) => supportedTestLangs.includes(c)),
+    // supportedTestLangs 每次渲染都是新数组，用 join 做稳定依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [supportedTestLangs.join('|')]
+  )
+  const effectiveTestLang: string | null = testLangPool.length
+    ? testLang && testLangPool.includes(testLang)
+      ? testLang
+      : pickTestLanguage(testLangPool, lang)
+    : null
+  const handleTestLangChange = (code: string) => {
+    setTestLang(code)
+    try {
+      window.localStorage.setItem(LAST_TEST_LANG_KEY, code)
+    } catch {}
+  }
+  const referenceText = effectiveTestLang ? testAudioReference(effectiveTestLang) : null
+
   const { isLoading, error, segments, duration, progress, isPlaying, finished, levelPeak, levelActive, replay } =
-    useAudioTest(modelName, open && started, micDevice || null, systemDevice || null, runId, remoteAsrValue || null)
+    useAudioTest(modelName, open && started, micDevice || null, systemDevice || null, runId, remoteAsrValue || null, effectiveTestLang)
 
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -123,7 +161,7 @@ export function AudioTestDialog({
     }
   }, [open])
 
-  // ⚠️ 更换 ASR 模型/采集设备后必须重新点击「开始测试」：
+  // ⚠️ 更换 ASR 模型/采集设备/测试语言后必须重新点击「开始测试」：
   // 测试进行中（含播放结束保留结果时）切换任意选择 → 停掉当前测试，回到待开始状态。
   // started 走 ref 读取，避免把 started 放进依赖导致「点开始→立即被重置」。
   const startedRef = useRef(false)
@@ -132,7 +170,7 @@ export function AudioTestDialog({
     if (startedRef.current) {
       setStarted(false)
     }
-  }, [asrValue, remoteAsrValue, micDevice, systemDevice])
+  }, [asrValue, remoteAsrValue, micDevice, systemDevice, effectiveTestLang])
 
   // 新识别结果到达时自动滚到底部
   useEffect(() => {
@@ -177,18 +215,22 @@ export function AudioTestDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-lg max-h-[88vh] overflow-y-auto custom-scrollbar [&_*]:min-w-0">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <Activity className="h-5 w-5" />
+      {/* 2026-10-17：改为双栏紧凑布局 —— 用户反馈「识别结果要下拉才能看到」。
+          左栏=设置，右栏=播放/结果/参考文本/能量；宽屏下结果区始终在首屏内。 */}
+      <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto custom-scrollbar p-4 [&_*]:min-w-0">
+        <DialogHeader className="space-y-1">
+          <DialogTitle className="flex items-center gap-2 text-base">
+            <Activity className="h-4 w-4" />
             {t.recTestTitle}
           </DialogTitle>
-          <DialogDescription>{t.recTestDesc}</DialogDescription>
+          <DialogDescription className="text-xs leading-relaxed">
+            {t.recTestDesc}
+          </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-2.5 py-1.5">
-          {/* ── 顶部：ASR 模型 + 采集设备 + 开始测试按钮 ── */}
-          <div className="rounded-lg border border-border/60 bg-card/50 p-3 space-y-2">
+        <div className="grid gap-3 md:grid-cols-2">
+          {/* ── 左栏：模型 / 语言 / 设备 / 开始 ── */}
+          <div className="space-y-2 rounded-lg border border-border/60 bg-card/50 p-2.5">
             <label className="flex flex-col gap-1">
               <span className="text-xs font-medium text-foreground">{t.recTestModelLabel}</span>
               <select className={selectCls} value={asrSelectValue} onChange={(e) => handleAsrSelect(e.target.value)}>
@@ -207,54 +249,53 @@ export function AudioTestDialog({
               </select>
             </label>
 
-            {/* 所选 ASR 模型卡片（选中态，展示名称/徽标/支持语言/价格等关键信息） */}
-            {selectedLocal && (
-              <ModelSelectCard
-                title={localAsrModelLabel(selectedLocal.name, t) + t.mdLocalSuffix}
-                description={
-                  selectedLocal.name.startsWith('x-asr-') ? t.recXAsrDesc : t.recSenseVoiceDesc
-                }
-                badges={
-                  selectedLocal.name.startsWith('x-asr-')
-                    ? [
-                        { text: t.recRecommended.trim(), tone: 'recommended' as const },
-                        { text: t.recBadgeLocalFree, tone: 'local' as const },
-                        { text: t.recBadgeStreaming, tone: 'streaming' as const },
-                      ]
-                    : [
-                        { text: t.recBadgeLocalFree, tone: 'local' as const },
-                        { text: t.recBadgeBatch, tone: 'batch' as const },
-                      ]
-                }
-                languages={t.recLangSupported.replace(
-                  '{list}',
-                  selectedLocal.name.startsWith('x-asr-') ? t.recLangsXAsr : t.recLangsSenseVoice,
-                )}
-                active
-              />
+            {/* 紧凑模型信息（原大卡片占 ~130px，改为一行；模型详情仍可在下拉里看） */}
+            {(selectedLocal || selectedRemote) && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md bg-muted/40 px-2 py-1 text-[11px] leading-snug text-muted-foreground">
+                {selectedLocal ? (
+                  <>
+                    <span className="font-medium text-foreground">
+                      {localAsrModelLabel(selectedLocal.name, t) + t.mdLocalSuffix}
+                    </span>
+                    <span>{selectedLocal.name.startsWith('x-asr-') ? t.recBadgeStreaming : t.recBadgeBatch}</span>
+                    <span>{t.recBadgeLocalFree}</span>
+                    <span className="w-full truncate">
+                      {t.recLangSupported.replace(
+                        '{list}',
+                        selectedLocal.name.startsWith('x-asr-') ? t.recLangsXAsr : t.recLangsSenseVoice,
+                      )}
+                    </span>
+                  </>
+                ) : selectedRemote ? (
+                  <>
+                    <span className="font-medium text-foreground">{remoteModelDisplayName(selectedRemote)}</span>
+                    <span>{selectedRemote.mode === 'streaming' ? t.recBadgeStreaming : t.recBadgeBatch}</span>
+                    {selectedRemote.languages && (
+                      <span className="w-full truncate">
+                        {t.recLangSupported.replace('{list}', pickLangSegment(selectedRemote.languages, lang))}
+                      </span>
+                    )}
+                    <span className="whitespace-nowrap">{formatModelPrice(selectedRemote, t)}</span>
+                  </>
+                ) : null}
+              </div>
             )}
-            {selectedRemote && (
-              <ModelSelectCard
-                title={remoteModelDisplayName(selectedRemote)}
-                badges={[
-                  { text: t.recBadgeRemote, tone: 'remote' as const },
-                  selectedRemote.mode === 'streaming'
-                    ? { text: t.recBadgeStreaming, tone: 'streaming' as const }
-                    : { text: t.recBadgeBatch, tone: 'batch' as const },
-                  ...(selectedRemote.recommended
-                    ? [{ text: t.recRecommended.trim(), tone: 'recommended' as const }]
-                    : []),
-                ]}
-                tags={selectedRemote.tags}
-                languages={
-                  selectedRemote.languages
-                    ? t.recLangSupported.replace('{list}', pickLangSegment(selectedRemote.languages, lang))
-                    : undefined
-                }
-                collapsibleLanguages
-                priceLabel={formatModelPrice(selectedRemote, t)}
-                active
-              />
+
+            {testLangPool.length > 0 && (
+              <label className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-foreground">{t.recTestLangLabel}</span>
+                <select
+                  className={selectCls}
+                  value={effectiveTestLang ?? ''}
+                  onChange={(e) => handleTestLangChange(e.target.value)}
+                >
+                  {testLangPool.map((c) => (
+                    <option key={c} value={c}>
+                      {languageLabel(c, lang)}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 [&>*]:min-w-0">
@@ -302,87 +343,101 @@ export function AudioTestDialog({
                 </p>
               )}
             </div>
-          </div>
 
-          {/* ── 播放器 / 进度条 ── */}
-          <div className="rounded-lg border border-border/60 bg-card/50 p-3 space-y-2">
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                disabled={isLoading || isPlaying || !started || finished}
-                onClick={replay}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary disabled:opacity-60 disabled:cursor-not-allowed hover:bg-primary/20 transition-colors"
-                aria-label={isPlaying ? t.recTestPlaying : t.recTestReplay}
-                title={isPlaying ? t.recTestPlaying : t.recTestReplay}
-              >
-                {isPlaying ? <Volume2 className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-              </button>
-              <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium truncate">example_audio.wav</p>
-                <div className="mt-1.5 h-1.5 w-full rounded-full bg-muted overflow-hidden">
-                  <div
-                    className="h-full bg-primary transition-all duration-100"
-                    style={{ width: `${progress}%` }}
-                  />
-                </div>
+            {/* 音频能量（移入左栏底部，节省右栏纵向空间） */}
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-foreground">{t.recTestEnergy}</label>
+              <div className="h-8 w-full rounded-md border border-border/60 bg-card/50 p-1">
+                <AudioWaveformBar peak={levelPeak} active={levelActive} />
               </div>
-              <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
-                {formatSeconds(remainingSeconds)} / {formatSeconds(duration)}
-              </span>
             </div>
           </div>
 
-          {/* 识别结果 */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">
-              {t.recTestResultLabel}（{modelDisplayName}）
-            </label>
-            <div
-              ref={scrollRef}
-              className="min-h-[72px] max-h-[150px] overflow-y-auto rounded-md border border-border/60 bg-card/50 p-2.5 space-y-2"
-            >
-              {segments.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  {!started ? t.recTestIdleHint : isLoading ? t.recTestLoadingModel : t.recTestWaiting}
-                </p>
-              ) : (
-                segments.map((seg) => (
-                  <div key={seg.id}>
-                    <TranscriptLine seg={seg} />
+          {/* ── 右栏：播放器 / 识别结果 / 参考文本 ── */}
+          <div className="flex flex-col gap-2">
+            <div className="rounded-lg border border-border/60 bg-card/50 p-2.5">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  disabled={isLoading || isPlaying || !started || finished}
+                  onClick={replay}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary disabled:opacity-60 disabled:cursor-not-allowed hover:bg-primary/20 transition-colors"
+                  aria-label={isPlaying ? t.recTestPlaying : t.recTestReplay}
+                  title={isPlaying ? t.recTestPlaying : t.recTestReplay}
+                >
+                  {isPlaying ? <Volume2 className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                </button>
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-medium truncate">
+                    {effectiveTestLang ? `example_audio_${effectiveTestLang}.wav` : 'example_audio.wav'}
+                  </p>
+                  <div className="mt-1.5 h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                    <div
+                      className="h-full bg-primary transition-all duration-100"
+                      style={{ width: `${progress}%` }}
+                    />
                   </div>
-                ))
+                </div>
+                <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                  {formatSeconds(remainingSeconds)} / {formatSeconds(duration)}
+                </span>
+              </div>
+            </div>
+
+            {/* 识别结果（主体内容，右栏优先展示，不被折叠） */}
+            <div className="flex min-h-0 flex-1 flex-col gap-1.5 rounded-lg border border-border/60 bg-card/50 p-2.5">
+              <label className="text-xs font-medium text-foreground">
+                {t.recTestResultLabel}（{modelDisplayName}）
+              </label>
+              <div
+                ref={scrollRef}
+                className="min-h-[140px] flex-1 max-h-[260px] overflow-y-auto rounded-md border border-border/40 bg-background/40 p-2 space-y-2"
+              >
+                {segments.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    {!started ? t.recTestIdleHint : isLoading ? t.recTestLoadingModel : t.recTestWaiting}
+                  </p>
+                ) : (
+                  segments.map((seg) => (
+                    <div key={seg.id}>
+                      <TranscriptLine seg={seg} />
+                    </div>
+                  ))
+                )}
+              </div>
+              {finished && (
+                <p className="text-[11px] leading-snug text-muted-foreground">{t.recTestAutoStopped}</p>
               )}
             </div>
-            {/* 播放结束后自动停止（保留结果显示），远程按时长计费的提示 */}
-            {finished && (
-              <p className="text-xs text-muted-foreground">{t.recTestAutoStopped}</p>
+
+            {/* 参考文本：压缩为 2 行说明 + 差异提示 */}
+            {referenceText && (
+              <div className="rounded-lg border border-border/60 bg-card/50 px-2.5 py-2 space-y-0.5">
+                <p className="text-[11px] font-medium text-foreground">{t.recTestRefText}</p>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">{referenceText}</p>
+                <p className="text-[10px] leading-relaxed text-muted-foreground/70">
+                  {t.recTestRefDisclaimer}
+                </p>
+              </div>
             )}
           </div>
-
-          {/* 音频能量 */}
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">{t.recTestEnergy}</label>
-            <div className="h-10 w-full rounded-md border border-border/60 bg-card/50 p-1">
-              <AudioWaveformBar peak={levelPeak} active={levelActive} />
-            </div>
-          </div>
-
-          {/* 错误提示 */}
-          {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 dark:border-red-900/50 dark:bg-red-900/20 p-3">
-              <div className="flex gap-2.5">
-                <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <p className="text-sm font-medium text-red-800 dark:text-red-300">{t.recTestErrorTitle}</p>
-                  <p className="text-xs text-red-700 dark:text-red-400">{error}</p>
-                  <p className="text-xs text-red-700 dark:text-red-400">{t.recTestErrorHint}</p>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
 
-        <div className="flex justify-end pt-1.5">
+        {/* 错误提示 */}
+        {error && (
+          <div className="rounded-lg border border-red-200 bg-red-50 dark:border-red-900/50 dark:bg-red-900/20 p-3">
+            <div className="flex gap-2.5">
+              <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-red-800 dark:text-red-300">{t.recTestErrorTitle}</p>
+                <p className="text-xs text-red-700 dark:text-red-400">{error}</p>
+                <p className="text-xs text-red-700 dark:text-red-400">{t.recTestErrorHint}</p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="flex justify-end pt-1">
           <Button variant="outline" size="sm" onClick={() => onOpenChange(false)} disabled={isLoading}>
             {t.recTestClose}
           </Button>

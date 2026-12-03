@@ -49,7 +49,7 @@ export function TranslateModelPicker({ value, onChange, refreshKey = 0 }: Transl
   const [customApiConfig, setCustomApiConfig] = useState<SummaryApiConfig | null>(null)
 
   // 仅用远程模型目录；选择值由父组件受控传入（value.remoteModel）
-  const remoteModels = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate' }).models
+  const remoteModels = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate_manual' }).models
 
   useEffect(() => {
     getDownloadableModels()

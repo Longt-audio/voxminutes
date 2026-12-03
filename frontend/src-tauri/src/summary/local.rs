@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Runtime};
 
-use super::client::{emit_event, CANCEL};
+use super::client::{emit_error, emit_event, CANCEL};
 use crate::llama_sidecar::{self, GenerateParams};
 
 /// Pick the summary model directory for a request. An explicit `model_id`
@@ -73,7 +73,7 @@ async fn run_local_generation<R: Runtime>(
         Ok(d) => d,
         Err(msg) => {
             log::warn!("⚠️ 本地总结失败 request_id={}: {}", request_id, msg);
-            emit_event(app, request_id, "error", msg);
+            emit_error(app, request_id, msg, "local_model_missing");
             return;
         }
     };
@@ -86,11 +86,11 @@ async fn run_local_generation<R: Runtime>(
                 request_id,
                 dir_name
             );
-            emit_event(
+            emit_error(
                 app,
                 request_id,
-                "error",
                 "本地总结模型未下载，请先在设置页下载".to_string(),
+                "local_model_missing",
             );
             return;
         }
@@ -102,15 +102,30 @@ async fn run_local_generation<R: Runtime>(
                 "⚠️ 本地总结失败 request_id={}: llama-helper 未找到",
                 request_id
             );
-            emit_event(
+            emit_error(
                 app,
                 request_id,
-                "error",
                 "本地总结引擎（llama-helper）未找到，请重新安装应用".to_string(),
+                "local_engine_missing",
             );
             return;
         }
     };
+    // 诊断（2026-10-18）：记录模型/引擎文件大小，便于识别下载不完整或装到旧引擎。
+    if let Ok(meta) = std::fs::metadata(&model_path) {
+        log::info!(
+            "📝 本地总结模型文件: {}（{:.1} MB）",
+            model_path.display(),
+            meta.len() as f64 / 1048576.0
+        );
+    }
+    if let Ok(meta) = std::fs::metadata(&helper_exe) {
+        log::info!(
+            "🦙 llama-helper 可执行文件: {}（{} 字节）",
+            helper_exe.display(),
+            meta.len()
+        );
+    }
     if cancel.load(Ordering::SeqCst) {
         log::info!("⏹️ 本地总结在生成前已取消 request_id={}", request_id);
         emit_event(app, request_id, "done", String::new());
@@ -129,16 +144,55 @@ async fn run_local_generation<R: Runtime>(
         repeat_penalty: None,
         frequency_penalty: None,
         stop_tokens,
-        stream: false,
+        // 2026-10-18：本地总结改为流式输出。以前非流式，用户要等模型加载 +
+        // 预填充 + 全部生成完才看到第一个字（实测 51s），体感像卡死。
+        // helper 支持 stream，逐 token 发 summary-stream 的 token 事件；
+        // 最终 done 仍带全文，前端只用它收尾/保存。
+        stream: true,
     };
+    let app_for_tokens = app.clone();
+    let request_id_for_tokens = request_id.to_string();
     let handle = tokio::task::spawn_blocking(move || {
-        llama_sidecar::blocking_generate(&helper_exe, params, None)
+        let mut streamed_any = false;
+        let mut first_token = true;
+        let result = llama_sidecar::blocking_generate(
+            &helper_exe,
+            params,
+            Some(&mut |text: &str| {
+                if first_token {
+                    first_token = false;
+                    log::info!(
+                        "⏱️ 本地总结收到首个 token request_id={} 距开始 {:.1}s",
+                        request_id_for_tokens,
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                streamed_any = true;
+                emit_event(
+                    &app_for_tokens,
+                    &request_id_for_tokens,
+                    "token",
+                    text.to_string(),
+                );
+            }),
+        );
+        // 兼容极旧 helper（不支持 stream）：没有 token 时至少把全文补发一次。
+        if let Ok(ref text) = result {
+            if !streamed_any && !text.trim().is_empty() {
+                emit_event(&app_for_tokens, &request_id_for_tokens, "token", text.clone());
+            }
+        }
+        result
     });
 
-    // Poll for completion or cancellation: the sidecar answers with a single
-    // line only when generation finishes, so cancellation cannot interrupt
-    // the blocking read — kill the child instead (it respawns next time).
+    // Poll for completion or cancellation. Streaming tokens arrive while the
+    // blocking read runs; cancellation cannot interrupt it — kill the child
+    // instead (it respawns next time).
     let mut cancelled = false;
+    // 安全兜底 + 进度留痕（2026-10-18）：每 15s 落一条进度日志，超过 20 分钟
+    // 强制终止，避免用户以为卡死或引擎真的挂死时无限等待。
+    const LOCAL_SUMMARY_TIMEOUT_SECS: u64 = 20 * 60;
+    let mut last_progress = std::time::Instant::now();
     let result = loop {
         if cancel.load(Ordering::SeqCst) {
             llama_sidecar::kill_helper();
@@ -151,12 +205,32 @@ async fn run_local_generation<R: Runtime>(
                 Err(e) => Err(format!("本地总结任务失败: {}", e)),
             };
         }
+        if started.elapsed().as_secs() >= LOCAL_SUMMARY_TIMEOUT_SECS {
+            log::warn!(
+                "⏱️ 本地总结超过 {}s 仍未完成，终止引擎 request_id={}",
+                LOCAL_SUMMARY_TIMEOUT_SECS,
+                request_id
+            );
+            llama_sidecar::kill_helper();
+            break Err(format!(
+                "本地总结超时（超过 {} 分钟）。长会议或低配 CPU 建议改用云端总结。",
+                LOCAL_SUMMARY_TIMEOUT_SECS / 60
+            ));
+        }
+        if last_progress.elapsed().as_secs() >= 15 {
+            last_progress = std::time::Instant::now();
+            log::info!(
+                "⏳ 本地总结仍在生成 request_id={} 已 {:.0}s",
+                request_id,
+                started.elapsed().as_secs_f64()
+            );
+        }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
 
     if cancelled {
-        // Cancellation ends as a normal `done`; the sidecar does not stream,
-        // so there is no partial text to deliver.
+        // 流式模式下取消前可能已经显示了一部分正文；done 只做收尾，
+        // 前端会保存已收到的部分（与远程总结取消时的行为一致）。
         log::info!(
             "⏹️ 本地总结已取消 request_id={}（llama-helper 子进程已终止）耗时 {:.1}s",
             request_id,
@@ -174,9 +248,7 @@ async fn run_local_generation<R: Runtime>(
                 started.elapsed().as_secs_f64(),
                 text.trim().is_empty()
             );
-            // Non-streaming backend, streaming UX: deliver the whole text as
-            // one token, then finalize with `done`.
-            emit_event(app, request_id, "token", text.clone());
+            // token 已在生成过程中发出；这里只发终态，避免重复追加全文。
             emit_event(app, request_id, "done", text);
         }
         Err(e) => {
@@ -186,7 +258,7 @@ async fn run_local_generation<R: Runtime>(
                 started.elapsed().as_secs_f64(),
                 e
             );
-            emit_event(app, request_id, "error", e);
+            emit_error(app, request_id, e, "local_engine_failed");
         }
     }
 }

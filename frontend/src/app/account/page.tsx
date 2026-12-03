@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { RefreshCw } from 'lucide-react'
+import { ChevronDown, RefreshCw } from 'lucide-react'
 import {
   getRemoteUsage,
   redeemCode,
@@ -10,6 +10,8 @@ import {
   getRemoteUsageByModel,
   getRemoteUsageTasks,
   getRemoteConfig,
+  getRemoteEnabled,
+  setRemoteEnabled as ipcSetRemoteEnabled,
   openExternalUrl,
   type LedgerItem,
   type ModelUsageItem,
@@ -18,6 +20,8 @@ import {
 import { RemoteServiceSection } from '@/components/settings/RemoteServiceSection'
 import { FeedbackSection } from '@/components/settings/FeedbackSection'
 import { ClaimCreditsButton } from '@/components/remote/ClaimCreditsButton'
+import { RemoteServiceSwitch } from '@/components/remote/RemoteServiceSwitch'
+import { dispatchRemoteConfigChanged, onRemoteConfigChanged } from '@/lib/remoteConfigSync'
 import { Button } from '@/components/ui/button'
 import { useMessages } from '@/i18n/useMessages'
 import type { Messages } from '@/i18n/messages'
@@ -377,6 +381,11 @@ export default function AccountPage() {
   const [refreshKey, setRefreshKey] = useState(0)
   // 授权码配置是否已加载（未加载时不渲染领取按钮，防闪现）
   const [licenseLoaded, setLicenseLoaded] = useState(false)
+  // 页面顶部远程服务开关；null 表示尚未读回，避免先显示“关闭”造成误导。
+  const [remoteEnabled, setRemoteEnabledState] = useState<boolean | null>(null)
+  const [remoteToggleSaving, setRemoteToggleSaving] = useState(false)
+  // 换机说明默认折叠，点标题才展开全文。
+  const [migrationOpen, setMigrationOpen] = useState(false)
   // 远程模型目录（全局 store，60s 轮询）：用于把消耗记录里的 model id 映射为显示名
   const catalogModels = useRemoteCatalogStore((s) => s.models)
   // 「积分消耗」卡：tab + 分页（切 tab 或点刷新后页码归 1）
@@ -407,15 +416,44 @@ export default function AccountPage() {
   }, [load, refreshKey])
 
   useEffect(() => {
+    getRemoteEnabled()
+      .then((enabled) => setRemoteEnabledState(!!enabled))
+      .catch(() => setRemoteEnabledState(false))
+    // 欢迎弹窗/其他入口保存开关后，顶部开关同步。
+    return onRemoteConfigChanged((d) => {
+      if (typeof d.enabled === 'boolean') setRemoteEnabledState(d.enabled)
+    })
+  }, [])
+
+  useEffect(() => {
     setUsagePage(1)
   }, [usageTab, refreshKey])
 
   const handleRefresh = useCallback(() => {
     setRefreshing(true)
-    load()
     setRefreshKey((k) => k + 1)
     setTimeout(() => setRefreshing(false), 400)
-  }, [load])
+  }, [])
+
+  const handleToggleRemote = useCallback(
+    async (next: boolean) => {
+      if (remoteToggleSaving || remoteEnabled === null) return
+      const previous = remoteEnabled
+      setRemoteToggleSaving(true)
+      setRemoteEnabledState(next)
+      try {
+        await ipcSetRemoteEnabled(next)
+        dispatchRemoteConfigChanged({ enabled: next })
+        handleRefresh()
+      } catch (e) {
+        setRemoteEnabledState(previous)
+        toast.error(t.accRemoteSaveFailed.replace('{error}', String(e)))
+      } finally {
+        setRemoteToggleSaving(false)
+      }
+    },
+    [remoteToggleSaving, remoteEnabled, t, handleRefresh]
+  )
 
   const handleRedeem = useCallback(async () => {
     const code = redeemInput.trim()
@@ -456,7 +494,19 @@ export default function AccountPage() {
 
   return (
     <div className="h-full overflow-y-auto p-6">
-      <h1 className="text-lg font-semibold">{t.accTitle}</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-lg font-semibold">{t.accTitle}</h1>
+        <div className="w-full sm:w-[280px]">
+          <RemoteServiceSwitch
+            checked={remoteEnabled === true}
+            onChange={(next) => void handleToggleRemote(next)}
+            label={t.accRemoteEnable}
+            onLabel={t.comOn}
+            offLabel={t.comOff}
+            disabled={remoteToggleSaving || remoteEnabled === null}
+          />
+        </div>
+      </div>
 
       {/* 醒目提示：遇到问题找谁。用户中心是用户最常来的页面，
           把客服邮箱放在这里，比藏在「意见反馈」卡片里更容易被看到。 */}
@@ -477,6 +527,7 @@ export default function AccountPage() {
         >
           {SUPPORT_EMAIL}
         </button>
+        <span className="text-muted-foreground">{t.accSupportFeedbackHint}</span>
       </div>
 
       <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -527,6 +578,32 @@ export default function AccountPage() {
             </div>
             <div className="mt-1 break-all text-xs text-muted-foreground">{license || t.comNotSet}</div>
             <p className="mt-1 text-xs text-muted-foreground/70">{t.accLicenseBackupHint}</p>
+            <div className="mt-3 rounded-md border border-primary/20 bg-primary/5">
+              <button
+                type="button"
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left"
+                onClick={() => setMigrationOpen((open) => !open)}
+                aria-expanded={migrationOpen}
+                aria-controls="license-migration-details"
+              >
+                <span className="text-xs font-medium text-foreground">{t.accLicenseMigrationTitle}</span>
+                <ChevronDown
+                  className={cn(
+                    'h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform',
+                    migrationOpen && 'rotate-180'
+                  )}
+                />
+              </button>
+              {migrationOpen && (
+                <div id="license-migration-details" className="px-3 pb-3 text-xs leading-relaxed">
+                  <p className="text-muted-foreground">{t.accLicenseMigrationRestore}</p>
+                  <p className="mt-1 text-muted-foreground">
+                    {t.accLicenseMigrationSupport.replace('{email}', SUPPORT_EMAIL)}
+                  </p>
+                  <p className="mt-1 text-muted-foreground">{t.accLicenseMigrationLocal}</p>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="rounded-md border border-border/60 p-4">
@@ -725,7 +802,7 @@ export default function AccountPage() {
         {/* 右列：意见反馈（第一位，用户遇到问题先看到入口） + 远程服务 */}
         <div className="flex flex-col gap-4">
           <FeedbackSection />
-          <RemoteServiceSection key={`remote-${refreshKey}`} onChanged={handleRefresh} />
+          <RemoteServiceSection refreshKey={refreshKey} />
         </div>
       </div>
     </div>

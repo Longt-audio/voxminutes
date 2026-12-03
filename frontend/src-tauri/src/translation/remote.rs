@@ -4,12 +4,15 @@
 // 复用 llm.rs 的 build_prompt（纠错翻译指令）与 postprocess（去回声清洗），
 // 只把底层生成从 llama-helper 换成 HTTP。
 //
-// 超时策略（2026-09-24 补）：
+// 超时策略（2026-09-24 补；2026-10-16 加发送阶段超时与实时总超时收紧）：
 //   · `.timeout(120s)` 是**整个请求**的上限（含流式读完），单靠它挡不住假死 ——
 //     2026-09-23 那次跨境下行 stall 里，翻译 SSE 和 ASR WS 是**同时**被卡住的，
 //     ASR 侧加了看门狗，翻译侧如果只留 120s 总超时，字幕 15s 恢复了、译文还能再卡两分钟。
-//   · 所以这里给「相邻两块数据之间」加 IDLE_TIMEOUT_SECS 的读空闲上限：
-//     翻译上游正常时首个 token 通常 <3s、相邻 token 几十 ms，15s 无数据基本等于假死。
+//   · 「相邻两块数据之间」有 IDLE_TIMEOUT_SECS 的读空闲上限（收到响应头之后）。
+//   · 2026-10-12 事故补上**收响应头之前**的盲区：发送→响应头独立 SEND_TIMEOUT_SECS
+//     上限（旧版这段只有 120s 总超时 →「无声两分钟」，客户 08:49 那条即此形态）。
+//   · 实时路径（asr_mode，录音中）总超时收紧到 REALTIME_TOTAL_TIMEOUT_SECS=30s：
+//     实时字幕等 30s 已无意义，早点失败让位给下一条。
 //
 // 并发收口 + 重试（2026-09-27 补）：
 //   · 网关单用户并发任务上限 max_concurrent_jobs=2。实时录音时流式 ASR 会话占 1 个，
@@ -18,7 +21,10 @@
 //     这些段落的定稿译文永久丢失）。GATEWAY_CHAT_SEMAPHORE（1 个许可）从根上保证
 //     客户端任意时刻最多 1 个在飞的网关 chat 翻译，配合 ASR 的 1 个名额正好不超上限。
 //   · 定稿翻译（max_retries > 0）对可重试错误（429 / 5xx / 网络错误）做有界指数退避；
-//     草稿与翻译页单发调用传 0 不重试（草稿很快会被新一代取代，重试是白花钱）。
+//     草稿与翻译页单发调用传 0 不重试（草稿很快会被新一代取代，重试是白花钱；
+//     也让假死草稿立刻释放信号量许可见 P1-② 第 4 项）。
+//   · 全部阶段日志带同一个 request id（幂等键），与网关侧「请求到达 + id」日志
+//     一起构成「翻译假死死在哪一段」的闭环（2026-10-16，C2/C5）。
 
 use futures_util::StreamExt;
 use std::sync::LazyLock;
@@ -27,6 +33,15 @@ use std::sync::LazyLock;
 /// 为什么是 15s：与客户端流式 ASR 看门狗同一口径（网关 5s 心跳 × 3），
 /// 且远小于整流 120s 总超时 —— 假死能在十几秒内暴露，而不是拖两分钟。
 const IDLE_TIMEOUT_SECS: u64 = 15;
+
+/// 「发送请求 → 收到响应头」阶段的独立上限（秒）；2026-10-16，P1-② 第 1 项。
+const SEND_TIMEOUT_SECS: u64 = 15;
+
+/// 实时路径（asr_mode，录音中）的整请求总超时（秒）；2026-10-16，P1-② 第 2 项。
+const REALTIME_TOTAL_TIMEOUT_SECS: u64 = 30;
+
+/// 非实时路径（翻译页单发）的整请求总超时（秒），维持旧值。
+const TOTAL_TIMEOUT_SECS: u64 = 120;
 
 /// 网关 chat 翻译的进程级并发收口：1 个许可，草稿 worker 与定稿 worker 共用。
 /// 为什么用信号量而不是「合并成一个 worker」：草稿（latest-wins）与定稿（FIFO）
@@ -50,6 +65,7 @@ pub(crate) fn is_retryable_error(err: &str) -> bool {
         || err.contains("(HTTP 429")
         || err.contains("(HTTP 5") // 500~599
         || err.contains("远程翻译请求失败") // reqwest 发送阶段网络错误
+        || err.contains("远程翻译请求超时") // 发送→响应头阶段独立超时（P1-② 第 1 项）
         || err.contains("远程翻译流错误") // 流式读中断
         || err.contains("远程翻译超时") // 读空闲看门狗判假死
 }
@@ -76,6 +92,7 @@ pub async fn translate_remote(
     mut on_token: Option<&mut (dyn FnMut(&str) + Send)>,
     max_retries: u32,
 ) -> Result<RemoteTranslation, String> {
+    crate::audio::transcription::ensure_remote_enabled()?;
     let Some((src, tgt)) = super::llm::parse_direction(direction) else {
         return Err(format!("不支持的翻译方向: {}", direction));
     };
@@ -86,30 +103,51 @@ pub async fn translate_remote(
         return Err("远程服务未配置（缺少授权码）".to_string());
     }
 
-    // ── 诊断埋点（2026-09-30 加）──────────────────────────────────────────
-    // 此前这条链路**从发起到返回一行日志都没有**：用户报「开了远程翻译但没有译文」，
-    // 拿着 4 份日志既不能确认请求有没有发出去，也不能确认上游返回了什么。
-    // 现在入口先落一条（方向 + 原文长度），返回/失败再各落一条。
-    // 只记长度与方向，不记正文（日志可能被用户上传）。
-    log::info!(
-        "🌐 远程翻译请求：{} → {}（{} 字，asr_mode={}，原文语言自动识别）",
-        src,
-        tgt,
-        text.chars().count(),
-        asr_mode
-    );
-    let __tr_started = std::time::Instant::now();
     let prompt = super::llm::build_prompt(text, src, tgt, asr_mode, context);
-    let translate_model = crate::audio::transcription::get_remote_translate_model();
+    // 实时翻译（asr_mode=true，录音中逐句）与普通翻译（翻译页手动）用**两个独立的模型选择**
+    // （0.2.2 拆分）：实时对上游并发/QPM 敏感（doubao-mt 等专用 MT 只放普通翻译，
+    // 见网关 HANDOVER §58/§62），网关侧按 feature=translate_rt/translate 分别校验用途。
+    let translate_model = if asr_mode {
+        crate::audio::transcription::get_remote_translate_rt_model()
+    } else {
+        crate::audio::transcription::get_remote_translate_model()
+    };
     let model_name = if translate_model.is_empty() {
         "remote".to_string()
     } else {
         translate_model
     };
+
+    // ── 诊断埋点（2026-09-30 加；2026-10-16 补 request id 与阶段字段）──────────
+    // 此前这条链路**从发起到返回一行日志都没有**：用户报「开了远程翻译但没有译文」，
+    // 拿着 4 份日志既不能确认请求有没有发出去，也不能确认上游返回了什么。
+    // 现在入口/各阶段/完成各落一条，且全部带同一个 request id —— 与网关侧
+    // 「请求到达 + id」日志合并后，「翻译假死死在哪一段」才闭环。
+    // 只记长度/方向/id，不记正文（日志可能被用户上传）。
+    // 任务会话（2026-09-22）：让网关把本次录音的几百次逐块翻译聚成
+    // 「一次录音 · 翻译」一个统计项，而不是几百行流水。见 src/task_session.rs。
+    let session = crate::task_session::current_session();
+    // 请求 id（幂等键）：一次**逻辑请求**只生成一次，重试必须复用同一个 id ——
+    // 网关按 (用户, request id) 去重，重发直接返回首次结果、不重复扣费。
+    // ⚠️ 生成位置在入口日志之前（旧版在信号量之后、入口日志里没有 id，
+    // 事故日志无法与网关侧关联）。
+    let request_id = crate::task_session::new_request_id();
+    log::info!(
+        "🌐 远程翻译请求[{}]：{} → {}（{} 字，asr_mode={}，模型={}）阶段=queued",
+        request_id,
+        src,
+        tgt,
+        text.chars().count(),
+        asr_mode,
+        model_name
+    );
+    let __tr_started = std::time::Instant::now();
     let body = serde_json::json!({
         "model": model_name,
-        // 标明用途：网关据此在积分流水里写「翻译 · 模型名」（不上行到上游）
-        "feature": "translate",
+        // 标明用途：实时翻译（录音中逐句）= translate_rt、普通翻译（翻译页手动）= translate。
+        // 网关据此做用途校验（doubao-mt 等 QPM 受限模型只允许普通翻译）+ 积分流水备注
+        // （「实时翻译 · 模型名」/「翻译 · 模型名」；不上行到上游）。
+        "feature": if asr_mode { "translate_rt" } else { "translate" },
         "messages": [{ "role": "user", "content": prompt }],
         // 豆包机器翻译等专用 API 需要原文与语言代码（其它 LLM 上游会忽略这些字段，
         // 网关在转发前会删除）。src/tgt 是客户端语言代码，与豆包 ISO 639-1 一致。
@@ -125,18 +163,21 @@ pub async fn translate_remote(
     // 客户端任意时刻最多 1 个在飞的网关 chat 翻译。
     // 许可在整个重试期间持有（含退避）：退避时不放行别的请求，
     // 否则退避窗口里照样可能撞并发上限。
+    // 2026-10-16（P1-② 第 3 项）：排队等待 >2s 打日志 —— 此前许可被假死请求
+    // 持有期间，队列里所有请求**完全无日志**，是排查盲区。
+    let acquire_t0 = std::time::Instant::now();
     let _permit = GATEWAY_CHAT_SEMAPHORE
         .acquire()
         .await
         .map_err(|e| format!("翻译并发信号量异常: {}", e))?;
-
-    // 任务会话（2026-09-22）：让网关把本次录音的几百次逐块翻译聚成
-    // 「一次录音 · 翻译」一个统计项，而不是几百行流水。见 src/task_session.rs。
-    let session = crate::task_session::current_session();
-    // 请求 id（幂等键）：一次**逻辑请求**只生成一次，重试必须复用同一个 id ——
-    // 网关按 (用户, request id) 去重，重发直接返回首次结果、不重复扣费。
-    // 所以重试循环在这个函数内部、id 生成**之后**。
-    let request_id = crate::task_session::new_request_id();
+    let acquire_wait_ms = acquire_t0.elapsed().as_millis();
+    if acquire_wait_ms >= 2000 {
+        log::warn!(
+            "⏳ 远程翻译请求[{}] 排队等待 {}ms（信号量 1 许可被占用）",
+            request_id,
+            acquire_wait_ms
+        );
+    }
 
     let client = reqwest::Client::new();
     let mut attempt = 0u32;
@@ -148,6 +189,11 @@ pub async fn translate_remote(
             &session,
             &request_id,
             &body,
+            if asr_mode {
+                REALTIME_TOTAL_TIMEOUT_SECS
+            } else {
+                TOTAL_TIMEOUT_SECS
+            },
             on_token.as_mut().map(|c| &mut **c),
         )
         .await
@@ -155,7 +201,12 @@ pub async fn translate_remote(
             Ok(raw) => {
                 let cleaned = super::llm::postprocess(&raw, src, tgt);
                 if !cleaned.trim().is_empty() {
-                    log::info!("✅ 远程翻译完成：耗时 {:.2}s", __tr_started.elapsed().as_secs_f32());
+                    log::info!(
+                        "✅ 远程翻译完成[{}]：耗时 {:.2}s（{} 字）",
+                        request_id,
+                        __tr_started.elapsed().as_secs_f32(),
+                        cleaned.chars().count()
+                    );
                     return Ok(RemoteTranslation {
                         text: cleaned,
                         emptied_by_cleanup: false,
@@ -184,7 +235,11 @@ pub async fn translate_remote(
                     tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
                     continue;
                 }
-                log::info!("✅ 远程翻译完成：耗时 {:.2}s", __tr_started.elapsed().as_secs_f32());
+                log::info!(
+                    "✅ 远程翻译完成[{}]：耗时 {:.2}s（空结果，将按失败处理）",
+                    request_id,
+                    __tr_started.elapsed().as_secs_f32()
+                );
                 return Ok(RemoteTranslation {
                     text: String::new(),
                     emptied_by_cleanup: !raw.trim().is_empty(),
@@ -225,21 +280,53 @@ async fn translate_remote_once<F: FnMut(&str) + Send + ?Sized>(
     session: &str,
     request_id: &str,
     body: &serde_json::Value,
+    total_timeout_secs: u64,
     mut on_token: Option<&mut F>,
 ) -> Result<String, String> {
+    // 每次首次发送与每次重试都重新检查，关闭期间不允许产生新的 HTTP 请求。
+    crate::audio::transcription::ensure_remote_enabled()?;
     // 单次请求计时（HTTP 错误日志用）
     let __t0 = std::time::Instant::now();
-    let resp = client
+    // 阶段=sent：请求已构造、即将发送（与入口的 queued 一起还原排队时间）。
+    // 旧版这段（发送→响应头）只有 120s 总超时兜着，是「无声两分钟」的盲区。
+    log::info!(
+        "➡️ 远程翻译请求[{}] 阶段=sent（等待响应头，上限 {}s）",
+        request_id,
+        SEND_TIMEOUT_SECS
+    );
+    let send_fut = client
         .post(format!("{}/chat/completions", api_base))
         .bearer_auth(license)
         .header("x-vox-session", session)
         // 请求 id：逐块翻译量大，重发造成的小额重复扣费累积起来同样可观
         .header("x-vox-request-id", request_id)
         .json(body)
-        .timeout(std::time::Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|e| format!("远程翻译请求失败: {}", e))?;
+        // 整请求总超时（实时路径 30s / 非实时 120s，2026-10-16 收紧）
+        .timeout(std::time::Duration::from_secs(total_timeout_secs))
+        .send();
+    let resp = match tokio::time::timeout(
+        std::time::Duration::from_secs(SEND_TIMEOUT_SECS),
+        send_fut,
+    )
+    .await
+    {
+        Err(_) => {
+            // P1-② 第 1 项：收响应头之前的独立超时。这类错误值得换连接重试
+            //（与 ASR 看门狗「重连治假死」同一经验）。
+            return Err(format!(
+                "远程翻译请求超时（{}s 未收到响应头，疑似链路假死）",
+                SEND_TIMEOUT_SECS
+            ));
+        }
+        Ok(Err(e)) => return Err(format!("远程翻译请求失败: {}", e)),
+        Ok(Ok(r)) => r,
+    };
+    log::info!(
+        "⬅️ 远程翻译请求[{}] 阶段=headers（HTTP {}，{:.2}s）",
+        request_id,
+        resp.status(),
+        __t0.elapsed().as_secs_f32()
+    );
 
     let status = resp.status();
     if !status.is_success() {
@@ -322,6 +409,10 @@ mod tests {
         assert!(is_retryable_error("远程翻译请求失败: error sending request"));
         assert!(is_retryable_error("远程翻译流错误: connection reset"));
         assert!(is_retryable_error("远程翻译超时（15s 无数据，疑似链路假死）"));
+        // 发送→响应头阶段独立超时（2026-10-16 新增，10-12 事故形态）
+        assert!(is_retryable_error(
+            "远程翻译请求超时（15s 未收到响应头，疑似链路假死）"
+        ));
     }
 
     #[test]
@@ -332,5 +423,45 @@ mod tests {
         assert!(!is_retryable_error("远程翻译错误 (HTTP 401 Unauthorized): 授权码无效"));
         assert!(!is_retryable_error("远程翻译错误 (HTTP 402 Payment Required): 积分不足"));
         assert!(!is_retryable_error("远程翻译错误 (HTTP 400 Bad Request): x"));
+        assert!(!is_retryable_error(
+            crate::audio::transcription::REMOTE_SERVICE_DISABLED_ERROR
+        ));
+    }
+
+    #[tokio::test]
+    async fn translation_and_each_retry_refuse_before_network_when_disabled() {
+        let _guard = crate::audio::transcription::engine::lock_remote_enabled_for_test();
+        crate::audio::transcription::set_remote_enabled(false);
+
+        let entry = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            super::translate_remote("hello", "en-zh", false, None, None, 3),
+        )
+        .await
+        .expect("关闭翻译入口必须立即返回");
+        let entry_error = match entry {
+            Err(error) => error,
+            Ok(_) => panic!("关闭后不得翻译"),
+        };
+        assert!(entry_error.contains("远程服务已关闭"));
+
+        // 直接命中单次发送函数，代表重试循环中的第二次及以后请求。
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({"messages": []});
+        let mut on_token = |_: &str| {};
+        let retry = super::translate_remote_once(
+            &client,
+            "http://127.0.0.1:9/v1",
+            "unused",
+            "test",
+            "test-request",
+            &body,
+            1,
+            Some(&mut on_token),
+        )
+        .await;
+        assert!(retry
+            .expect_err("关闭后重试不得发 HTTP")
+            .contains("远程服务已关闭"));
     }
 }

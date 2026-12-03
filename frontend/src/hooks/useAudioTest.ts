@@ -45,6 +45,7 @@ export function useAudioTest(
   systemDeviceName?: string | null,
   runId = 0,
   remoteAsrModel?: string | null,
+  language?: string | null,
 ) {
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -63,6 +64,9 @@ export function useAudioTest(
   modelNameRef.current = modelName
   const remoteAsrModelRef = useRef(remoteAsrModel ?? null)
   remoteAsrModelRef.current = remoteAsrModel ?? null
+  // 测试语言（2026-10-16）：只影响本次测试会话（后端语言覆盖），不动全局偏好
+  const languageRef = useRef(language ?? null)
+  languageRef.current = language ?? null
   const micDeviceRef = useRef(micDeviceName ?? null)
   micDeviceRef.current = micDeviceName ?? null
   const systemDeviceRef = useRef(systemDeviceName ?? null)
@@ -208,6 +212,7 @@ export function useAudioTest(
           micDeviceRef.current,
           systemDeviceRef.current,
           remoteAsrModelRef.current,
+          languageRef.current,
         )
         if (!mounted) return
         // 兜底：后端未发 playback-started 时，用命令返回值启动进度条

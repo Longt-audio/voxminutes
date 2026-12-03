@@ -216,6 +216,7 @@ mod history_persist_tests {
             Some("realtime"),
             None,
             Some("/tmp/vox-rec-1"),
+            None,
         )
         .await
         .unwrap();
@@ -226,6 +227,21 @@ mod history_persist_tests {
             .unwrap()
             .expect("按 folder 应能查到刚建的行");
         assert_eq!(found.id, id);
+        RecordingsRepository::update_recording_save_state(
+            &pool,
+            &id,
+            None,
+            None,
+            "recoverable",
+        )
+        .await
+        .unwrap();
+        let recoverable = RecordingsRepository::get_by_folder_path(&pool, "/tmp/vox-rec-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recoverable.status, Some("recoverable".to_string()));
+        assert_eq!(recoverable.audio_path, None);
         assert!(RecordingsRepository::get_by_folder_path(&pool, "/tmp/不存在")
             .await
             .unwrap()

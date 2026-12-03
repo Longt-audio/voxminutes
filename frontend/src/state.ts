@@ -5,6 +5,8 @@ interface AppState {
   isRecording: boolean
   isPaused: boolean
   isProcessing: boolean
+  shutdownProgress: number | null
+  shutdownStage: string | null
   transcripts: TranscriptSegment[]
   models: ModelInfo[]
   selectedModel: string
@@ -12,6 +14,8 @@ interface AppState {
   meetingName: string | null
   meetingFolderPath: string | null
   asrModelStatus: 'idle' | 'loading' | 'loaded' | 'error'
+  /** 当前录音请求使用的识别语言设置（'auto' 或规范语言码） */
+  asrLanguage: string
   recordingDuration: number
   isMicMuted: boolean
   latestRecordingId: string | null
@@ -23,10 +27,19 @@ interface AppState {
   /**
    * 识别链路终止原因（2026-09-29）：null = 正常（未录音 / 识别在跑）。
    * 远程流式 ASR 终止时由 Rust 事件 `transcription-status` 写入：
-   * 'credits'（积分不足）| 'config'（鉴权/配置）| 'unavailable'（重连耗尽）| 'ended'（正常结束，不提示）。
-   * 界面只用来把「● 实时转写中」改成「▲ 识别已停止」，不影响录音本身。
+   * 'credits'（积分不足）| 'config'（鉴权/配置）| 'unavailable'（重连耗尽）
+   * | 'reconnecting'（断线自动重连中，2026-10-16）| 'audio_stalled'（本地采集断流，2026-10-16）
+   * | 'ended'（正常结束，不提示）。
+   * 界面只用来把「● 实时转写中」改成「▲ 识别已停止 / 重连中」，不影响录音本身。
    */
-  asrStopReason: 'credits' | 'config' | 'unavailable' | 'ended' | null
+  asrStopReason:
+    | 'credits'
+    | 'config'
+    | 'unavailable'
+    | 'reconnecting'
+    | 'audio_stalled'
+    | 'ended'
+    | null
   /** seq_id → 译文（实时内嵌翻译，最终版） */
   translations: Map<number, string>
   /** seq_id → 流式中的部分译文快照（最终版到达后清除） */
@@ -42,6 +55,7 @@ interface AppState {
   setRecording: (v: boolean) => void
   setPaused: (v: boolean) => void
   setProcessing: (v: boolean) => void
+  setShutdownProgress: (v: number | null, stage?: string | null) => void
   addTranscript: (seg: TranscriptSegment) => void
   clearTranscripts: () => void
   setModels: (m: ModelInfo[]) => void
@@ -50,9 +64,12 @@ interface AppState {
   setMeetingName: (n: string | null) => void
   setMeetingFolderPath: (p: string | null) => void
   setAsrModelStatus: (s: 'idle' | 'loading' | 'loaded' | 'error') => void
+  setAsrLanguage: (language: string) => void
   setRecordingDuration: (s: number) => void
   setMicMuted: (v: boolean) => void
-  setAsrStopReason: (r: 'credits' | 'config' | 'unavailable' | 'ended' | null) => void
+  setAsrStopReason: (
+    r: 'credits' | 'config' | 'unavailable' | 'reconnecting' | 'audio_stalled' | 'ended' | null
+  ) => void
   setLatestRecordingId: (id: string | null) => void
   setAudioSpectrum: (v: number[]) => void
   setAudioActive: (v: boolean) => void
@@ -70,6 +87,8 @@ const initialState = {
   isRecording: false,
   isPaused: false,
   isProcessing: false,
+  shutdownProgress: null,
+  shutdownStage: null,
   transcripts: [] as TranscriptSegment[],
   models: [] as ModelInfo[],
   selectedModel: '',
@@ -77,6 +96,7 @@ const initialState = {
   meetingName: null as string | null,
   meetingFolderPath: null as string | null,
   asrModelStatus: 'idle' as const,
+  asrLanguage: 'auto',
   recordingDuration: 0,
   isMicMuted: false,
   latestRecordingId: null as string | null,
@@ -102,6 +122,10 @@ export const useAppStore = create<AppState>()((set) => ({
   setAsrStopReason: (r) => set({ asrStopReason: r }),
   setPaused: (v) => set({ isPaused: v }),
   setProcessing: (v) => set({ isProcessing: v }),
+  setShutdownProgress: (progress, stage = null) => set({
+    shutdownProgress: progress,
+    shutdownStage: progress === null ? null : stage,
+  }),
 
   addTranscript: (seg) =>
     set((state) => {
@@ -144,6 +168,7 @@ export const useAppStore = create<AppState>()((set) => ({
   setMeetingName: (n) => set({ meetingName: n }),
   setMeetingFolderPath: (p) => set({ meetingFolderPath: p }),
   setAsrModelStatus: (s) => set({ asrModelStatus: s }),
+  setAsrLanguage: (language) => set({ asrLanguage: language }),
   setRecordingDuration: (s) => set({ recordingDuration: s }),
   setMicMuted: (v) => set({ isMicMuted: v }),
   setLatestRecordingId: (id) => set({ latestRecordingId: id }),

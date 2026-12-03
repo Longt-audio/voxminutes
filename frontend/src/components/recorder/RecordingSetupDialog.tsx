@@ -11,8 +11,8 @@ import {
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { useAppStore } from '@/state'
-import { listAudioDevices, getDownloadableModels, getDefaultAudioDevices, openSystemSoundSettings, setTranslationEnabled as ipcSetTranslationEnabled, setTranslationTargetLang as ipcSetTranslationTargetLang, setTranslationEngine as ipcSetTranslationEngine, getRemoteEnabled, summaryGetConfig, warmRemoteStreaming } from '@/services/ipc'
-import { ExternalLink, Mic, MonitorSpeaker, Activity, Cloud, HardDrive } from 'lucide-react'
+import { listAudioDevices, getDownloadableModels, getDefaultAudioDevices, getPlayingOutputDevices, openSystemSoundSettings, setTranslationEnabled as ipcSetTranslationEnabled, setTranslationTargetLang as ipcSetTranslationTargetLang, setTranslationEngine as ipcSetTranslationEngine, getRemoteEnabled, summaryGetConfig, warmRemoteStreaming } from '@/services/ipc'
+import { ExternalLink, Mic, MonitorSpeaker, Activity, Cloud, HardDrive, AlertTriangle } from 'lucide-react'
 import { useMessages } from '@/i18n/useMessages'
 import { useLanguageStore } from '@/stores/languageStore'
 import { getTranslateTargetLangs, translateTargetLangLabel, defaultTargetLang } from '@/lib/translateTargetLangs'
@@ -45,10 +45,42 @@ interface RecordingSetupDialogProps {
 const selectCls =
   'h-8 w-full rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50'
 
-/** 上次选择的 ASR 模型（localStorage），打开弹窗时优先恢复 */
+/** 上次开始录音时的选择（localStorage）。 */
 const LAST_ASR_MODEL_KEY = 'vox.lastAsrModel'
-/** 上次选择的识别语言（localStorage；规范码或 'auto'） */
 const LAST_ASR_LANGUAGE_KEY = 'vox.lastAsrLanguage'
+const LAST_MIC_DEVICE_KEY = 'vox.lastMicDevice'
+const LAST_SYSTEM_DEVICE_KEY = 'vox.lastSystemDevice'
+const LAST_MIC_MUTE_KEY = 'vox.recordingMicMute'
+
+function readLocal(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeLocal(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value)
+  } catch {
+    /* localStorage 不可用：忽略，仅本次生效 */
+  }
+}
+
+/** 读上次的静音勾选，兼容旧版 '1'/'0' 与 PR #11 的 'true'/'false'。 */
+function readLastMicMute(): boolean | null {
+  const value = readLocal(LAST_MIC_MUTE_KEY)
+  if (value === '1' || value === 'true') return true
+  if (value === '0' || value === 'false') return false
+  return null
+}
+
+/** 设备名比较：忽略首尾空白与部分平台追加的 (input)/(output) 后缀（与后端 same_device_name 一致） */
+function sameDeviceName(a: string, b: string) {
+  const norm = (s: string) => s.trim().replace(/\s*\((input|output)\)$/, '')
+  return norm(a) === norm(b)
+}
 
 type SetupTab = 'asr' | 'translate' | 'audio'
 
@@ -74,20 +106,9 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
   const userPickedRef = useRef(false)
   const [micDevice, setMicDevice] = useState('')
   const [systemDevice, setSystemDevice] = useState('')
-  // 识别语言：恢复上次选择（localStorage）——各模型支持语言不同，模型切换时
-  // AsrModelPicker 会自动把不再受支持的语言回落为 auto。
-  const [language, setLanguage] = useState<string>(() => {
-    if (typeof window === 'undefined') return 'auto'
-    return window.localStorage.getItem(LAST_ASR_LANGUAGE_KEY) || 'auto'
-  })
-  const handleLanguageChange = (code: string) => {
-    setLanguage(code)
-    try {
-      window.localStorage.setItem(LAST_ASR_LANGUAGE_KEY, code)
-    } catch {
-      /* localStorage 不可用：忽略，仅本次生效 */
-    }
-  }
+  // 识别语言打开时恢复上次选择（从未设置过 → auto）；模型切换时由 AsrModelPicker 按支持列表回落。
+  const [language, setLanguage] = useState('auto')
+  const handleLanguageChange = (code: string) => setLanguage(code)
   const [devices, setDevices] = useState<AudioDevice[]>([])
   const [defaults, setDefaults] = useState<DefaultDevicesInfo>({ microphone: null, speaker: null })
   const [translationModels, setTranslationModels] = useState<DownloadableModelInfo[] | null>(null)
@@ -122,11 +143,45 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
   // ASR 模型选项（TAB1 卡片与「记住上次选择」解析共用）
   const asrOptions = useAsrModelOptions()
   // 远程翻译模型（实时翻译引擎选「远程」时使用）
-  const remoteTranslate = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate' })
+  const remoteTranslate = useRemoteModelChoice('translate_rt', { excludeReasoning: true, usage: 'rt_translate' })
   const selectedRemoteTranslate = remoteTranslate.models.find((m) => m.id === remoteTranslate.value)
 
   const micOptions = useMemo(() => devices.filter((d) => d.device_type === 'Input'), [devices])
   const systemOptions = useMemo(() => devices.filter((d) => d.device_type === 'Output'), [devices])
+
+  // 声音实际在哪台设备上播放（读各播放设备的峰值表，弹窗打开期间每 3 秒刷新）。
+  // 若正在出声的设备 ≠ 将要录制的系统音频设备，那些声音录不到 → 提示并提供一键改录。
+  // 只依据实测出声，不按「默认通信设备」之类的配置猜（很多机器上通信设备常年是一块
+  // 用不到的 USB 声卡，按配置提示会一直误报——2026-11-24 用户反馈）。
+  const [playingDevices, setPlayingDevices] = useState<string[]>([])
+  useEffect(() => {
+    if (!open) {
+      setPlayingDevices([])
+      return
+    }
+    let cancelled = false
+    const poll = () =>
+      getPlayingOutputDevices()
+        .then((list) => !cancelled && setPlayingDevices(list))
+        .catch(() => {})
+    poll()
+    const timer = window.setInterval(poll, 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [open])
+  const effectiveSystemDevice = systemDevice || defaults.speaker || ''
+  const playingElsewhere = useMemo(() => {
+    if (!effectiveSystemDevice) return null
+    for (const name of playingDevices) {
+      if (sameDeviceName(name, effectiveSystemDevice)) continue
+      // 只提示可选列表里有的设备（才能一键改录）
+      const option = systemOptions.find((d) => sameDeviceName(d.name, name))
+      if (option) return option.name
+    }
+    return null
+  }, [playingDevices, effectiveSystemDevice, systemOptions])
 
   // 初始模型解析：优先上次选择（localStorage > store selectedModel，需校验仍可选），
   // 否则按 X-ASR > SenseVoice > 远程 的顺序取默认；都不满足则不选。
@@ -193,16 +248,30 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
     }
   }
 
-  // 打开时回到第一个 tab、重新走「恢复上次选择」并刷新设备列表；麦克风默认静音（与主窗口状态互通）
+  // 打开时回到第一个 tab、恢复上次开始录音时的选择（设备 / 语言 / 开始时静音）并刷新设备列表。
+  // 以前这里每次都重置为「系统默认 / auto / 静音」：用户选过的系统音频设备下次就丢了，
+  // 而语言虽然写进了 localStorage，也在这里被覆盖回 auto。
+  // 「开始时静音」未设置过时仍默认静音（只录系统声音，与主窗口状态互通）。
   useEffect(() => {
     if (!open) return
     setTab('asr')
     userPickedRef.current = false
-    setMicDevice('')
-    setSystemDevice('')
-    setLanguage('auto')
-    setMicMuted(true)
-    listAudioDevices().then(setDevices).catch(() => setDevices([]))
+    const savedMic = readLocal(LAST_MIC_DEVICE_KEY) || ''
+    const savedSystem = readLocal(LAST_SYSTEM_DEVICE_KEY) || ''
+    setMicDevice(savedMic)
+    setSystemDevice(savedSystem)
+    setLanguage(readLocal(LAST_ASR_LANGUAGE_KEY) || 'auto')
+    setMicMuted(readLastMicMute() ?? true)
+    listAudioDevices()
+      .then((list) => {
+        setDevices(list)
+        // 上次的设备已拔掉 → 回落到系统默认（不改存储，设备插回后下次还能恢复）
+        const has = (name: string, type: AudioDevice['device_type']) =>
+          list.some((d) => d.device_type === type && sameDeviceName(d.name, name))
+        if (savedMic && !has(savedMic, 'Input')) setMicDevice('')
+        if (savedSystem && !has(savedSystem, 'Output')) setSystemDevice('')
+      })
+      .catch(() => setDevices([]))
     getDefaultAudioDevices().then(setDefaults).catch(() => {})
     // 自定义 API 引擎可用性与展示信息（endpoint · model）
     fetchCustomApiConfigured().then(setCustomApiConfigured).catch(() => setCustomApiConfigured(false))
@@ -222,9 +291,11 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
   const handleStart = () => {
     if (!canStart) return
     // 记住本次选择，下次打开弹窗优先恢复
-    try {
-      window.localStorage.setItem(LAST_ASR_MODEL_KEY, effectiveModelName)
-    } catch {}
+    writeLocal(LAST_ASR_MODEL_KEY, effectiveModelName)
+    writeLocal(LAST_ASR_LANGUAGE_KEY, language)
+    writeLocal(LAST_MIC_DEVICE_KEY, micDevice)
+    writeLocal(LAST_SYSTEM_DEVICE_KEY, systemDevice)
+    writeLocal(LAST_MIC_MUTE_KEY, String(isMicMuted))
     onOpenChange(false)
     onConfirm({
       modelName: effectiveModelName,
@@ -470,7 +541,12 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
                     type="checkbox"
                     className="h-3.5 w-3.5 accent-[#ff4b4b]"
                     checked={isMicMuted}
-                    onChange={(e) => setMicMuted(e.target.checked)}
+                    onChange={(e) => {
+                      setMicMuted(e.target.checked)
+                      try {
+                        window.localStorage.setItem(LAST_MIC_MUTE_KEY, e.target.checked ? '1' : '0')
+                      } catch {}
+                    }}
                   />
                   <span className="text-xs">{t.recMuteOnStart}</span>
                 </label>
@@ -495,6 +571,25 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
           )}
         </div>
 
+        {/* 「声音在别处播放」提示：放在内容区外，任何 TAB 下都能看到（用户通常不会点开「音频通路」） */}
+        {playingElsewhere && (
+          <div className="flex shrink-0 items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-amber-800">
+              {t.recPlayingElsewhere
+                .replaceAll('{dev}', playingElsewhere)
+                .replaceAll('{sys}', effectiveSystemDevice)}
+            </p>
+            <button
+              type="button"
+              className="shrink-0 whitespace-nowrap rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] text-amber-800 hover:bg-amber-100"
+              onClick={() => setSystemDevice(playingElsewhere)}
+            >
+              {t.recUsePlayingDevice.replaceAll('{dev}', playingElsewhere)}
+            </button>
+          </div>
+        )}
+
         {/* 底部行：左侧识别语言（从模型列表下方移到此处，页面更紧凑；与 TAB3 的语言下拉共享同一 state），
             右侧 取消 → 语音模型测试（次级 outline）→ 开始录音 */}
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -515,10 +610,12 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
               <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                 {t.comCancel}
               </Button>
+              {/* 语音模型测试入口（2026-10-18 用户反馈）：用蓝色信息色做「次级高亮」，
+                  比 neutral outline 更显眼，但不与红色的「开始录音」抢主操作。 */}
               <Button
                 variant="outline"
                 size="sm"
-                className="gap-1.5"
+                className="gap-1.5 border-blue-300 bg-blue-50 font-medium text-blue-700 shadow-sm hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-300 dark:hover:bg-blue-950/50 dark:hover:text-blue-200"
                 disabled={!canStart}
                 title={t.recTestEntryHint}
                 onClick={() => setAudioTestOpen(true)}

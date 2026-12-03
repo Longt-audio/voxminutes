@@ -354,7 +354,7 @@ pub async fn api_delete_recording<R: Runtime>(
 
 #[tauri::command]
 pub async fn api_get_recording<R: Runtime>(
-    _app: AppHandle<R>,
+    app: AppHandle<R>,
     recording_id: String,
     state: tauri::State<'_, AppState>,
     auth_token: Option<String>,
@@ -373,13 +373,44 @@ pub async fn api_get_recording<R: Runtime>(
             segments,
         })) => {
             log_info!("Successfully retrieved recording {}", recording_id);
+            // 历史行通常只写了 folder_path（录音停止/前端保存时 audio_path 均为 None），
+            // 播放器却依赖 audio_path。这里按文件夹解析实际音频文件，并校验旧值仍然存在。
+            let audio_path = recording
+                .audio_path
+                .clone()
+                .filter(|p| !p.trim().is_empty() && std::path::Path::new(p).is_file())
+                .or_else(|| {
+                    recording
+                        .folder_path
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .and_then(|folder| {
+                            let folder = std::path::Path::new(folder);
+                            crate::audio::retranscription::find_audio_file(folder).ok()
+                        })
+                        .map(|p| p.to_string_lossy().into_owned())
+                });
+            // plugin-fs 的默认 scope 只有 $APPDATA/**，而录音默认保存在 ~/recordings，
+            // 用户还可自定义目录。动态把该录音所在目录加入 scope，前端才能 stat/readFile。
+            if let Some(path) = audio_path.as_deref() {
+                use tauri_plugin_fs::FsExt;
+                if let Some(parent) = std::path::Path::new(path).parent() {
+                    // plugin-fs 校验时会 canonicalize；scope 里也放 canonical 路径，
+                    // 避免录音目录本身是符号链接时匹配失败。
+                    let parent =
+                        std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                    if let Err(e) = app.fs_scope().allow_directory(&parent, false) {
+                        log_warn!("Failed to allow fs scope for {:?}: {}", parent, e);
+                    }
+                }
+            }
             Ok(RecordingDetails {
                 id: recording.id,
                 title: recording.title,
                 created_at: recording.created_at.0.to_rfc3339(),
                 updated_at: recording.updated_at.0.to_rfc3339(),
                 duration_ms: recording.duration_ms,
-                audio_path: recording.audio_path,
+                audio_path,
                 folder_path: recording.folder_path,
                 source: recording.source,
                 asr_engine: recording.asr_engine,
@@ -558,6 +589,8 @@ pub async fn api_save_transcript<R: Runtime>(
     segments: Vec<serde_json::Value>,
     folder_path: Option<String>,
     auth_token: Option<String>,
+    save_status: Option<String>,
+    audio_path: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "api_save_transcript called for recording: {}, segments: {}, folder_path: {:?}, auth_token: {}",
@@ -619,10 +652,11 @@ pub async fn api_save_transcript<R: Runtime>(
             pool,
             &recording_title,
             None,
-            None,
+            audio_path.as_deref(),
             None,
             None,
             folder_path.as_deref(),
+            save_status.as_deref(),
         )
         .await
         .map_err(|e| {
@@ -630,6 +664,18 @@ pub async fn api_save_transcript<R: Runtime>(
             format!("Failed to create recording: {}", e)
         })?,
     };
+
+    if let Some(status) = save_status.as_deref() {
+        RecordingsRepository::update_recording_save_state(
+            pool,
+            &recording_id,
+            None,
+            audio_path.as_deref(),
+            status,
+        )
+        .await
+        .map_err(|e| format!("Failed to persist recording save state: {e}"))?;
+    }
 
     let db_segments: Vec<DbTranscriptSegment> = segments_to_save
         .into_iter()

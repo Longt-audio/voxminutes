@@ -9,23 +9,23 @@ import { Button } from '@/components/ui/button'
 import { translateText, getTranslationEngine, setTranslationEngine as ipcSetTranslationEngine, getTranslationTargetLang, setTranslationTargetLang as ipcSetTranslationTargetLang, setTranslationHomeLang, onTranslateTextStream, ttsSynthesize, saveTtsAudio } from '@/services/ipc'
 import { useTranslatePageStore } from '@/stores/translatePageStore'
 import { useLanguageStore } from '@/stores/languageStore'
-import { useTtsDefaultVoiceStore } from '@/stores/ttsDefaultVoiceStore'
+import { useTtsDefaultVoiceStore, resolveTtsConfig, type TtsResolutionError } from '@/stores/ttsDefaultVoiceStore'
 import { useRemoteCatalogStore } from '@/stores/remoteCatalogStore'
+import { detectSpokenLanguage } from '@/lib/spokenLanguage'
 import { useMessages } from '@/i18n/useMessages'
+import type { Messages } from '@/i18n/messages'
 import { getTranslateTargetLangs, translateTargetLangLabel, defaultTargetLang } from '@/lib/translateTargetLangs'
 import { useRemoteModelChoice, remoteModelDisplayName } from '@/lib/remoteModelChoice'
 import { ModelPickerDialog } from '@/components/translate/ModelPickerDialog'
 import type { TranslationEngine } from '@/types'
 
-/** 与后端一致的 CJK 启发式：非空白字符中 CJK 占比 > 30% 视为中文 */
-function detectIsZh(text: string): boolean {
-  const chars = [...text.replace(/\s/g, '')]
-  if (chars.length === 0) return false
-  const cjk = chars.filter((c) => {
-    const u = c.codePointAt(0) ?? 0
-    return (u >= 0x4e00 && u <= 0x9fff) || (u >= 0x3400 && u <= 0x4dbf)
-  }).length
-  return cjk * 10 > chars.length * 3
+function ttsResolutionMessage(code: TtsResolutionError, t: Messages): string {
+  switch (code) {
+    case 'catalog-loading': return t.trTtsCatalogUnavailable
+    case 'model-unavailable': return t.trTtsModelUnavailable
+    case 'unsupported-language': return t.trTtsUnsupportedCombination
+    case 'invalid-voice': return t.trTtsInvalidVoice
+  }
 }
 
 /** 把 base64 音频解码为 Blob URL（供 <audio> 播放） */
@@ -45,9 +45,11 @@ export default function TranslatePage() {
   const input = useTranslatePageStore((s) => s.input)
   const output = useTranslatePageStore((s) => s.output)
   const targetLang = useTranslatePageStore((s) => s.targetLang)
+  const sourceLang = useTranslatePageStore((s) => s.sourceLang)
   const setInput = useTranslatePageStore((s) => s.setInput)
   const setOutput = useTranslatePageStore((s) => s.setOutput)
   const setTargetLang = useTranslatePageStore((s) => s.setTargetLang)
+  const setSourceLang = useTranslatePageStore((s) => s.setSourceLang)
 
   const [translating, setTranslating] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -70,10 +72,8 @@ export default function TranslatePage() {
   const ttsUrlRef = useRef<string | null>(null)
 
   // 远程翻译模型（engine 为 remote 时在翻译页直接选择，与后端远程模型同步）
-  const remoteTranslate = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate' })
-  // 远程 TTS 模型（语音合成使用，与后端远程模型同步）
-  const remoteTts = useRemoteModelChoice('tts')
-  // 远程模型目录（全局 store）：按语种推导默认音色时需要知道哪些 TTS 模型可用
+  const remoteTranslate = useRemoteModelChoice('translate', { excludeReasoning: true, usage: 'translate_manual' })
+  // 远程模型目录（全局 store）：按语种配置是唯一 TTS 路由来源，不读旧全局 tts_model。
   const catalogModels = useRemoteCatalogStore((s) => s.models)
   // 请求代际：取消时 +1，迟到结果比对不一致则丢弃
   const requestIdRef = useRef(0)
@@ -162,13 +162,18 @@ export default function TranslatePage() {
     [engine, t]
   )
 
-  // 自动识别输入语言（实时显示，翻译时后端同样自动定向）
-  const inputIsZh = useMemo(() => detectIsZh(input), [input])
-  const sourceLabel = input.trim() ? (inputIsZh ? t.trLangZh : t.trLangEn) : t.trAutoDetect
+  const detectedSourceLang = useMemo(() => detectSpokenLanguage(input), [input])
+  const inputIsZh = sourceLang === 'auto' ? detectedSourceLang === 'zh' : sourceLang === 'zh'
+  const sourceLabel = input.trim()
+    ? sourceLang === 'auto'
+      ? detectedSourceLang
+        ? translateTargetLangLabel(detectedSourceLang, t)
+        : t.trAutoDetect
+      : translateTargetLangLabel(sourceLang, t)
+    : t.trAutoDetect
   const targetLabel = translateTargetLangLabel(targetLang, t)
-  // 交换按钮只在 target 为中/英且输入检测为另一者时有意义
   const showSwap =
-    !!input.trim() && ((targetLang === 'en' && inputIsZh) || (targetLang === 'zh' && !inputIsZh))
+    !!input.trim() && ((targetLang === 'en' && inputIsZh) || (targetLang === 'zh' && (sourceLang === 'en' || (sourceLang === 'auto' && detectedSourceLang === 'en'))))
 
   const handleSwap = useCallback(() => {
     setInput(output)
@@ -187,7 +192,8 @@ export default function TranslatePage() {
     setModelMissing(false)
     setOutput('') // 流式期间从空开始累积 delta
     try {
-      const result = await translateText(text, 'auto', targetLang, streamId)
+      const direction = sourceLang === 'auto' ? 'auto' as const : `${sourceLang}-${targetLang}` as const
+      const result = await translateText(text, direction, targetLang, streamId)
       if (requestId === requestIdRef.current) {
         setOutput(result) // 以 invoke 返回的完整译文为准收尾
       }
@@ -207,7 +213,7 @@ export default function TranslatePage() {
         setTranslating(false)
       }
     }
-  }, [input, translating, targetLang, setOutput, t])
+  }, [input, translating, sourceLang, targetLang, setOutput, t])
 
   const handleCancel = useCallback(() => {
     // 前端取消：作废当前请求，迟到的翻译结果和流式 delta 直接忽略
@@ -235,28 +241,37 @@ export default function TranslatePage() {
       if (!text.trim() || ttsLoading) return
       setTtsLoading(kind)
       try {
-        // 语种与音色解析（2026-09-23 改版：按**语种**而不是"当前选中的模型"决定）。
-        //
-        // 语种怎么定（用户确认的方案 C）：
-        //   播放原文 → 按**检测到的文本语言**（目前只能区分中/英）
-        //   播放译文 → 按**目标语言**（targetLang，准确）
-        //
-        // 为什么必须把语言传给网关：Supertonic 靠 `language` 才能正确发音（它不像 MiMo
-        // 靠音色决定语言），而网关也正是靠它做「中文→MiMo / 其余 31 语种→自建 Supertonic」
-        // 的路由。以前这里完全不传，导致英文也用中文音色念、且自建 TTS 从未被用上。
-        const spokenLang = kind === 'source' ? (inputIsZh ? 'zh' : 'en') : targetLang
-        const cfg = useTtsDefaultVoiceStore.getState().resolve(spokenLang, catalogModels)
+        const spokenLang = kind === 'source'
+          ? sourceLang === 'auto'
+            ? detectedSourceLang
+            : sourceLang
+          : targetLang
+        if (!spokenLang) {
+          toast.error(t.trTtsSourceLanguageUnknown)
+          return
+        }
+        const resolution = resolveTtsConfig(
+          spokenLang,
+          catalogModels,
+          useTtsDefaultVoiceStore.getState().byLang[spokenLang],
+        )
+        if (resolution.error) {
+          toast.error(t.trTtsFailed, { description: ttsResolutionMessage(resolution.error, t) })
+          return
+        }
+        if (resolution.notice) toast.warning(t.trTtsFallbackNotice)
+        const cfg = resolution.config
         const result = await ttsSynthesize(
           text.trim(),
           cfg.voice || undefined,
-          cfg.model || undefined,
+          cfg.model,
           cfg.instructions,
           spokenLang,
         )
         if (ttsUrlRef.current) URL.revokeObjectURL(ttsUrlRef.current)
         const { url } = base64ToBlobUrl(result.audio_base64, result.content_type)
         ttsUrlRef.current = url
-        const label = kind === 'source' ? sourceLabel : targetLabel
+        const label = `${kind === 'source' ? sourceLabel : targetLabel} · ${cfg.model}`
         const stamp = Date.now()
         setTtsAudio({
           url,
@@ -272,7 +287,7 @@ export default function TranslatePage() {
         setTtsLoading(null)
       }
     },
-    [input, output, ttsLoading, remoteTts.value, remoteTts.models, targetLang, sourceLabel, targetLabel, t]
+    [input, output, ttsLoading, sourceLang, detectedSourceLang, catalogModels, targetLang, sourceLabel, targetLabel, t]
   )
 
   const handleTtsDownload = useCallback(async () => {
@@ -311,9 +326,17 @@ export default function TranslatePage() {
 
       {/* 语言指示 + 交换 + 翻译按钮（同一行） */}
       <div className="flex items-center gap-3 shrink-0">
-        <span className="text-sm font-medium min-w-[64px] text-center rounded-md bg-muted px-3 py-1.5">
-          {sourceLabel}
-        </span>
+        <select
+          aria-label={t.trAutoDetect}
+          className="h-8 max-w-[150px] rounded-md border border-input bg-muted px-2 text-sm font-medium"
+          value={sourceLang}
+          onChange={(event) => setSourceLang(event.target.value)}
+        >
+          <option value="auto">{t.trAutoDetect}{input.trim() && detectedSourceLang ? ` · ${sourceLabel}` : ''}</option>
+          {targetLangOptions.map((option) => (
+            <option key={option.code} value={option.code}>{option.name}</option>
+          ))}
+        </select>
         {showSwap && (
           <Button variant="outline" size="sm" className="gap-1.5" onClick={handleSwap} title={t.trSwapTitle}>
             <ArrowLeftRight className="h-3.5 w-3.5" />

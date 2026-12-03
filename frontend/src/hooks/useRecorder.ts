@@ -11,6 +11,7 @@ import {
   onRecordingStopped,
   onRecordingPaused,
   onRecordingResumed,
+  onRecordingShutdownProgress,
   onMicMuteChanged,
   onDefaultDeviceChanged,
   onWaitingForAudioDevice,
@@ -23,6 +24,8 @@ import {
 } from '@/services/ipc'
 import { useMessages } from '@/i18n/useMessages'
 import { useRemoteModelChoiceStore } from '@/stores/remoteModelChoiceStore'
+import { recordDiagEvent } from '@/lib/frontendDiag'
+import { markRecordingStart, markRecordingStop } from '@/lib/lastRecordingWindow'
 import { toast } from 'sonner'
 
 export const DEFAULT_ASR_MODEL = 'x-asr-480ms'
@@ -75,6 +78,8 @@ export function useRecorder() {
     isRecording,
     isPaused,
     isProcessing,
+    shutdownProgress,
+    shutdownStage,
     setRecording,
     setPaused,
     setProcessing,
@@ -82,9 +87,11 @@ export function useRecorder() {
     setMeetingName,
     setMeetingFolderPath,
     setAsrModelStatus,
+    setAsrLanguage,
     setMicMuted,
     setDefaultDevices,
     setLatestRecordingId,
+    setShutdownProgress,
   } = useAppStore()
 
   // 事件监听只在挂载时注册一次，用 ref 让回调始终拿到当前语言的文案
@@ -99,6 +106,7 @@ export function useRecorder() {
   const stopFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // 录音开始的墙钟时刻：流式段落合并落库时作为 start_ms 的基准（0 = 未知）
   const recordingStartRef = useRef(0)
+  // 停止收尾进度在全局 AppState，切页后返回仍与后端生命周期一致。
 
   const clearStopFallback = useCallback(() => {
     if (stopFallbackRef.current) {
@@ -110,8 +118,11 @@ export function useRecorder() {
   useEffect(() => {
     let disposed = false
     const registerEvents = async () => {
-      const u1 = await onRecordingStarted(() => {
+      const u1 = await onRecordingStarted((payload) => {
         recordingStartRef.current = Date.now()
+        setAsrLanguage(payload.language || 'auto')
+        markRecordingStart()
+        recordDiagEvent('recording_started')
         setRecording(true)
         setProcessing(false)
         // set_mic_mute 需要活动录音：录音管理器已就绪后，把开始前的静音选择
@@ -122,6 +133,9 @@ export function useRecorder() {
 
       const u2 = await onRecordingStopped(async (payload) => {
         clearStopFallback()
+        markRecordingStop()
+        recordDiagEvent('recording_stopped')
+        setShutdownProgress(null)
         setRecording(false)
         setPaused(false)
         setProcessing(false)
@@ -206,11 +220,21 @@ export function useRecorder() {
             const result = await apiSaveTranscript(
               title,
               segments,
-              payload.folder_path || state.meetingFolderPath || undefined
+              payload.folder_path || state.meetingFolderPath || undefined,
+              {
+                status: payload.status === 'recoverable' || payload.status === 'error' ? payload.status : 'completed',
+                audioPath: payload.audio_path ?? null,
+              }
             )
             if (result.recording_id) {
               setLatestRecordingId(result.recording_id)
-              toast.success(tRef.current.recSavedToHistory)
+              if (payload.status === 'recoverable') {
+                toast.warning(tRef.current.recAudioRecoverable, { duration: 10000 })
+              } else if (payload.status === 'error') {
+                toast.error(tRef.current.recAudioSaveError, { duration: 10000 })
+              } else {
+                toast.success(tRef.current.recSavedToHistory)
+              }
             }
           } catch (e) {
             console.error('保存转录记录失败:', e)
@@ -241,20 +265,27 @@ export function useRecorder() {
           duration: 5000,
         })
       })
+      const u8 = await onRecordingShutdownProgress((p) => {
+        // 停止收尾进度（2026-10-16，A2）：按钮显示「正在保存… N%」。
+        // stage=complete 或 recording-stopped 到达时清空。
+        if (p.stage === 'complete') setShutdownProgress(null)
+        else setShutdownProgress(typeof p.progress === 'number' ? p.progress : null, p.stage)
+      })
       // 若在 await 注册过程中组件已卸载，立即释放已注册的监听，避免泄漏
       if (disposed) {
-        const arr = [u1, u2, u3, u4, u5, u6, u7]
+        const arr = [u1, u2, u3, u4, u5, u6, u7, u8]
         arr.forEach((u) => { try { u() } catch {} })
         return
       }
-      unlisteners.current = [u1, u2, u3, u4, u5, u6, u7]
+      unlisteners.current = [u1, u2, u3, u4, u5, u6, u7, u8]
 
       // 与后端同步状态（防止组件重挂载后丢失事件）
       try {
         const state = await getRecordingState()
         setRecording(!!state.is_recording)
         setPaused(!!state.is_paused)
-        if (!state.is_recording && !state.is_active) setProcessing(false)
+        if (state.is_stopping) setProcessing(true)
+        else if (!state.is_recording && !state.is_active) setProcessing(false)
       } catch (e) {
         console.warn('[useRecorder] 状态同步失败:', e)
       }
@@ -335,6 +366,17 @@ export function useRecorder() {
 
   const stopRecording = useCallback(async () => {
     clearStopFallback()
+    recordDiagEvent('stop_clicked')
+    // 硬兜底定时器必须在 await **之前**启动（2026-10-16，A2/C8 —— P1-③ 第 4 项）：
+    // 后端停止流程最长可能走 ~30s（等转写收尾 + drain 翻译 + 补译总预算 + 保存合并），
+    // 旧实现把定时器放在 await 之后，等待期间它根本不存在 —— 界面永远灰着停在
+    // 「停止录音」，用户以为死机（10-13 关窗事故的直接观感）。
+    stopFallbackRef.current = setTimeout(() => {
+      stopFallbackRef.current = null
+      // 只提示，不解除 processing：后端仍在 stopping/saving 时禁止重复停止或新录音。
+      recordDiagEvent('stop_fallback_fired')
+      toast.warning(tRef.current.recStopStillSaving, { duration: 8000 })
+    }, 15000)
     try {
       setProcessing(true)
       // 停止录音不需要保存路径（数据由 Rust 侧落盘到会议目录）。
@@ -343,12 +385,10 @@ export function useRecorder() {
       // 创建多余的 C:\dev 目录（盘根不可写时还会让已经成功的停止动作报错）。
       await ipcStopRecording('')
       setAsrModelStatus('idle')
-      stopFallbackRef.current = setTimeout(() => {
-        stopFallbackRef.current = null
-        setProcessing(false)
-      }, 15000)
+      // 正常路径由 recording-stopped 事件清定时器（这里不再补第二个 15s 定时器）
     } catch (e) {
       clearStopFallback()
+      setShutdownProgress(null)
       console.error('停止录音失败:', e)
       setProcessing(false)
       toast.error(tRef.current.recStopFailed, { description: e instanceof Error ? e.message : String(e) })
@@ -367,7 +407,13 @@ export function useRecorder() {
     }
   }, [isPaused])
 
-  return { isRecording, isPaused, isProcessing, startRecording, stopRecording, togglePause }
+  const shutdownMessage = shutdownStage === 'finishing_translations'
+    ? t.recStopTranslations
+    : shutdownStage === 'finalizing'
+      ? t.recStopFinalizing
+      : null
+
+  return { isRecording, isPaused, isProcessing, shutdownProgress, shutdownMessage, startRecording, stopRecording, togglePause }
 }
 
 /** 录音计时：每秒以 Rust 侧真实时长为准（active_duration 已扣除暂停，采样时钟驱动）。

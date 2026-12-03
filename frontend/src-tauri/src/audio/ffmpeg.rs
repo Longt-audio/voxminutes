@@ -15,7 +15,9 @@ const EXECUTABLE_NAME: &str = "ffmpeg";
 #[cfg(windows)]
 const EXECUTABLE_NAME: &str = "ffmpeg.exe";
 
-static FFMPEG_PATH: Lazy<Option<PathBuf>> = Lazy::new(find_ffmpeg_path_internal);
+static FFMPEG_PATH: Lazy<Option<PathBuf>> = Lazy::new(|| find_ffmpeg_path_internal(true));
+static EXISTING_FFMPEG_PATH: Lazy<Option<PathBuf>> =
+    Lazy::new(|| find_ffmpeg_path_internal(false));
 
 pub fn find_ffmpeg_path() -> Option<PathBuf> {
     FFMPEG_PATH
@@ -23,7 +25,14 @@ pub fn find_ffmpeg_path() -> Option<PathBuf> {
         .map(|p| crate::win_short_path::to_short_path(p))
 }
 
-fn find_ffmpeg_path_internal() -> Option<PathBuf> {
+/// 保存/停止链路只查找已存在的二进制，绝不在停止时联网下载或改 shell 配置。
+pub fn find_existing_ffmpeg_path() -> Option<PathBuf> {
+    EXISTING_FFMPEG_PATH
+        .as_ref()
+        .map(|p| crate::win_short_path::to_short_path(p))
+}
+
+fn find_ffmpeg_path_internal(allow_install: bool) -> Option<PathBuf> {
     debug!("Starting search for ffmpeg executable");
 
     // ============================================================
@@ -115,6 +124,34 @@ fn find_ffmpeg_path_internal() -> Option<PathBuf> {
                 debug!("ffmpeg not found in lib folder");
             }
         }
+    }
+
+    if !allow_install {
+        if let Ok(installation_dir) = sidecar_dir() {
+            let direct = installation_dir.join(EXECUTABLE_NAME);
+            if direct.is_file() {
+                debug!("Found existing sidecar ffmpeg: {:?}", direct);
+                return Some(direct);
+            }
+            #[cfg(windows)]
+            if let Ok(entries) = std::fs::read_dir(&installation_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        for candidate in [
+                            path.join("bin").join(EXECUTABLE_NAME),
+                            path.join(EXECUTABLE_NAME),
+                        ] {
+                            if candidate.is_file() {
+                                return Some(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        debug!("ffmpeg not found locally; save path will not attempt installation");
+        return None;
     }
 
     debug!("ffmpeg not found. installing...");

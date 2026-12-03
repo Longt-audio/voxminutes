@@ -13,11 +13,18 @@ import {
 } from '@/services/ipc'
 import { Button } from '@/components/ui/button'
 import { useMessages } from '@/i18n/useMessages'
+import { buildFrontendDiagSnapshot } from '@/lib/frontendDiag'
+import { getLastRecordingWindow, hasRecentRecordingWindow } from '@/lib/lastRecordingWindow'
+import { useFeedbackDraftStore, type FeedbackLogRange } from '@/stores/feedbackDraftStore'
 
-/** 日志附加范围下拉框的取值。'day' 走 24 小时时间窗，其余按文件数。 */
-type LogRangeKey = '1' | '2' | '5' | 'day'
+/** 日志附加范围下拉框的取值。 */
+type LogRangeKey = FeedbackLogRange
 
 function toDiagRange(key: LogRangeKey): DiagLogRange {
+  if (key === 'recording') {
+    const w = getLastRecordingWindow()
+    return w ? { sinceMs: w.startMs, untilMs: w.endMs } : { maxFiles: 5 }
+  }
   return key === 'day' ? { sinceHours: 24 } : { maxFiles: Number(key) }
 }
 
@@ -38,23 +45,30 @@ function baseName(p: string): string {
  */
 export function FeedbackSection() {
   const t = useMessages()
-  const [feedback, setFeedback] = useState('')
-  const [screenshot, setScreenshot] = useState<string | null>(null)
-  const [contact, setContact] = useState('')
-  const [attachLog, setAttachLog] = useState(true)
-  // 默认「最近 5 次运行」：用户报障时常说的「刚才那次」往往不是最后一次运行
-// （2026-09-30 实测：默认 2 次时，doubao 报错/卡顿那几次根本没被带上）
-  const [logRange, setLogRange] = useState<LogRangeKey>('5')
-  // 预收集的诊断日志（收集失败为 null，提交时退化为不附加，绝不挡住反馈）；随范围变化重新收集
+  const feedback = useFeedbackDraftStore((s) => s.feedback)
+  const screenshot = useFeedbackDraftStore((s) => s.screenshot)
+  const contact = useFeedbackDraftStore((s) => s.contact)
+  const attachLog = useFeedbackDraftStore((s) => s.attachLog)
+  const logRange = useFeedbackDraftStore((s) => s.logRange)
+  const manualLogPaths = useFeedbackDraftStore((s) => s.manualLogPaths)
+  const setFeedback = useFeedbackDraftStore((s) => s.setFeedback)
+  const setScreenshot = useFeedbackDraftStore((s) => s.setScreenshot)
+  const setContact = useFeedbackDraftStore((s) => s.setContact)
+  const setAttachLog = useFeedbackDraftStore((s) => s.setAttachLog)
+  const setLogRange = useFeedbackDraftStore((s) => s.setLogRange)
+  const addManualLogPaths = useFeedbackDraftStore((s) => s.addManualLogPaths)
+  const removeManualLogPath = useFeedbackDraftStore((s) => s.removeManualLogPath)
+  const clearAfterSuccessfulSubmit = useFeedbackDraftStore((s) => s.clearAfterSuccessfulSubmit)
+  // diagLog 可重建、submitting 是瞬时状态，继续留在组件内。
   const [diagLog, setDiagLog] = useState<string | null>(null)
-  // 用户手动挑选的日志文件绝对路径（提交时由 Rust 侧读内容、脱敏后并入 diag_log）
-  const [manualLogPaths, setManualLogPaths] = useState<string[]>([])
   const [submitting, setSubmitting] = useState(false)
 
   useEffect(() => {
+    let cancelled = false
     collectDiagLogRange(toDiagRange(logRange))
-      .then(setDiagLog)
-      .catch(() => setDiagLog(null))
+      .then((value) => { if (!cancelled) setDiagLog(value) })
+      .catch(() => { if (!cancelled) setDiagLog(null) })
+    return () => { cancelled = true }
   }, [logRange])
 
   const handleScreenshot = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -79,11 +93,11 @@ export function FeedbackSection() {
         (p): p is string => typeof p === 'string' && !!p
       )
       if (!paths.length) return
-      setManualLogPaths((prev) => [...prev, ...paths.filter((p) => !prev.includes(p))])
+      addManualLogPaths(paths)
     } catch (e) {
       toast.error(String(e))
     }
-  }, [])
+  }, [addManualLogPaths])
 
   const handleSubmit = async () => {
     if (!feedback.trim()) {
@@ -98,6 +112,9 @@ export function FeedbackSection() {
       if (attachLog) {
         const auto = diagLog ?? (await collectDiagLogRange(toDiagRange(logRange)).catch(() => null))
         if (auto) parts.push(auto)
+        // 前端状态快照（2026-10-16，C4）：诊断包此前只有 Rust 日志，
+        // 「点停止没反应」这类争议全在前端 —— 附带快照让后端日志与前端状态对齐。
+        parts.push(buildFrontendDiagSnapshot())
       }
       // 手动附加的日志文件：Rust 侧读取 + 脱敏，头部标注「用户手动附加」
       if (manualLogPaths.length) {
@@ -107,10 +124,7 @@ export function FeedbackSection() {
       const log = parts.length ? parts.join('\n') : null
       await submitFeedback(feedback.trim(), screenshot, contact.trim() || null, log)
       toast.success(t.accFeedbackSent)
-      setFeedback('')
-      setScreenshot(null)
-      setContact('')
-      setManualLogPaths([])
+      clearAfterSuccessfulSubmit()
     } catch (e) {
       toast.error(t.accFeedbackFailed.replace('{error}', String(e)))
     } finally {
@@ -163,7 +177,7 @@ export function FeedbackSection() {
                 <button
                   type="button"
                   className="shrink-0 px-1 text-muted-foreground/70 hover:text-foreground"
-                  onClick={() => setManualLogPaths((prev) => prev.filter((x) => x !== p))}
+                  onClick={() => removeManualLogPath(p)}
                 >
                   ×
                 </button>
@@ -199,6 +213,9 @@ export function FeedbackSection() {
           <option value="2">{t.accDiagRange2}</option>
           <option value="5">{t.accDiagRange5}</option>
           <option value="day">{t.accDiagRangeDay}</option>
+          {hasRecentRecordingWindow() && (
+            <option value="recording">{t.accDiagRangeRecording}</option>
+          )}
         </select>
       </div>
       <Button className="mt-3" disabled={submitting} onClick={handleSubmit}>

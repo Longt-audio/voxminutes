@@ -3,19 +3,25 @@
 import { create } from 'zustand'
 import { getRemoteModelChoice, setRemoteModelChoice, warmRemoteStreaming } from '@/services/ipc'
 
-/** 远程模型选择的五种用途（实时 ASR / 离线重识别 ASR / 翻译 / 会议总结 / TTS）。
+/** 远程模型选择的六种用途（实时 ASR / 离线重识别 ASR / 实时翻译 / 普通翻译 / 会议总结 / TTS）。
  *  除 TTS 外各自是**独立持久化字段**（后端 REMOTE_ASR_MODEL / REMOTE_ASR_OFFLINE_MODEL /
- *  REMOTE_TRANSLATE_MODEL / REMOTE_SUMMARY_MODEL）。
+ *  REMOTE_TRANSLATE_RT_MODEL / REMOTE_TRANSLATE_MODEL / REMOTE_SUMMARY_MODEL）。
  *
  *  为什么「会议总结」要独立于「翻译」（2026-09-23）：网关后台能给每个 LLM 标用途
  *  （both / translate / summary），而翻译与总结的合法模型集**不相交** —— 豆包机器翻译
  *  只翻译、deepseek-flash 只总结。共用一个字段时，在总结里选模型会把翻译的选择改掉
- *  （两侧的「失配自动纠正」还会互相打架）。与 asr / asr_offline 拆分同一先例。 */
-export type RemoteChoiceKind = 'asr' | 'asr_offline' | 'translate' | 'summary' | 'tts'
+ *  （两侧的「失配自动纠正」还会互相打架）。与 asr / asr_offline 拆分同一先例。
+ *
+ *  为什么「实时翻译」要独立于「普通翻译」（2026-10-20 / 0.2.2，同一先例的再次应用）：
+ *  实时翻译是录音中逐句高频调用、对上游 QPM 敏感（doubao-mt 上游试用版 QPM≈40，
+ *  两个并发用户就打爆 —— 2026-10-19 生产事故）；普通翻译是翻译页手动低频操作。
+ *  网关 2026-10-20 起把用途拆成 rt_translate / translate_manual / summary 三勾选，
+ *  实时请求带 feature=translate_rt、普通带 translate，网关按用途强制校验。 */
+export type RemoteChoiceKind = 'asr' | 'asr_offline' | 'translate_rt' | 'translate' | 'summary' | 'tts'
 
 type ChoiceValues = Record<RemoteChoiceKind, string>
 
-const EMPTY: ChoiceValues = { asr: '', asr_offline: '', translate: '', summary: '', tts: '' }
+const EMPTY: ChoiceValues = { asr: '', asr_offline: '', translate_rt: '', translate: '', summary: '', tts: '' }
 
 interface RemoteModelChoiceState {
   values: ChoiceValues
@@ -57,6 +63,7 @@ export const useRemoteModelChoiceStore = create<RemoteModelChoiceState>((set, ge
           values: {
             asr: choice?.asr ?? '',
             asr_offline: choice?.asr_offline ?? '',
+            translate_rt: choice?.translate_rt ?? '',
             translate: choice?.translate ?? '',
             summary: choice?.summary ?? '',
             tts: choice?.tts ?? '',
@@ -85,11 +92,13 @@ export const useRemoteModelChoiceStore = create<RemoteModelChoiceState>((set, ge
           ? { asr: value, asr_mode: asrMode }
           : kind === 'asr_offline'
             ? { asr_offline: value }
-            : kind === 'translate'
-              ? { translate: value }
-              : kind === 'summary'
-                ? { summary: value }
-                : { tts: value },
+            : kind === 'translate_rt'
+              ? { translate_rt: value }
+              : kind === 'translate'
+                ? { translate: value }
+                : kind === 'summary'
+                  ? { summary: value }
+                  : { tts: value },
       )
       // 实时 ASR 模型切换后立即按新模型预热流式通道（预检缓存 key 含模型，
       // 不换 key 旧缓存不会误命中；fire-and-forget，失败不影响选择本身）。

@@ -18,20 +18,33 @@ import type { Messages } from '@/i18n/messages'
  *  - kind='asr'         → 实时转录用，只列流式（mode=streaming）模型
  *  - kind='asr_offline' → 历史记录离线重识别用，只列非流式（batch）模型
  *
- *  `usage`（2026-09-23）：同一批 LLM 对「逐句翻译」与「会议总结」的适用性不同，由网关
- *  后台配置并随目录下发。翻译处传 'translate'（排除 deepseek-flash 这类只做总结的），
- *  会议总结处传 'summary'（排除豆包机器翻译这类只做翻译的）；不传 = 不过滤。
+ *  `usage`（2026-09-23）：同一批 LLM 对「翻译」与「会议总结」的适用性不同，由网关
+ *  后台配置并随目录下发。2026-10-20（0.2.2）起翻译再拆成两个用途（与 ASR 拆分同一先例）：
+ *  - 'rt_translate'     → 实时翻译（录音中逐句，QPM 敏感；kind='translate_rt' 独立持久化）
+ *  - 'translate_manual' → 普通翻译（翻译页手动，低频；kind='translate'）
+ *  - 'summary'          → 会议总结（kind='summary'）
+ *  不传 = 不过滤。
  *  过滤结果**也参与下面的「失配自动纠正」**，所以存量用户若选了不可用模型会自动切到
  *  第一个可用模型并持久化 —— 否则网关会直接 400（它不静默换模型）。 */
 
-/** 该模型能否用于指定用途。与网关 modelWire.ts 的 usageAllows 同一口径。
- *  缺字段（旧版网关不下发 usage）按 'both'，保证向后兼容。 */
+/** 该模型能否用于指定用途。与网关 modelWire.ts 的 parseUsageSet/usageAllows 同一口径。
+ *  优先读新口径 `usages` 数组（网关 2026-10-20 起下发）；
+ *  缺字段（旧版网关不下发）回退旧口径 `usage`：缺省按 'both'，保证向后兼容。
+ *  旧口径换算：'both'=全用途、'translate'=两种翻译（当时不区分实时/普通）、'summary'=总结、
+ *  'none'/其它未知值=全不允许（模型被收窄到旧口径表达不了的用途，如「仅普通翻译」）——
+ *  该模型从选择器隐藏后，下面的「失配自动纠正」会把存量选择切到第一个可用模型并持久化。 */
+export type ModelUsageWant = 'rt_translate' | 'translate_manual' | 'summary'
+
 export function modelUsageAllows(
-  m: Pick<RemoteModelItem, 'usage'>,
-  want: 'translate' | 'summary'
+  m: Pick<RemoteModelItem, 'usage' | 'usages'>,
+  want: ModelUsageWant
 ): boolean {
+  if (Array.isArray(m.usages) && m.usages.length > 0) return m.usages.includes(want)
   const allow = m.usage ?? 'both'
-  return allow === 'both' || allow === want
+  if (allow === 'both') return true
+  if (allow === 'translate') return want === 'rt_translate' || want === 'translate_manual'
+  if (allow === 'summary') return want === 'summary'
+  return false
 }
 
 export function useRemoteModelChoice(
@@ -39,8 +52,8 @@ export function useRemoteModelChoice(
   opts?: {
     /** 排除推理模型（实时翻译场景用）。会议总结不要排除——那里预算充足、不要求实时。 */
     excludeReasoning?: boolean
-    /** 按 LLM 用途过滤：'translate' 只列能做翻译的，'summary' 只列能做总结的。 */
-    usage?: 'translate' | 'summary'
+    /** 按 LLM 用途过滤：'rt_translate' 实时翻译 / 'translate_manual' 普通翻译 / 'summary' 会议总结。 */
+    usage?: ModelUsageWant
   }
 ) {
   const allModels = useRemoteCatalogStore((s) => s.models)
@@ -68,14 +81,14 @@ export function useRemoteModelChoice(
   const excludeReasoning = opts?.excludeReasoning === true
   const wantUsage = opts?.usage
   const models = useMemo(() => {
-    // usage 只对 LLM 有意义；'summary' 取的是同一批 LLM（网关 kind 对 LLM 恒为 translate，
-    // 因为 kind 表达的是**能力/端点**、usage 表达的是**用途**），差异全部由下面的 usage 过滤体现。
-    const base = catalogByKind(allModels, kind === 'asr_offline' ? 'asr' : kind === 'summary' ? 'translate' : kind)
+    // usage 只对 LLM 有意义；'summary'/'translate_rt'/'translate' 取的是同一批 LLM（网关
+    // kind 对 LLM 恒为 translate，因为 kind 表达的是**能力/端点**、usage 表达的是**用途**），
+    // 差异全部由下面的 usage 过滤体现。
+    const base = catalogByKind(allModels, kind === 'asr_offline' ? 'asr' : kind === 'summary' || kind === 'translate_rt' ? 'translate' : kind)
     if (kind === 'asr') return base.filter((m) => m.mode === 'streaming')
     if (kind === 'asr_offline') return base.filter((m) => m.mode !== 'streaming')
-    // LLM 用途过滤（见 hook 头部注释）。缺字段按 both，旧版网关不受影响。
-    // 注意：kind='translate' 同时服务「逐句翻译」和「会议总结」两个界面（两者共用同一份
-    // 持久化选择），所以过滤**必须由调用处显式声明用途**，不能在这里按 kind 猜。
+    // LLM 用途过滤（见 hook 头部注释）。缺字段按旧口径 both，旧版网关不受影响。
+    // 注意：过滤**必须由调用处显式声明用途**，不能在这里按 kind 猜。
     const byUsage = wantUsage ? base.filter((m) => modelUsageAllows(m, wantUsage)) : base
     // 实时翻译：排除推理模型（见 RemoteModelItem.reasoning 注释）。过滤后的列表
     // 也参与下面的「失配自动纠正」，所以存量用户选了推理模型会自动切走并持久化。
@@ -109,6 +122,42 @@ export function useRemoteModelChoice(
     autoFixedRef.current = true
     persist(kind, models[0].id, models[0].mode).catch(() => {})
   }, [kind, loaded, models, value, persist])
+
+  // 2026-10-18 一次性默认迁移：qwen-flash 是旧的翻译/总结默认推荐；
+  // 网关把总结推荐改为 deepseek-flash（翻译推荐后续几经调整，见下）。
+  // 只迁移「旧默认值 / 尚未选择」，用户显式选过的其它模型不动。
+  // 用 localStorage 记录，迁移过一次后即使用户再选回 qwen-flash 也不再改。
+  //
+  // 2026-10-20（0.2.2）说明：翻译拆成「实时 translate_rt / 普通 translate」后本迁移只保留
+  // summary 分支 ——
+  //   · translate_rt 是新字段，起始为空 → 下面通用的「失配自动纠正」会持久化推荐模型
+  //     （rt 推荐 = qwen-flash），无需专门迁移；
+  //   · translate 保留用户已有值即可（doubao-mt 在 0.2.2 仍合法 —— 仅普通翻译）。
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (kind !== 'summary') return
+    if (wantUsage !== 'summary') return
+    if (!loaded || models.length === 0) return
+    const key = `vox.remoteDefaultMigration.2026-10-18.${kind}`
+    let done = false
+    try {
+      done = window.localStorage.getItem(key) === '1'
+    } catch {}
+    if (done) return
+    const recommended = models.find((m) => m.recommended)
+    // 网关目录还没刷新到新推荐时先不动，等 60s 轮询
+    if (!recommended || recommended.id === 'qwen-flash') return
+    const markDone = () => {
+      try {
+        window.localStorage.setItem(key, '1')
+      } catch {}
+    }
+    if (!value || value === 'qwen-flash') {
+      persist(kind, recommended.id, recommended.mode).then(markDone).catch(() => {})
+    } else {
+      markDone()
+    }
+  }, [kind, wantUsage, loaded, models, value, persist])
 
   const loading = !loaded || (catalogLoading && models.length === 0)
   return { models, value: effectiveValue, set, loading }

@@ -62,7 +62,7 @@ export function ImportantNoticeBanner() {
 
   if (!notice) return null
 
-  // 不带 lang 时网关可能返回四段式「中文|English|한국어|日本語」，本地兜底切分
+  // 不带 lang 时网关可能返回「中文|English|한국어|日本語[|繁體中文]」，本地兜底切分
   const text = pickLangSegment(notice.text, lang)
   if (!text) return null
 

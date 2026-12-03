@@ -1,7 +1,7 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "VoxMinutes",
-    "version": "0.2.0",
+    "version": "0.2.2",
     "identifier": "com.voxminutes.app",
     "build": {
         "frontendDist": "../out",
@@ -30,12 +30,12 @@
         "macOSPrivateApi": true,
         "security": {
             "csp": {
-            "default-src": "'self'",
-            "script-src": "'self' 'unsafe-inline' 'unsafe-eval' http://localhost:3118",
-            "style-src": "'self' 'unsafe-inline' http://localhost:3118",
-            "img-src": "'self' asset: http://asset.localhost https://asset.localhost data: http://localhost:3118",
-            "media-src": "'self' blob: data:",
-            "connect-src": "'self' ipc: http://ipc.localhost http://localhost:11434 http://127.0.0.1:11434 http://localhost:5167 http://127.0.0.1:5167 ws://localhost:5167 ws://127.0.0.1:5167 http://localhost:8178 http://127.0.0.1:8178 https://api.ollama.ai http://localhost:5000 http://127.0.0.1:5000 http://localhost:3118 ws://localhost:3118 http://127.0.0.1:3118 ws://127.0.0.1:3118 http://localhost:8001 http://127.0.0.1:8001"
+                "default-src": "'self'",
+                "script-src": "'self' 'unsafe-inline' 'unsafe-eval' http://localhost:3118",
+                "style-src": "'self' 'unsafe-inline' http://localhost:3118",
+                "img-src": "'self' asset: http://asset.localhost https://asset.localhost data: http://localhost:3118",
+                "media-src": "'self' blob: data:",
+                "connect-src": "'self' ipc: http://ipc.localhost http://localhost:11434 http://127.0.0.1:11434 http://localhost:5167 http://127.0.0.1:5167 ws://localhost:5167 ws://127.0.0.1:5167 http://localhost:8178 http://127.0.0.1:8178 https://api.ollama.ai http://localhost:5000 http://127.0.0.1:5000 http://localhost:3118 ws://localhost:3118 http://127.0.0.1:3118 ws://127.0.0.1:3118 http://localhost:8001 http://127.0.0.1:8001"
             },
             "assetProtocol": {
                 "enable": true,
@@ -113,7 +113,68 @@
         ],
         "resources": {
             "templates/*.json": "templates/",
-            "example_audio.wav": "example_audio.wav"
+            "example_audio.wav": "example_audio.wav",
+            "example_audio_af.wav": "example_audio_af.wav",
+            "example_audio_ar.wav": "example_audio_ar.wav",
+            "example_audio_as.wav": "example_audio_as.wav",
+            "example_audio_be.wav": "example_audio_be.wav",
+            "example_audio_bg.wav": "example_audio_bg.wav",
+            "example_audio_bn.wav": "example_audio_bn.wav",
+            "example_audio_bs.wav": "example_audio_bs.wav",
+            "example_audio_ca.wav": "example_audio_ca.wav",
+            "example_audio_cs.wav": "example_audio_cs.wav",
+            "example_audio_da.wav": "example_audio_da.wav",
+            "example_audio_de.wav": "example_audio_de.wav",
+            "example_audio_el.wav": "example_audio_el.wav",
+            "example_audio_en.wav": "example_audio_en.wav",
+            "example_audio_es.wav": "example_audio_es.wav",
+            "example_audio_et.wav": "example_audio_et.wav",
+            "example_audio_fa.wav": "example_audio_fa.wav",
+            "example_audio_fi.wav": "example_audio_fi.wav",
+            "example_audio_fr.wav": "example_audio_fr.wav",
+            "example_audio_gu.wav": "example_audio_gu.wav",
+            "example_audio_he.wav": "example_audio_he.wav",
+            "example_audio_hi.wav": "example_audio_hi.wav",
+            "example_audio_hr.wav": "example_audio_hr.wav",
+            "example_audio_hu.wav": "example_audio_hu.wav",
+            "example_audio_hy.wav": "example_audio_hy.wav",
+            "example_audio_id.wav": "example_audio_id.wav",
+            "example_audio_is.wav": "example_audio_is.wav",
+            "example_audio_it.wav": "example_audio_it.wav",
+            "example_audio_ja.wav": "example_audio_ja.wav",
+            "example_audio_ka.wav": "example_audio_ka.wav",
+            "example_audio_kk.wav": "example_audio_kk.wav",
+            "example_audio_kn.wav": "example_audio_kn.wav",
+            "example_audio_ko.wav": "example_audio_ko.wav",
+            "example_audio_lt.wav": "example_audio_lt.wav",
+            "example_audio_lv.wav": "example_audio_lv.wav",
+            "example_audio_mk.wav": "example_audio_mk.wav",
+            "example_audio_mn.wav": "example_audio_mn.wav",
+            "example_audio_mr.wav": "example_audio_mr.wav",
+            "example_audio_ms.wav": "example_audio_ms.wav",
+            "example_audio_ne.wav": "example_audio_ne.wav",
+            "example_audio_nl.wav": "example_audio_nl.wav",
+            "example_audio_no.wav": "example_audio_no.wav",
+            "example_audio_pa.wav": "example_audio_pa.wav",
+            "example_audio_pl.wav": "example_audio_pl.wav",
+            "example_audio_ps.wav": "example_audio_ps.wav",
+            "example_audio_pt.wav": "example_audio_pt.wav",
+            "example_audio_ro.wav": "example_audio_ro.wav",
+            "example_audio_ru.wav": "example_audio_ru.wav",
+            "example_audio_sk.wav": "example_audio_sk.wav",
+            "example_audio_sl.wav": "example_audio_sl.wav",
+            "example_audio_sr.wav": "example_audio_sr.wav",
+            "example_audio_sv.wav": "example_audio_sv.wav",
+            "example_audio_ta.wav": "example_audio_ta.wav",
+            "example_audio_te.wav": "example_audio_te.wav",
+            "example_audio_th.wav": "example_audio_th.wav",
+            "example_audio_tl.wav": "example_audio_tl.wav",
+            "example_audio_tr.wav": "example_audio_tr.wav",
+            "example_audio_uk.wav": "example_audio_uk.wav",
+            "example_audio_ur.wav": "example_audio_ur.wav",
+            "example_audio_vi.wav": "example_audio_vi.wav",
+            "example_audio_yue.wav": "example_audio_yue.wav",
+            "example_audio_zh.wav": "example_audio_zh.wav"
         },
         "externalBin": [
             "binaries/ffmpeg",
@@ -141,10 +202,10 @@
     },
     "plugins": {
         "updater": {
-                "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI2RjExM0IwRTRENkEwQUEKUldTcW9OYmtzQlB4SnU4ZlZmLzYxMnBiSGkwVnRSSVVYQTB4V0kya2cwcmUrTmFNSjdsMmhkeG4K",
-                "endpoints": [
-                    "https://voxmin.top/downloads/voxmin/latest.json"
-                ]
-            }
+            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI2RjExM0IwRTRENkEwQUEKUldTcW9OYmtzQlB4SnU4ZlZmLzYxMnBiSGkwVnRSSVVYQTB4V0kya2cwcmUrTmFNSjdsMmhkeG4K",
+            "endpoints": [
+                "https://voxmin.top/downloads/voxmin/latest.json"
+            ]
+        }
     }
 }

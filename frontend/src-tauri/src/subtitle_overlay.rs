@@ -121,6 +121,10 @@ pub fn clear_subtitle_segments() {
     clear_subtitle_segments_internal();
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleOverlayState {
     #[serde(default)]
@@ -129,6 +133,9 @@ pub struct SubtitleOverlayState {
     pub x: f64,
     #[serde(default)]
     pub y: f64,
+    /// 是否置顶显示。默认开启；旧版本的状态文件没有该字段时也按置顶处理。
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
 }
 
 impl Default for SubtitleOverlayState {
@@ -137,6 +144,7 @@ impl Default for SubtitleOverlayState {
             visible: false,
             x: 0.0,
             y: 0.0,
+            always_on_top: true,
         }
     }
 }
@@ -224,6 +232,7 @@ async fn load_state<R: Runtime>(app: &AppHandle<R>) -> SubtitleOverlayState {
         visible: false,
         x,
         y,
+        always_on_top: true,
     }
 }
 
@@ -270,7 +279,7 @@ async fn get_or_create_window<R: Runtime>(
             .minimizable(false)
             .closable(true)
             .skip_taskbar(true)
-            .always_on_top(true)
+            .always_on_top(state.always_on_top)
             .transparent(true)
             .decorations(false)
             .shadow(false)
@@ -303,16 +312,49 @@ pub async fn show_subtitle_overlay_internal<R: Runtime>(app: &AppHandle<R>) -> R
         state.y = y;
         state.visible = true;
 
+        // 保险（2026-10-19 用户反馈「字幕被其他页面挡住」）：Windows 上窗口
+        // hide/show 后偶尔会丢失置顶层级，而 tao 的 set_always_on_top(true) 在
+        // 内部标志已是 true 时会短路、不重新调整 z-order。先关再开，强制走一次
+        // SetWindowPos(HWND_TOPMOST)；此时窗口还不可见，不会闪烁。
+        if state.always_on_top {
+            let _ = window.set_always_on_top(false);
+        }
+        if let Err(e) = window.set_always_on_top(state.always_on_top) {
+            log_warn!("Failed to apply subtitle overlay always-on-top: {}", e);
+        }
+
         window
             .show()
             .map_err(|e| format!("Failed to show subtitle overlay window: {}", e))?;
+
+        // 部分平台在 show 期间会重置层级。Windows 上同值调用会被 tao 短路，
+        // 因此仅在需要置顶时真正执行一次 false → true；关闭置顶时不做多余抬升。
+        if state.always_on_top {
+            if let Err(e) = window.set_always_on_top(false) {
+                log_warn!(
+                    "Failed to reset subtitle overlay always-on-top after show: {}",
+                    e
+                );
+            }
+            if let Err(e) = window.set_always_on_top(true) {
+                log_warn!(
+                    "Failed to reapply subtitle overlay always-on-top after show: {}",
+                    e
+                );
+            }
+        }
 
         save_state(app, &state).await;
         let _ = app.emit(
             "subtitle-window-state",
             serde_json::json!({ "visible": true }),
         );
-        log_info!("Subtitle overlay window shown at ({}, {})", x, y);
+        log_info!(
+            "Subtitle overlay window shown at ({}, {}), always_on_top={}",
+            x,
+            y,
+            state.always_on_top
+        );
     }
 
     Ok(())
@@ -375,6 +417,53 @@ pub async fn toggle_subtitle_window<R: Runtime>(app: AppHandle<R>) -> Result<boo
 pub async fn get_subtitle_window_state<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
     let state = load_state(&app).await;
     Ok(state.visible)
+}
+
+/// 是否置顶显示（悬浮窗右上角图钉的初始状态）。
+#[tauri::command]
+pub async fn get_subtitle_overlay_always_on_top<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<bool, String> {
+    Ok(load_state(&app).await.always_on_top)
+}
+
+/// 切换悬浮窗置顶。默认开启；用户点图钉取消后，hide/show 与重启都会保持关闭。
+#[tauri::command]
+pub async fn set_subtitle_overlay_always_on_top<R: Runtime>(
+    app: AppHandle<R>,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut state = load_state(&app).await;
+
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        // 重新置顶时先关再开，确保即使 tao 内部标志已是 true，也会重新调整 z-order。
+        if enabled {
+            window
+                .set_always_on_top(false)
+                .map_err(|e| format!("Failed to reset subtitle overlay always-on-top: {}", e))?;
+            if let Err(e) = window.set_always_on_top(true) {
+                // 窗口已在前置步骤取消置顶，尽量恢复旧值，避免窗口与持久化状态不一致。
+                let rollback = window.set_always_on_top(state.always_on_top);
+                return Err(match rollback {
+                    Ok(()) => format!("Failed to set subtitle overlay always-on-top: {}", e),
+                    Err(rollback_e) => format!(
+                        "Failed to set subtitle overlay always-on-top: {}; rollback also failed: {}",
+                        e, rollback_e
+                    ),
+                });
+            }
+        } else {
+            window
+                .set_always_on_top(false)
+                .map_err(|e| format!("Failed to set subtitle overlay always-on-top: {}", e))?;
+        }
+    }
+
+    // 窗口存在时只在实际应用成功后持久化；窗口尚未创建时直接保存供创建时使用。
+    state.always_on_top = enabled;
+    save_state(&app, &state).await;
+    log_info!("Subtitle overlay always-on-top set to {}", enabled);
+    Ok(())
 }
 
 /// 按「显示行数」调整悬浮窗高度（2026-09-29）。
@@ -445,5 +534,33 @@ pub async fn save_subtitle_overlay_position<R: Runtime>(app: &AppHandle<R>) {
                 state.y
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 旧版本的状态文件没有 always_on_top 字段：必须默认 true，
+    /// 否则升级后字幕窗会莫名其妙变成“不置顶”。
+    #[test]
+    fn subtitle_overlay_state_defaults_to_always_on_top() {
+        let state: SubtitleOverlayState =
+            serde_json::from_value(serde_json::json!({ "visible": true, "x": 10.0, "y": 20.0 }))
+                .unwrap();
+        assert!(state.always_on_top);
+        assert!(SubtitleOverlayState::default().always_on_top);
+    }
+
+    #[test]
+    fn subtitle_overlay_state_preserves_explicit_always_on_top_false() {
+        let state: SubtitleOverlayState = serde_json::from_value(serde_json::json!({
+            "visible": true,
+            "x": 10.0,
+            "y": 20.0,
+            "always_on_top": false
+        }))
+        .unwrap();
+        assert!(!state.always_on_top);
     }
 }

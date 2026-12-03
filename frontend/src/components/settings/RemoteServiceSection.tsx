@@ -6,7 +6,6 @@ import { Loader2, Pencil } from 'lucide-react'
 import {
   getRemoteConfig,
   getRemoteEnabled,
-  setRemoteEnabled,
   setRemoteEndpoint,
   listRemoteModels,
   type RemoteModelItem,
@@ -17,7 +16,7 @@ import { Input } from '@/components/ui/input'
 import { SettingsSection } from './SettingsSection'
 import { RemoteServerStatus } from '@/components/remote/RemoteServerStatus'
 import { useMessages } from '@/i18n/useMessages'
-import { formatModelPrice, remoteModelDisplayName } from '@/lib/remoteModelChoice'
+import { formatModelPrice, remoteModelDisplayName, modelUsageAllows, type ModelUsageWant } from '@/lib/remoteModelChoice'
 import { dispatchRemoteConfigChanged, onRemoteConfigChanged } from '@/lib/remoteConfigSync'
 
 /** 用户中心「远程服务」卡片：
@@ -28,7 +27,7 @@ import { dispatchRemoteConfigChanged, onRemoteConfigChanged } from '@/lib/remote
  *    总结专用模型（如 DeepSeek Flash）不进「翻译」组（2026-09-24 修复）。
  *  测速功能已移除（误导大于价值，连通性看测试连接的延迟即可）
  */
-export function RemoteServiceSection({ onChanged }: { onChanged?: () => void }) {
+export function RemoteServiceSection({ refreshKey = 0 }: { refreshKey?: number }) {
   const t = useMessages()
   const [serverUrl, setServerUrl] = useState('')
   const [isDefault, setIsDefault] = useState(true)
@@ -59,7 +58,7 @@ export function RemoteServiceSection({ onChanged }: { onChanged?: () => void }) 
       if (typeof d.isDefault === 'boolean') setIsDefault(d.isDefault)
       if (typeof d.enabled === 'boolean') setEnabled(d.enabled)
     })
-  }, [])
+  }, [refreshKey])
 
   useEffect(() => {
     if (enabled) {
@@ -67,19 +66,7 @@ export function RemoteServiceSection({ onChanged }: { onChanged?: () => void }) 
     } else {
       setModelList([])
     }
-  }, [enabled])
-
-  const handleToggle = async (next: boolean) => {
-    setEnabled(next)
-    try {
-      await setRemoteEnabled(next)
-      dispatchRemoteConfigChanged({ enabled: next })
-      onChanged?.()
-    } catch (e) {
-      setEnabled(!next)
-      toast.error(t.accRemoteSaveFailed.replace('{error}', String(e)))
-    }
-  }
+  }, [enabled, refreshKey])
 
   // 保存服务器地址：draft 为用户自定义值，留空 = 恢复内置默认
   const handleSaveEndpoint = async (value: string) => {
@@ -103,29 +90,23 @@ export function RemoteServiceSection({ onChanged }: { onChanged?: () => void }) 
     }
   }
 
-  // 模型分组展示：kinds = 网关 kind 字段；excludeUsage = 按网关 usage 字段排除
-  // 「只做翻译」（豆包 MT）不进总结组、「只做总结」（DeepSeek Flash）不进翻译组；
-  // 旧版网关不下发 usage 时按 both 处理（两组都显示，向后兼容）。
-  const modelGroups: Array<{ key: string; label: string; kinds: string[]; excludeUsage?: string[] }> = [
+  // 模型分组展示：allowUsage = 按网关用途集合过滤（2026-10-20 起改用 modelUsageAllows，
+  // 与选择器同一口径）：翻译组列两种翻译任一可用的模型，总结组列可总结的模型；
+  // 旧版网关不下发 usage/usages 时按 both 处理（两组都显示，向后兼容）。
+  const modelGroups: Array<{ key: string; label: string; kinds: string[]; allowUsage?: ModelUsageWant[] }> = [
     { key: 'asr', label: t.accModelKindAsr, kinds: ['asr'] },
-    { key: 'translate', label: t.accModelKindTranslate, kinds: ['translate'], excludeUsage: ['summary'] },
-    { key: 'summary', label: t.accModelKindSummary, kinds: ['translate'], excludeUsage: ['translate'] },
+    { key: 'translate', label: t.accModelKindTranslate, kinds: ['translate'], allowUsage: ['rt_translate', 'translate_manual'] },
+    { key: 'summary', label: t.accModelKindSummary, kinds: ['translate'], allowUsage: ['summary'] },
     { key: 'tts', label: t.accModelKindTts, kinds: ['tts'] },
   ]
 
   return (
     <SettingsSection title={t.accRemoteTitle} description={t.accRemoteAutoSaved}>
       <div className="flex flex-col gap-3">
-        <label className="flex items-center gap-2 text-sm">
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(e) => handleToggle(e.target.checked)}
-            className="h-4 w-4"
-          />
-          <span>{t.accRemoteEnable}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-[11px] text-muted-foreground">{t.accRemoteToggleHint}</p>
           {enabled && health === true && <Badge variant="success">{t.accRemoteOnline}</Badge>}
-        </label>
+        </div>
 
         <div className="flex flex-col gap-1.5">
           <span className="text-xs text-muted-foreground">{t.accRemoteUrl}</span>
@@ -192,7 +173,7 @@ export function RemoteServiceSection({ onChanged }: { onChanged?: () => void }) 
             <span className="text-xs text-muted-foreground">{t.accModelsTitle}</span>
             {modelGroups.map((g) => {
               const models = modelList.filter(
-                (m) => g.kinds.includes(m.kind) && !(g.excludeUsage ?? []).includes(m.usage ?? 'both')
+                (m) => g.kinds.includes(m.kind) && (!g.allowUsage || g.allowUsage.some((w) => modelUsageAllows(m, w)))
               )
               if (models.length === 0) return null
               return (

@@ -58,6 +58,9 @@ pub mod import;
 // Quick transcription module for live-translate feature
 pub mod quick_transcribe;
 
+// Orphan recording recovery (startup scan of interrupted recordings; 2026-10-16)
+pub mod orphan_recovery;
+
 // Audio-test mode for realtime-transcription setup dialog
 pub mod audio_test;
 

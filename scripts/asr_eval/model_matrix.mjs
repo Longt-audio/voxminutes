@@ -113,7 +113,7 @@ async function runCase(model, caseName, { useOld }) {
   return { outs, issues };
 }
 
-const MODELS = ['qwen-flash', 'qwen-plus', 'qwen-max', 'deepseek-chat', 'doubao-mt', 'mimo-v2.5'];
+const MODELS = ['qwen-flash', 'qwen-plus', 'qwen-max', 'deepseek-chat', 'doubao-mt', 'mimo-v2.6-flash'];
 const rows = [];
 for (const model of MODELS) {
   for (const caseName of Object.keys(CASES)) {

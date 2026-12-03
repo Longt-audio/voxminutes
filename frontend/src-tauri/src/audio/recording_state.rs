@@ -267,11 +267,20 @@ impl RecordingState {
         Ok(())
     }
 
+    /// 结算当前暂停段。恢复和停止都必须经过这里，避免暂停中直接停止时
+    /// 清掉 pause_start，导致当前暂停段被计入有效录音时长。
+    fn settle_current_pause(&self) -> Option<std::time::Duration> {
+        let pause_start = self.pause_start.lock().unwrap().take()?;
+        let pause_duration = pause_start.elapsed();
+        *self.total_pause_duration.lock().unwrap() += pause_duration;
+        Some(pause_duration)
+    }
+
     pub fn stop_recording(&self) {
+        // 先结算当前暂停，再清状态；否则暂停中停止会漏扣这一段时间。
+        self.settle_current_pause();
         self.is_recording.store(false, Ordering::SeqCst);
         self.is_paused.store(false, Ordering::SeqCst);
-        // Clear pause tracking when stopping
-        *self.pause_start.lock().unwrap() = None;
         // CRITICAL: Clear audio sender to close the pipeline channel
         // This ensures the pipeline loop exits properly after processing all chunks
         *self.audio_sender.lock().unwrap() = None;
@@ -305,10 +314,7 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Recording is not paused"));
         }
 
-        // Calculate pause duration and add to total
-        if let Some(pause_start) = self.pause_start.lock().unwrap().take() {
-            let pause_duration = pause_start.elapsed();
-            *self.total_pause_duration.lock().unwrap() += pause_duration;
+        if let Some(pause_duration) = self.settle_current_pause() {
             log::info!(
                 "Recording resumed after pause of {:.2}s",
                 pause_duration.as_secs_f64()
@@ -665,5 +671,34 @@ impl Clone for RecordingStats {
             total_duration: self.total_duration,
             last_activity: self.last_activity,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecordingState;
+
+    #[test]
+    fn stop_during_pause_settles_current_pause_once() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        state.pause_recording().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        state.stop_recording();
+
+        let wall = state.get_recording_duration().unwrap();
+        let paused = state.get_total_pause_duration();
+        let active = state.get_active_recording_duration().unwrap();
+        assert!(paused >= 0.02, "current pause was not settled: {paused}");
+        assert!(active < wall, "pause must be excluded from active duration");
+        assert!(
+            (wall - active - paused).abs() < 0.02,
+            "wall={wall} active={active} paused={paused}"
+        );
+
+        // cleanup()/重复 stop 不得重复累计同一段暂停。
+        state.stop_recording();
+        assert_eq!(state.get_total_pause_duration(), paused);
     }
 }

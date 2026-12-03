@@ -287,18 +287,28 @@ async fn notify_device_changed_and_restart_monitor<R: Runtime>(
         }),
     );
 
-    let mut monitoring_names: Vec<String> = Vec::new();
-    if let Some(ref name) = mic_name {
-        monitoring_names.push(name.clone());
-    }
-    if let Some(ref name) = sys_name {
-        monitoring_names.push(name.clone());
-    }
-    if !monitoring_names.is_empty() {
+    if mic_name.is_some() || sys_name.is_some() {
         let _ = crate::audio::simple_level_monitor::stop_monitoring().await;
-        let _ = crate::audio::simple_level_monitor::start_monitoring(app.clone(), monitoring_names)
-            .await;
+        let _ =
+            crate::audio::simple_level_monitor::start_monitoring(app.clone(), mic_name, sys_name)
+                .await;
     }
+}
+
+/// 当前录音实际使用的 (麦克风, 系统音频) 设备名；没有进行中的录音时返回 `None`。
+pub fn current_recording_device_names() -> Option<(Option<String>, Option<String>)> {
+    // 可能由 async Tauri 命令调用：锁被录音启动/停止/设备重建占用时立即回退默认设备，
+    // 不在 tokio worker 上阻塞等待 std::Mutex。
+    let guard = RECORDING_MANAGER.try_lock().ok()?;
+    let manager = guard.as_ref()?;
+    let state = manager.get_state();
+    if !state.is_recording() {
+        return None;
+    }
+    Some((
+        state.get_microphone_device().map(|d| d.name.clone()),
+        state.get_system_device().map(|d| d.name.clone()),
+    ))
 }
 
 /// Lock the global recording manager and ask it to rebuild streams with the
@@ -527,6 +537,18 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         let _ = app_for_error.emit("recording-error", error.user_message());
     });
 
+    // 转写消费端意外死亡 → 用户可见告警（C7，2026-10-16）。
+    // 10-13 事故里「连接活着、消费端已死」的 43 秒用户完全无感；
+    // 这里复用 transcription-warning 通道（前端全局 toast，带 code 走 i18n）。
+    // 音频测试路径不注入（会话短、由测试弹窗自己报错）。
+    let app_for_feed_dead = app.clone();
+    manager.set_consumer_gone_callback(std::sync::Arc::new(move || {
+        let _ = app_for_feed_dead.emit(
+            "transcription-warning",
+            serde_json::json!({ "code": "consumer_gone", "message": "" }).to_string(),
+        );
+    }));
+
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
     // 在此之前先克隆设备名，用于后续音频电平监控
     let mic_name_for_monitoring = microphone_device.as_ref().map(|d| d.name.clone());
@@ -582,6 +604,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Set recording flag and reset speech detection flag
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
     IS_RECORDING.store(true, Ordering::SeqCst);
+    STOP_STATE.store(STOP_IDLE, Ordering::SeqCst);
     reset_speech_detected_flag(); // Reset for new recording session
 
     // Start optimized parallel transcription task and store handle
@@ -631,7 +654,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         serde_json::json!({
             "message": "Recording started successfully with parallel processing",
             "devices": ["Default Microphone", "Default System Audio"],
-            "workers": 3
+            "workers": 3,
+            "language": crate::get_language_preference_internal()
+                .unwrap_or_else(|| "auto".to_string())
         }),
     )
     .map_err(|e| e.to_string())?;
@@ -640,19 +665,13 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     crate::tray::update_tray_menu(&app);
 
     // 启动音频电平监控
-    {
-        let mut monitoring_names: Vec<String> = Vec::new();
-        if let Some(ref name) = mic_name_for_monitoring {
-            monitoring_names.push(name.clone());
-        }
-        if let Some(ref name) = sys_name_for_monitoring {
-            monitoring_names.push(name.clone());
-        }
-        if !monitoring_names.is_empty() {
-            let _ =
-                crate::audio::simple_level_monitor::start_monitoring(app.clone(), monitoring_names)
-                    .await;
-        }
+    if mic_name_for_monitoring.is_some() || sys_name_for_monitoring.is_some() {
+        let _ = crate::audio::simple_level_monitor::start_monitoring(
+            app.clone(),
+            mic_name_for_monitoring.clone(),
+            sys_name_for_monitoring.clone(),
+        )
+        .await;
     }
 
     info!("✅ Recording started successfully with async-first approach");
@@ -846,6 +865,18 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         let _ = app_for_error.emit("recording-error", error.user_message());
     });
 
+    // 转写消费端意外死亡 → 用户可见告警（C7，2026-10-16）。
+    // 10-13 事故里「连接活着、消费端已死」的 43 秒用户完全无感；
+    // 这里复用 transcription-warning 通道（前端全局 toast，带 code 走 i18n）。
+    // 音频测试路径不注入（会话短、由测试弹窗自己报错）。
+    let app_for_feed_dead = app.clone();
+    manager.set_consumer_gone_callback(std::sync::Arc::new(move || {
+        let _ = app_for_feed_dead.emit(
+            "transcription-warning",
+            serde_json::json!({ "code": "consumer_gone", "message": "" }).to_string(),
+        );
+    }));
+
     // Start recording with specified devices and auto_save setting
     // Determine if X-ASR is selected (requires VAD bypass for continuous streaming)
     let bypass_vad =
@@ -897,6 +928,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Set recording flag and reset speech detection flag
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
     IS_RECORDING.store(true, Ordering::SeqCst);
+    STOP_STATE.store(STOP_IDLE, Ordering::SeqCst);
     reset_speech_detected_flag(); // Reset for new recording session
 
     // Start optimized parallel transcription task and store handle
@@ -951,7 +983,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
                 mic_name_for_emit.unwrap_or_else(|| "Default Microphone".to_string()),
                 sys_name_for_emit.unwrap_or_else(|| "Default System Audio".to_string())
             ],
-            "workers": 3
+            "workers": 3,
+            "language": crate::get_language_preference_internal()
+                .unwrap_or_else(|| "auto".to_string())
         }),
     )
     .map_err(|e| e.to_string())?;
@@ -959,16 +993,14 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
 
-    // 启动音频电平监控
-    let monitoring_device_names: Vec<String> = mic_device_name
-        .iter()
-        .chain(system_device_name.iter())
-        .cloned()
-        .collect();
-    if !monitoring_device_names.is_empty() {
+    // 启动音频电平监控：优先用录音实际打开的设备（未指定的一路会回落到系统默认）
+    let (monitor_mic, monitor_sys) = current_recording_device_names()
+        .unwrap_or_else(|| (mic_device_name.clone(), system_device_name.clone()));
+    if monitor_mic.is_some() || monitor_sys.is_some() {
         let _ = crate::audio::simple_level_monitor::start_monitoring(
             app.clone(),
-            monitoring_device_names,
+            monitor_mic,
+            monitor_sys,
         )
         .await;
     }
@@ -978,8 +1010,97 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     Ok(())
 }
 
+/// 停止中守卫（2026-10-16，A4）：关窗兜底与前端点「停止」可能并发触发停止流程，
+/// 重入会重复走合并/写库。第一个进入者执行，其余**立即返回**（等第一次收尾即可）。
+/// 停止状态用单个 AtomicU8 一次发布，避免 provider 读到「正在停止」与
+/// 「是否暂停停止」两个不同时刻的布尔值。停止完成后也用独立终态保留来源，
+/// 直到下一场录音开始，不能提前清成丢失暂停信息的通用 IDLE。
+static STOP_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 关窗 180s 到期时向当前停止会话发协作取消；句柄仍由停止任务持有并可 join。
+static STOP_AUDIO_CANCELLATION: Mutex<Option<tokio_util::sync::CancellationToken>> = Mutex::new(None);
+const STOP_IDLE: u8 = 0;
+const STOP_RUNNING: u8 = 1;
+const STOP_PAUSED: u8 = 2;
+const STOP_FINISHED_RUNNING: u8 = 3;
+const STOP_FINISHED_PAUSED: u8 = 4;
+
+fn decode_stop_state(state: u8) -> (bool, bool) {
+    match state {
+        STOP_RUNNING => (true, false),
+        STOP_PAUSED => (true, true),
+        STOP_FINISHED_PAUSED => (false, true),
+        _ => (false, false),
+    }
+}
+
+/// 单次读取停止快照：(stop_in_progress, stop_was_paused)。
+pub fn stop_state_snapshot() -> (bool, bool) {
+    decode_stop_state(STOP_STATE.load(Ordering::SeqCst))
+}
+
 /// Stop recording with optimized graceful shutdown ensuring NO transcript chunks are lost
 pub async fn stop_recording<R: Runtime>(
+    app: AppHandle<R>,
+    args: RecordingArgs,
+) -> Result<(), String> {
+    let next_state = {
+        // 与 pause/resume 共用 manager 锁：快照发布与状态读取在同一把锁内完成；
+        // 发布后，新的暂停/恢复会被拒绝，不会在停止途中继续改变控制状态。
+        let manager_guard = RECORDING_MANAGER.lock().unwrap();
+        let next_state = if manager_guard
+            .as_ref()
+            .map(|manager| manager.is_paused())
+            .unwrap_or(false)
+        {
+            STOP_PAUSED
+        } else {
+            STOP_RUNNING
+        };
+        if STOP_STATE
+            .compare_exchange(STOP_IDLE, next_state, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            warn!("stop_recording 重复调用：已有停止流程在执行，直接返回（第二次点关闭/停止不会再触发一遍）");
+            return Ok(());
+        }
+        *STOP_AUDIO_CANCELLATION.lock().unwrap() = manager_guard
+            .as_ref()
+            .and_then(RecordingManager::audio_cancellation_token);
+        next_state
+    };
+    let result = stop_recording_inner(app, args).await;
+    STOP_AUDIO_CANCELLATION.lock().unwrap().take();
+    // 停止结束也保留暂停来源；等待超时只 drop JoinHandle，provider 可能仍存活，
+    // 不能让它在 STOP 复位后把暂停停止误判为运行中停止。
+    STOP_STATE.store(
+        if next_state == STOP_PAUSED {
+            STOP_FINISHED_PAUSED
+        } else {
+            STOP_FINISHED_RUNNING
+        },
+        Ordering::SeqCst,
+    );
+    result
+}
+
+/// 是否有停止流程正在执行（A4 关窗兜底与命令层共用，判断重复调用）。
+pub fn is_stop_in_progress() -> bool {
+    stop_state_snapshot().0
+}
+
+/// 关窗硬截止使用：只发取消信号，停止任务本身仍由调用方 join。
+pub fn cancel_audio_writer_during_stop() {
+    if let Some(token) = STOP_AUDIO_CANCELLATION.lock().unwrap().as_ref() {
+        token.cancel();
+    }
+}
+
+/// 停止收尾时页面重新挂载不得重新启动电平监控。
+pub fn audio_level_monitoring_allowed() -> bool {
+    !is_stop_in_progress()
+}
+
+async fn stop_recording_inner<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
 ) -> Result<(), String> {
@@ -1063,7 +1184,7 @@ pub async fn stop_recording<R: Runtime>(
     };
 
     if let Some(task_handle) = transcription_task {
-        // 2026-09-30：这里以前声称 "no timeout"，实际下面写的是 600s —— 
+        // 2026-09-30：这里以前声称 "no timeout"，实际下面写的是 600s ——
         // 真机实测停止录音卡 24.3s / 19.0s（见 f1 日志 18:27、18:33 两次），
         // 用户感知就是「点了停止半天没反应」。改成有上限的等待并诚实记录丢弃量。
         info!("⏳ 等待转写管线收尾（上限 20s；超时则带着已完成的部分收尾）");
@@ -1140,6 +1261,14 @@ pub async fn stop_recording<R: Runtime>(
     // 下面的写库 / 写 transcripts.json / emit recording-stopped 都拿不到尾部译文，
     // 历史记录里末尾几段会永久缺译文（前端收到 recording-stopped 时 store 里也没有）。
     if crate::translation::TRANSLATION_ENABLED.load(Ordering::SeqCst) {
+        let _ = app.emit(
+            "recording-shutdown-progress",
+            serde_json::json!({
+                "stage": "finishing_translations",
+                "message": "Finishing translations (normal cleanup, not stalled)...",
+                "progress": 55
+            }),
+        );
         if // 20s → 10s：真机实测这一步单独吃掉 15.8s（18:33 那次停止录音）。
             // 尾部译文晚到一点可以接受，让用户干等十几秒不行。
             crate::translation::drain_pending_translations(std::time::Duration::from_secs(10))
@@ -1159,7 +1288,13 @@ pub async fn stop_recording<R: Runtime>(
         // 语义不同（本地失败重发多半再失败），不动它们的行为。
         // 上限后仍缺的段落打 WARN 列出 seq —— 停止流程不能无限等。
         if crate::translation::current_engine() == "remote" {
-            const MAX_RETRANSLATE_ROUNDS: usize = 3;
+            // ⚠️ 2026-10-16（A3）：整个补译阶段有**总时间预算** —— 10-13 事故就是补译
+            // 拖了 34.23s、用户等不及关窗，音频合并/写库全没跑、历史里丢了整场录音。
+            // 到点即停（在飞的请求交给后台 worker 自然结束），照常走保存与写库；
+            // 仍缺译的段落下次停止时仍会尝试补，不会因此丢原文。
+            const RETRANSLATE_TOTAL_BUDGET_SECS: u64 = 25;
+            // segment 快照在 async 块**外**取：manager 含 cpal Stream（非 Sync），
+            // 它的借用若跨 await，会让整个停止流程的 future 失去 Send（E0277）。
             let segment_pairs: Vec<(u64, String)> = manager_for_cleanup
                 .as_ref()
                 .map(|m| {
@@ -1169,6 +1304,10 @@ pub async fn stop_recording<R: Runtime>(
                         .collect()
                 })
                 .unwrap_or_default();
+            let retranslate_timed_out = tokio::time::timeout(
+                std::time::Duration::from_secs(RETRANSLATE_TOTAL_BUDGET_SECS),
+                async {
+            const MAX_RETRANSLATE_ROUNDS: usize = 3;
             let mut prev_missing_count = usize::MAX;
             for round in 1..=MAX_RETRANSLATE_ROUNDS {
                 let missing = crate::translation::missing_final_translations(&segment_pairs);
@@ -1221,6 +1360,16 @@ pub async fn stop_recording<R: Runtime>(
                     }
                 }
             }
+                },
+            )
+            .await
+            .is_err();
+            if retranslate_timed_out {
+                warn!(
+                    "⏱️ 补译总预算（{}s）用尽，仍在等译文：停止补译，照常保存与写库（缺译段落的历史记录将没有译文）",
+                    RETRANSLATE_TOTAL_BUDGET_SECS
+                );
+            }
         }
     }
 
@@ -1266,12 +1415,13 @@ pub async fn stop_recording<R: Runtime>(
         "recording-shutdown-progress",
         serde_json::json!({
             "stage": "finalizing",
-            "message": "Finalizing recording and cleaning up resources...",
+            "message": "Draining audio, validating the recording, then writing history...",
             "progress": 90
         }),
     );
 
     // Perform final cleanup with the manager if available
+    let mut save_outcome: Option<crate::audio::recording_saver::RecordingSaveOutcome> = None;
     let (meeting_folder, meeting_name, raw_segments, recording_seconds) =
         if let Some(mut manager) = manager_for_cleanup {
             info!("🧹 Performing final cleanup and saving recording data");
@@ -1281,7 +1431,7 @@ pub async fn stop_recording<R: Runtime>(
             let meeting_name = manager.get_meeting_name();
             // 段落与时长也要在保存**之前**取：保存流程可能会重置内部状态
             let segments_snapshot = manager.get_transcript_segments();
-            let duration_snapshot = manager.get_active_recording_duration().unwrap_or(0.0);
+            let duration_snapshot = manager.get_duration_for_save().unwrap_or(0.0);
 
             match tokio::time::timeout(
                 tokio::time::Duration::from_secs(300), // 5 minutes max for file I/O
@@ -1289,19 +1439,42 @@ pub async fn stop_recording<R: Runtime>(
             )
             .await
             {
-                Ok(Ok(_)) => {
-                    info!("✅ Recording data saved successfully during cleanup");
+                Ok(Ok(outcome)) => {
+                    if outcome.status == "completed" {
+                        info!("✅ Recording audio/text save completed during cleanup");
+                    } else {
+                        warn!(
+                            "⚠️ Recording save status={} (text/recovery data preserved): {:?}",
+                            outcome.status, outcome.error
+                        );
+                    }
+                    save_outcome = Some(outcome);
                 }
                 Ok(Err(e)) => {
                     warn!(
                         "⚠️ Error during recording cleanup (transcripts preserved): {}",
                         e
                     );
-                    // Don't fail shutdown - transcripts are already preserved
+                    save_outcome = Some(crate::audio::recording_saver::RecordingSaveOutcome {
+                        audio_path: None,
+                        status: "recoverable".to_string(),
+                        error: Some(e.to_string()),
+                    });
                 }
                 Err(_) => {
-                    warn!("⏱️ File I/O timeout (5 minutes) reached during save, continuing shutdown");
-                    // Don't fail shutdown - transcripts are already preserved
+                    warn!("⏱️ File I/O backstop timeout reached during save; cancelling and joining writer before recoverable status");
+                    let cleanup = manager.abort_audio_writer_after_timeout().await;
+                    if let Err(e) = &cleanup {
+                        error!("Audio writer cleanup after backstop timed out/failed: {}", e);
+                    }
+                    save_outcome = Some(crate::audio::recording_saver::RecordingSaveOutcome {
+                        audio_path: None,
+                        status: "recoverable".to_string(),
+                        error: Some(match cleanup {
+                            Ok(()) => "Save backstop timeout; writer joined and checkpoints preserved".to_string(),
+                            Err(e) => format!("Save backstop timeout; writer cleanup error: {e}; checkpoints preserved"),
+                        }),
+                    });
                 }
             }
 
@@ -1337,6 +1510,16 @@ pub async fn stop_recording<R: Runtime>(
     // （audio.mp4 与 transcripts.json 都在磁盘上，库里却没有行，用户在历史里找不到）。
     // 现在 Rust 先写一份**原始段落**（幂等，见 replace_segments），前端随后用
     // 「按段落合并」的版本整体替换同一行 —— 两个写入方都不再是唯一依赖。
+    let (mut save_status, audio_path, mut save_error) = save_outcome
+        .map(|outcome| (outcome.status, outcome.audio_path, outcome.error))
+        .unwrap_or_else(|| {
+            (
+                "recoverable".to_string(),
+                None,
+                Some("No save outcome returned; recovery inputs retained".to_string()),
+            )
+        });
+    let mut history_committed = false;
     if let (Some(folder), Some(name)) = (folder_path_str.as_deref(), meeting_name_str.as_deref()) {
         let last_segment_secs = raw_segments
             .iter()
@@ -1352,16 +1535,53 @@ pub async fn stop_recording<R: Runtime>(
         } else {
             None
         };
-        persist_recording_to_history_db(&app, folder, name, duration_ms, &raw_segments).await;
+        match persist_recording_to_history_db(
+            &app,
+            folder,
+            name,
+            duration_ms,
+            &raw_segments,
+            &save_status,
+            audio_path.as_deref(),
+        )
+        .await
+        {
+            Ok(()) if save_status == "completed" => {
+                history_committed = true;
+                if let Err(e) = crate::audio::incremental_saver::cleanup_checkpoints_after_validated_history(
+                    std::path::Path::new(folder),
+                )
+                .await
+                {
+                    warn!("Completed history committed but checkpoint cleanup was deferred: {}", e);
+                }
+            }
+            Ok(()) => {
+                history_committed = true;
+                warn!("History committed with non-completed audio status={}; checkpoints retained", save_status);
+            }
+            Err(e) => {
+                error!("History write failed: {}; checkpoints retained and no success will be reported", e);
+                save_status = "error".to_string();
+                save_error = Some(e);
+            }
+        }
     }
+    let stop_succeeded = save_status == "completed" && save_error.is_none() && history_committed;
 
     // Step 5: Complete shutdown
     let _ = app.emit(
         "recording-shutdown-progress",
         serde_json::json!({
-            "stage": "complete",
-            "message": "Recording stopped successfully",
-            "progress": 100
+            "stage": if stop_succeeded { "complete" } else { save_status.as_str() },
+            "message": if stop_succeeded {
+                "Recording stopped successfully".to_string()
+            } else {
+                format!("Recording saved with status={}; recovery data retained", save_status)
+            },
+            "progress": 100,
+            "status": save_status.clone(),
+            "error": save_error.clone(),
         }),
     );
 
@@ -1371,7 +1591,10 @@ pub async fn stop_recording<R: Runtime>(
         serde_json::json!({
             "message": "Recording stopped - frontend will save after all transcripts received",
             "folder_path": folder_path_str,
-            "meeting_name": meeting_name_str
+            "meeting_name": meeting_name_str,
+            "status": save_status.clone(),
+            "audio_path": audio_path,
+            "error": save_error.clone(),
         }),
     )
     .map_err(|e| e.to_string())?;
@@ -1379,7 +1602,14 @@ pub async fn stop_recording<R: Runtime>(
     // Update tray menu to reflect stopped state
     crate::tray::update_tray_menu(&app);
 
-    info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
+    if stop_succeeded {
+        info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
+    } else {
+        warn!(
+            "Recording shutdown finished without false success: status={} error={:?}; text/recovery data retained",
+            save_status, save_error
+        );
+    }
     Ok(())
 }
 
@@ -1393,52 +1623,61 @@ pub async fn stop_recording<R: Runtime>(
 /// * 按 `folder_path` 复用已有行（前端随后写合并版本时也走同一行，不会出现两条）；
 /// * 段落用 `replace_segments` **整体替换**（幂等，重复调用不会撞主键）；
 /// * 任何失败只记日志：绝不因为写库失败影响停止录音。
-async fn persist_recording_to_history_db<R: Runtime>(
+///
+/// 2026-10-16：`pub(crate)` 化，孤儿录音恢复（orphan_recovery.rs）复用同一条写库路径；
+/// 段落译文优先取 segment 自带的（transcripts.json 回读场景），否则查 FINAL_TRANSLATIONS。
+pub(crate) async fn persist_recording_to_history_db<R: Runtime>(
     app: &AppHandle<R>,
     folder_path: &str,
     title: &str,
     duration_ms: Option<i64>,
     segments: &[crate::audio::recording_saver::TranscriptSegment],
-) {
+    status: &str,
+    audio_path: Option<&str>,
+) -> Result<(), String> {
     use crate::database::models::{DateTimeUtc, TranscriptSegment as DbSegment};
     use crate::database::repositories::recording::RecordingsRepository;
     use crate::database::repositories::transcript_segment::TranscriptSegmentsRepository;
 
+    log::info!(
+        "History write started: folder={} status={} audio_path={:?} segments={}",
+        folder_path,
+        status,
+        audio_path,
+        segments.len()
+    );
     let state = app.state::<crate::state::AppState>();
     let pool = state.db_manager.pool();
-
     let recording_id = match RecordingsRepository::get_by_folder_path(pool, folder_path).await {
         Ok(Some(rec)) => rec.id,
-        Ok(None) => {
-            match RecordingsRepository::create_recording(
-                pool,
-                title,
-                duration_ms,
-                None,
-                Some("realtime"),
-                None,
-                Some(folder_path),
-            )
-            .await
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    log::error!("停止录音写历史库失败（create_recording）: {}", e);
-                    return;
-                }
-            }
-        }
-        Err(e) => {
-            log::error!("停止录音写历史库失败（按 folder 查历史行）: {}", e);
-            return;
-        }
+        Ok(None) => RecordingsRepository::create_recording(
+            pool,
+            title,
+            duration_ms,
+            audio_path,
+            Some("realtime"),
+            None,
+            Some(folder_path),
+            Some(status),
+        )
+        .await
+        .map_err(|e| format!("History create_recording failed: {e}"))?,
+        Err(e) => return Err(format!("History folder lookup failed: {e}")),
     };
+
+    RecordingsRepository::update_recording_save_state(
+        pool,
+        &recording_id,
+        duration_ms,
+        audio_path,
+        status,
+    )
+    .await
+    .map_err(|e| format!("History save-state update failed: {e}"))?;
 
     let db_segments: Vec<DbSegment> = segments
         .iter()
         .map(|s| DbSegment {
-            // 与前端 api_save_transcript 的 id 口径一致（seg_<sequence_id>），
-            // 这样前端随后整体替换时不会留下两份
             id: if s.id.is_empty() {
                 format!("seg_{}", s.sequence_id)
             } else {
@@ -1454,20 +1693,24 @@ async fn persist_recording_to_history_db<R: Runtime>(
             },
             speaker: None,
             source: Some("realtime".to_string()),
-            // 此刻翻译队列已排空（见 stop_recording Step 2.6），取最终译文
-            translation: crate::translation::final_translation(s.sequence_id).unwrap_or_default(),
+            translation: if !s.translation.is_empty() {
+                s.translation.clone()
+            } else {
+                crate::translation::final_translation(s.sequence_id).unwrap_or_default()
+            },
             created_at: DateTimeUtc(chrono::Utc::now()),
         })
         .collect();
-
-    match TranscriptSegmentsRepository::replace_segments(pool, &recording_id, &db_segments).await {
-        Ok(()) => log::info!(
-            "💾 停止录音：历史记录已写库 recording_id={} segments={}（前端稍后会用合并版本覆盖）",
-            recording_id,
-            db_segments.len()
-        ),
-        Err(e) => log::error!("停止录音写历史库失败（replace_segments）: {}", e),
-    }
+    TranscriptSegmentsRepository::replace_segments(pool, &recording_id, &db_segments)
+        .await
+        .map_err(|e| format!("History replace_segments failed: {e}"))?;
+    log::info!(
+        "History write committed: recording_id={} status={} segments={}",
+        recording_id,
+        status,
+        db_segments.len()
+    );
+    Ok(())
 }
 
 /// Check if recording is active
@@ -1493,9 +1736,16 @@ pub async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
     if !IS_RECORDING.load(Ordering::SeqCst) {
         return Err("No recording is currently active".to_string());
     }
+    if is_stop_in_progress() {
+        return Err("Recording is stopping; cannot pause now".to_string());
+    }
 
     // Access the recording manager and pause it
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
+    // stop 快照与这里使用同一把锁，获取锁后必须再检查一次。
+    if is_stop_in_progress() {
+        return Err("Recording is stopping; cannot pause now".to_string());
+    }
     if let Some(manager) = manager_guard.as_ref() {
         manager.pause_recording().map_err(|e| e.to_string())?;
 
@@ -1527,9 +1777,15 @@ pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
     if !IS_RECORDING.load(Ordering::SeqCst) {
         return Err("No recording is currently active".to_string());
     }
+    if is_stop_in_progress() {
+        return Err("Recording is stopping; cannot resume now".to_string());
+    }
 
     // Access the recording manager and resume it
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
+    if is_stop_in_progress() {
+        return Err("Recording is stopping; cannot resume now".to_string());
+    }
     if let Some(manager) = manager_guard.as_ref() {
         manager.resume_recording().map_err(|e| e.to_string())?;
 
@@ -1555,15 +1811,33 @@ pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
     }
 }
 
+/// 返回 manager 自身的 (is_recording, is_paused) 快照；None 表示 manager 已被取走。
+/// 同时看两个值可识别 report_error 直接 state.stop_recording() 的内部停录：
+/// 此时命令层 IS_RECORDING 可能尚未清理，不能再据此判为 Running。
+pub fn recording_lifecycle_state() -> Option<(bool, bool)> {
+    let manager_guard = RECORDING_MANAGER.lock().unwrap();
+    manager_guard
+        .as_ref()
+        .map(|manager| (manager.is_recording(), manager.is_paused()))
+}
+
+/// 返回当前录音的暂停状态；None 表示 manager 已被停止流程取走。
+pub fn recording_pause_state() -> Option<bool> {
+    recording_lifecycle_state().map(|(_, paused)| paused)
+}
+
+/// 非阻塞读取 (是否暂停, 麦克风是否静音)；拿不到锁或没有录音时返回 None。
+/// 供电平监控循环使用，不能在锁上阻塞 tokio 线程；失败时调用方沿用上一次的值。
+pub fn try_recording_flags() -> Option<(bool, bool)> {
+    let guard = RECORDING_MANAGER.try_lock().ok()?;
+    let manager = guard.as_ref()?;
+    Some((manager.is_paused(), manager.is_mic_muted()))
+}
+
 /// Check if recording is currently paused
 #[tauri::command]
 pub async fn is_recording_paused() -> bool {
-    let manager_guard = RECORDING_MANAGER.lock().unwrap();
-    if let Some(manager) = manager_guard.as_ref() {
-        manager.is_paused()
-    } else {
-        false
-    }
+    recording_pause_state().unwrap_or(false)
 }
 
 /// Get detailed recording state
@@ -1575,6 +1849,7 @@ pub async fn get_recording_state() -> serde_json::Value {
     if let Some(manager) = manager_guard.as_ref() {
         serde_json::json!({
             "is_recording": is_recording,
+            "is_stopping": is_stop_in_progress(),
             "is_paused": manager.is_paused(),
             "is_active": manager.is_active(),
             "is_waiting_for_device": manager.is_waiting_for_device(),
@@ -1586,6 +1861,7 @@ pub async fn get_recording_state() -> serde_json::Value {
     } else {
         serde_json::json!({
             "is_recording": is_recording,
+            "is_stopping": is_stop_in_progress(),
             "is_paused": false,
             "is_active": false,
             "recording_duration": null,
@@ -1866,5 +2142,31 @@ pub async fn attempt_device_reconnect(
             error!("Manual reconnection error: {}", e);
             Err(e.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        audio_level_monitoring_allowed, decode_stop_state, Ordering, STOP_FINISHED_PAUSED,
+        STOP_FINISHED_RUNNING, STOP_PAUSED, STOP_RUNNING, STOP_STATE,
+    };
+
+    #[test]
+    fn finished_stop_states_preserve_pause_origin() {
+        assert_eq!(decode_stop_state(STOP_RUNNING), (true, false));
+        assert_eq!(decode_stop_state(STOP_PAUSED), (true, true));
+        assert_eq!(decode_stop_state(STOP_FINISHED_RUNNING), (false, false));
+        assert_eq!(decode_stop_state(STOP_FINISHED_PAUSED), (false, true));
+    }
+
+    #[test]
+    fn page_mount_cannot_restart_level_monitor_during_shutdown() {
+        let previous = STOP_STATE.load(Ordering::SeqCst);
+        STOP_STATE.store(STOP_RUNNING, Ordering::SeqCst);
+        assert!(!audio_level_monitoring_allowed());
+        STOP_STATE.store(STOP_FINISHED_RUNNING, Ordering::SeqCst);
+        assert!(audio_level_monitoring_allowed());
+        STOP_STATE.store(previous, Ordering::SeqCst);
     }
 }

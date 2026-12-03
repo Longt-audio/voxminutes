@@ -101,11 +101,11 @@ export function AboutSection() {
           </div>
         </div>
 
-        {/* 本版本新增功能（文案占位，发布前再定稿） */}
+        {/* 本版本新增功能（0.2.1 更新说明，随版本更新） */}
         <div className="rounded-md border border-border/60 px-3 py-2.5">
           <div className="text-xs font-medium">{t.setAboutChangelogTitle}</div>
           <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-muted-foreground">
-            {t.setAboutChangelogPlaceholder}
+            {t.setAboutChangelog}
           </p>
         </div>
 

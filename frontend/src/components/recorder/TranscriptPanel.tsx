@@ -22,7 +22,10 @@ export function TranscriptPanel() {
   const vadSpeaking = useAppStore((s) => s.vadSpeaking)
   const paragraphStarts = useAppStore((s) => s.paragraphStarts)
   const isRecording = useAppStore((s) => s.isRecording)
+  const isPaused = useAppStore((s) => s.isPaused)
   const asrStopReason = useAppStore((s) => s.asrStopReason)
+  const showPaused = isPaused && (!asrStopReason || asrStopReason === 'reconnecting')
+  const showStopped = !!asrStopReason && !showPaused
   const t = useMessages()
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -90,7 +93,12 @@ export function TranscriptPanel() {
       {/* 识别已停止（2026-09-29）：远程流式 ASR 因积分不足/服务不可用终止后，
           这里常驻提示一次（此前只有一条 5 秒 toast，用户完全无感）。
           纯提示——录音与落盘不受影响，停止后仍可用历史页的离线识别补齐。 */}
-      {isRecording && asrStopReason && (
+      {isRecording && showPaused && (
+        <div className="shrink-0 border-b border-amber-300/60 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+          {t.recPaused}
+        </div>
+      )}
+      {isRecording && showStopped && (
         <div className="shrink-0 flex items-start gap-1.5 border-b border-amber-300/60 bg-amber-50 px-3 py-1.5 text-[11px] leading-relaxed text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>

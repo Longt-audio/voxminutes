@@ -6,6 +6,7 @@ import type {
   TranscriptUpdate,
   AudioDevice,
   DefaultDevicesInfo,
+  SilenceWarning,
   ModelInfo,
   DownloadableModelInfo,
   ModelDownloadProgress,
@@ -103,6 +104,7 @@ export async function getRecordingState(): Promise<{
   is_recording: boolean
   is_paused: boolean
   is_active: boolean
+  is_stopping?: boolean
   is_waiting_for_device?: boolean
   recording_duration: number | null
   active_duration: number | null
@@ -138,6 +140,11 @@ export async function listAudioDevices(): Promise<AudioDevice[]> {
 
 export async function getDefaultAudioDevices(): Promise<DefaultDevicesInfo> {
   return invoke<DefaultDevicesInfo>('get_default_audio_devices')
+}
+
+/** 当前正在出声的播放设备（按响度降序；仅 Windows 有值，读取约需 0.3 秒） */
+export async function getPlayingOutputDevices(): Promise<string[]> {
+  return invoke<string[]>('get_playing_output_devices')
 }
 
 export async function openSystemSoundSettings(): Promise<void> {
@@ -283,13 +290,16 @@ export async function apiSaveTranscript(
     source?: string
     translation?: string
   }>,
-  folderPath?: string | null
+  folderPath?: string | null,
+  saveState?: { status?: 'completed' | 'recoverable' | 'error'; audioPath?: string | null }
 ): Promise<{ status: string; message: string; recording_id: string }> {
   return invoke('api_save_transcript', {
     recordingTitle,
     segments,
     folderPath: folderPath ?? null,
     authToken: null,
+    saveStatus: saveState?.status ?? null,
+    audioPath: saveState?.audioPath ?? null,
   })
 }
 
@@ -461,12 +471,16 @@ export interface RemoteModelItem {
   /** 推理模型（先输出思维链）：**不适合实时逐句翻译**（长句会把 max_tokens 全花在
    *  推理上 → 正文为空）。客户端据此把它们从实时翻译选择器里排除；会议总结不受影响。 */
   reasoning?: boolean
-  /** LLM 用途（网关后台可配，随 /v1/models 下发）：
-   *  'both' 翻译与会议总结都能选；'translate' 只翻译（如豆包机器翻译）；
-   *  'summary' 只总结（如 deepseek-flash：输出价是输入的 4 倍，翻译成本是 qwen-flash 的 15 倍）。
+  /** LLM 用途（旧口径单值，网关后台可配，随 /v1/models 下发）：
+   *  'both' 三个用途都能选；'translate' 两种翻译都能选（≤0.2.1 口径，不区分实时/普通）；
+   *  'summary' 只总结；'none' 无法用旧口径表达（如「仅普通翻译」）→ 本客户端应隐藏该模型。
    *  客户端据此过滤选择器，与网关侧强制校验（routing.ts）保持一致。
    *  旧版网关不下发此字段 → 一律按 'both' 处理（向后兼容）。非 LLM 恒为 'both'。 */
-  usage?: 'both' | 'translate' | 'summary'
+  usage?: 'both' | 'translate' | 'summary' | 'none'
+  /** LLM 用途集合（新口径，网关 2026-10-20 起下发）：'rt_translate' 实时翻译 /
+   *  'translate_manual' 普通翻译 / 'summary' 会议总结，可多选。
+   *  存在时优先于 usage；不下发（旧网关）回退按 usage 旧口径判断。非 LLM 为 []。 */
+  usages?: ('rt_translate' | 'translate_manual' | 'summary')[]
   /** 调用协议/端点 */
   protocol?: string
   /** TTS 专用：音色清单（由网关随目录下发，客户端不再硬编码）。
@@ -503,13 +517,14 @@ export async function listRemoteCatalog(): Promise<{ models: RemoteModelItem[]; 
   return parseRemoteModelsPayload(payload)
 }
 
-/** 读回各能力的远程模型选择（asr=实时转录用流式模型；asr_offline=历史离线重识别用非流式模型） */
-export async function getRemoteModelChoice(): Promise<{ asr: string; asr_offline: string; translate: string; summary: string; tts: string }> {
+/** 读回各能力的远程模型选择（asr=实时转录用流式模型；asr_offline=历史离线重识别用非流式模型；
+ *  translate=翻译页普通翻译；translate_rt=录音中逐句实时翻译，0.2.2 起独立） */
+export async function getRemoteModelChoice(): Promise<{ asr: string; asr_offline: string; translate: string; translate_rt: string; summary: string; tts: string }> {
   return invoke('get_remote_model_choice')
 }
 
 /** 设置各能力的远程模型选择（asr_mode 透传网关 mode，用于决定流式/非流式） */
-export async function setRemoteModelChoice(choice: { asr?: string; asr_mode?: string; asr_offline?: string; translate?: string; summary?: string; tts?: string }): Promise<void> {
+export async function setRemoteModelChoice(choice: { asr?: string; asr_mode?: string; asr_offline?: string; translate?: string; translate_rt?: string; summary?: string; tts?: string }): Promise<void> {
   // ⚠️ Tauri v2 命令参数按 camelCase 匹配 Rust 参数名（snake_case）。
   // 此前一直用 snake_case 传 asr_mode/asr_offline → Rust 侧永远收到 None：
   // 「流式/非流式判断」与「离线重识别模型」两个字段从未生效（2026-09-20
@@ -519,6 +534,7 @@ export async function setRemoteModelChoice(choice: { asr?: string; asr_mode?: st
     asrMode: choice.asr_mode ?? null,
     asrOffline: choice.asr_offline ?? null,
     translate: choice.translate ?? null,
+    translateRt: choice.translate_rt ?? null,
     summary: choice.summary ?? null,
     tts: choice.tts ?? null,
   })
@@ -668,12 +684,14 @@ export async function startAudioTest(
   micDeviceName?: string | null,
   systemDeviceName?: string | null,
   remoteAsrModel?: string | null,
+  language?: string | null,
 ): Promise<number> {
   return invoke<number>('start_audio_test', {
     modelName,
     micDeviceName: micDeviceName ?? null,
     systemDeviceName: systemDeviceName ?? null,
     remoteAsrModel: remoteAsrModel ?? null,
+    language: language ?? null,
   })
 }
 
@@ -744,17 +762,59 @@ export function onTranscriptUpdate(callback: (update: TranscriptUpdate) => void)
   return listen<TranscriptUpdate>('transcript-update', (event) => callback(event.payload))
 }
 
-export function onRecordingStarted(callback: () => void): Promise<UnlistenFn> {
-  return listen('recording-started', callback)
+export interface RecordingStartedPayload {
+  language: string
+}
+
+export function onRecordingStarted(
+  callback: (payload: RecordingStartedPayload) => void
+): Promise<UnlistenFn> {
+  return listen<RecordingStartedPayload>('recording-started', (event) => callback(event.payload))
+}
+
+/** 停止录音的收尾进度（stage/progress；按钮文案与提示用，2026-10-16）。 */
+export interface RecordingShutdownProgress {
+  stage: string
+  message?: string
+  progress?: number
+}
+
+export function onRecordingShutdownProgress(
+  callback: (p: RecordingShutdownProgress) => void
+): Promise<UnlistenFn> {
+  return listen<RecordingShutdownProgress>('recording-shutdown-progress', (e) => callback(e.payload))
+}
+
+/** 录音错误（后端 recording-error 事件：可恢复音频错误累计 / 设备异常等，payload 为文本）。 */
+export function onRecordingError(callback: (message: string) => void): Promise<UnlistenFn> {
+  return listen<string>('recording-error', (e) => callback(e.payload))
+}
+
+/** 孤儿录音恢复完成（启动时扫描到中断录音并登记进历史；payload = {count, recordings}）。 */
+export interface OrphanRecoveredPayload {
+  count: number
+  recordings: Array<{ title: string; folder_path: string; status?: string; audio_recovered?: boolean }>
+}
+
+export function onOrphanRecordingsRecovered(
+  callback: (p: OrphanRecoveredPayload) => void
+): Promise<UnlistenFn> {
+  return listen<OrphanRecoveredPayload>('orphan-recordings-recovered', (e) => callback(e.payload))
+}
+
+export interface RecordingStoppedPayload {
+  message: string
+  folder_path?: string
+  meeting_name?: string
+  status?: 'completed' | 'recoverable' | 'error' | string
+  audio_path?: string | null
+  error?: string | null
 }
 
 export function onRecordingStopped(
-  callback: (payload: { message: string; folder_path?: string; meeting_name?: string }) => void
+  callback: (payload: RecordingStoppedPayload) => void
 ): Promise<UnlistenFn> {
-  return listen<{ message: string; folder_path?: string; meeting_name?: string }>(
-    'recording-stopped',
-    (event) => callback(event.payload)
-  )
+  return listen<RecordingStoppedPayload>('recording-stopped', (event) => callback(event.payload))
 }
 
 export function onRecordingPaused(callback: () => void): Promise<UnlistenFn> {
@@ -884,8 +944,17 @@ export function onDatabaseInitialized(callback: () => void): Promise<UnlistenFn>
 
 // ── 音频电平 / 频谱监听 ──────────────────────────────────────────────────────
 
-export async function startAudioLevelMonitoring(deviceNames: string[]): Promise<void> {
-  return invoke('start_audio_level_monitoring', { deviceNames })
+/** 设备由后端按当前录音实际使用的设备（无录音时为系统默认）确定，并显式区分麦克风/系统音频 */
+export async function startAudioLevelMonitoring(): Promise<void> {
+  return invoke('start_audio_level_monitoring')
+}
+
+export function onAudioSilenceWarning(callback: (warning: SilenceWarning) => void): Promise<UnlistenFn> {
+  return listen<SilenceWarning>('audio-silence-warning', (event) => callback(event.payload))
+}
+
+export function onAudioSilenceCleared(callback: () => void): Promise<UnlistenFn> {
+  return listen('audio-silence-cleared', () => callback())
 }
 
 export async function stopAudioLevelMonitoring(): Promise<void> {
@@ -1240,6 +1309,10 @@ export interface DiagLogRange {
   maxFiles?: number
   /** 最近 N 小时内修改过的日志文件（优先于 maxFiles），每文件 ≤160KB */
   sinceHours?: number
+  /** 指定时间区间的起点（毫秒时间戳；2026-10-16 新增，优先于前两者，按行抽取 ≤512KB/文件） */
+  sinceMs?: number
+  /** 指定时间区间的终点（毫秒时间戳；缺省 = 当前时刻） */
+  untilMs?: number
 }
 
 /** 按用户选择的范围收集诊断日志；range 省略时等同 collectDiagLog（默认最近 2 个文件）。 */
@@ -1247,6 +1320,8 @@ export async function collectDiagLogRange(range?: DiagLogRange): Promise<string>
   return invoke('collect_diag_log', {
     maxFiles: range?.maxFiles ?? null,
     sinceHours: range?.sinceHours ?? null,
+    sinceMs: range?.sinceMs ?? null,
+    untilMs: range?.untilMs ?? null,
   })
 }
 

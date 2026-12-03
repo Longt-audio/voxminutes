@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { onTranscriptionError, onTranscriptionWarning, onTranslationWarning } from '@/services/ipc'
 import { useMessages } from '@/i18n/useMessages'
+import { useAppStore } from '@/state'
 
 /** 解析 transcription-warning 负载：后端可能发纯文本（网关错误消息）或带 code 的 JSON。 */
 export function parseTranscriptionWarning(raw: string): { code?: string; message: string } {
@@ -46,6 +47,8 @@ export function useTranscriptionErrorToasts() {
       .catch(() => {})
     onTranscriptionWarning((raw) => {
       const { code, message } = parseTranscriptionWarning(raw)
+      // 主动暂停时没有上行音频是预期行为；即使旧版 Rust 未过滤，也不报采集故障。
+      if (code === 'audio_stall' && useAppStore.getState().isPaused) return
       const text = code ? tRef.current.recAsrWarningText(code, message) : message
       // 断线较久的重复提示（reconnecting_long）时长更长，避免用户错过
       toast.warning(text, { duration: code === 'reconnecting_long' ? 8000 : 5000 })

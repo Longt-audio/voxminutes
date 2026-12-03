@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::audio_processing::create_meeting_folder;
 use super::decoder::probe_audio_duration;
-use super::ffmpeg::find_ffmpeg_path;
+use super::ffmpeg::find_existing_ffmpeg_path as ffmpeg_for_merge;
 use super::recording_preferences::resolved_recordings_folder;
 use super::retranscription::{find_audio_file, is_retranscription_in_progress};
 use crate::database::models::Recording;
@@ -114,82 +114,91 @@ fn resolve_duration_ms(
     Err(anyhow!("无法确定工程「{}」的音频时长", recording.title))
 }
 
-/// Concatenate audio files into `output` using FFmpeg's concat demuxer.
-/// First tries stream copy (fast, same-codec inputs); falls back to
-/// re-encoding to AAC 48kHz mono so mixed-format sources still merge.
-fn concat_audio_files(inputs: &[PathBuf], output: &Path) -> Result<()> {
-    let ffmpeg_path = find_ffmpeg_path()
-        .ok_or_else(|| anyhow!("FFmpeg not found. Please install FFmpeg to merge recordings."))?;
-    info!("Using FFmpeg at: {:?}", ffmpeg_path);
-
-    // Write the concat list file next to the output.
+/// Concatenate audio files with bounded FFmpeg, validation, and atomic commit.
+async fn concat_audio_files(inputs: &[PathBuf], output: &Path, expected_seconds: f64) -> Result<()> {
+    let ffmpeg_path = ffmpeg_for_merge()
+        .ok_or_else(|| anyhow!("FFmpeg not found locally; merge was not started"))?;
     let list_file = output
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(".merge_concat_list.txt");
+        .join(format!(".merge_concat_{}.txt", Uuid::new_v4()));
     let mut list_content = String::new();
     for input in inputs {
         let canonical = input.canonicalize()?;
         let short = to_short_path_string(&canonical);
         list_content.push_str(&format!("file '{}'\n", short.replace('\'', "'\\''")));
     }
-    std::fs::write(&list_file, &list_content)?;
-
-    let output_arg = match (output.parent(), output.file_name()) {
+    tokio::fs::write(&list_file, &list_content).await?;
+    let temp_output = super::encode::temporary_audio_path(output)?;
+    let output_arg = match (temp_output.parent(), temp_output.file_name()) {
         (Some(parent), Some(name)) => to_short_path(parent).join(name),
-        _ => output.to_path_buf(),
+        _ => temp_output.clone(),
     }
     .to_string_lossy()
     .to_string();
     let list_arg = to_short_path_string(&list_file);
 
-    let run = |extra_codec_args: &[&str]| -> Result<std::process::Output> {
-        let mut command = std::process::Command::new(&ffmpeg_path);
-        command.args(["-f", "concat", "-safe", "0", "-i", &list_arg]);
-        command.args(extra_codec_args);
-        command.args(["-y", &output_arg]);
-
-        // Hide console window on Windows to prevent CMD popup.
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            command.creation_flags(CREATE_NO_WINDOW);
+    let run = |codec_args: &[&'static str]| {
+        let list_arg = list_arg.clone();
+        let output_arg = output_arg.clone();
+        let ffmpeg_path = ffmpeg_path.clone();
+        let codec_args = codec_args
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        async move {
+            let mut args = vec![
+                "-nostdin".to_string(),
+                "-v".to_string(),
+                "error".to_string(),
+                "-xerror".to_string(),
+                "-f".to_string(),
+                "concat".to_string(),
+                "-safe".to_string(),
+                "0".to_string(),
+                "-i".to_string(),
+                list_arg,
+            ];
+            args.extend(codec_args);
+            args.push("-y".to_string());
+            args.push(output_arg);
+            let args = args.into_iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+            super::encode::run_ffmpeg_bounded(
+                &ffmpeg_path,
+                &args,
+                None,
+                super::encode::FINALIZE_TIMEOUT,
+                "history recording merge",
+            )
+            .await
         }
-
-        Ok(command.output()?)
     };
 
-    // Attempt 1: stream copy (no re-encode).
-    let copy_result = run(&["-c", "copy"]);
-    let copy_ok = matches!(&copy_result, Ok(o) if o.status.success()) && output.exists();
-    if !copy_ok {
-        if let Ok(o) = &copy_result {
-            warn!(
-                "FFmpeg concat stream-copy failed, falling back to re-encode: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-        }
-        let _ = std::fs::remove_file(output);
-        // Attempt 2: re-encode to a uniform AAC/48kHz/mono track.
-        let reencode = run(&["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1"])?;
-        if !reencode.status.success() {
-            let _ = std::fs::remove_file(&list_file);
-            return Err(anyhow!(
-                "FFmpeg concat failed: {}",
-                String::from_utf8_lossy(&reencode.stderr)
-            ));
-        }
+    let copy_result = run(&["-c", "copy"]).await;
+    if let Err(e) = &copy_result {
+        warn!("History merge stream-copy failed; retrying with AAC: {}", e);
+        let _ = std::fs::remove_file(&temp_output);
     }
-
+    if copy_result.is_err() {
+        run(&["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1"])
+            .await
+            .map_err(|e| anyhow!("FFmpeg concat re-encode failed: {e}"))?;
+    }
+    let validation = async {
+        super::encode::validate_audio_file_with(
+            &ffmpeg_path,
+            &temp_output,
+            Some(expected_seconds),
+            super::encode::VALIDATE_TIMEOUT,
+        )
+        .await?;
+        super::encode::atomic_replace_file(&temp_output, output)?;
+        Result::<()>::Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_file(&temp_output);
     let _ = std::fs::remove_file(&list_file);
-
-    if !output.exists() {
-        return Err(anyhow!(
-            "Merged audio file was not created: {}",
-            output.display()
-        ));
-    }
+    validation?;
     Ok(())
 }
 
@@ -406,12 +415,10 @@ async fn run_merge(
     marker_template: &str,
     delete_sources: bool,
 ) -> Result<serde_json::Value, String> {
-    // 3. Concatenate audio (blocking FFmpeg call → spawn_blocking).
+    // 3. Concatenate audio with a bounded child lifecycle and validated atomic output.
     let inputs: Vec<PathBuf> = sources.iter().map(|s| s.audio_path.clone()).collect();
-    let output = merged_audio_path.to_path_buf();
-    tokio::task::spawn_blocking(move || concat_audio_files(&inputs, &output))
+    concat_audio_files(&inputs, merged_audio_path, total_ms as f64 / 1000.0)
         .await
-        .map_err(|e| format!("Audio merge task panicked: {}", e))?
         .map_err(|e| format!("音频拼接失败：{}", e))?;
     info!(
         "Merged {} audio files → {}",
@@ -717,7 +724,7 @@ mod tests {
 
     /// ffmpeg is required to synthesize test audio; tests skip (pass) without it.
     fn ffmpeg_or_skip() -> Option<PathBuf> {
-        let path = find_ffmpeg_path();
+        let path = ffmpeg_for_merge();
         if path.is_none() {
             eprintln!("ffmpeg not found, skipping merge integration test");
         }
@@ -744,7 +751,7 @@ mod tests {
     /// Create a fake meeting folder: 1s sine audio.mp4 + metadata.json +
     /// transcripts.json, mirroring what the recorder writes.
     fn make_meeting_folder(base: &Path, name: &str, freq: u32) -> PathBuf {
-        let ffmpeg = find_ffmpeg_path().expect("checked by caller");
+        let ffmpeg = ffmpeg_for_merge().expect("checked by caller");
         let folder = base.join(name);
         std::fs::create_dir_all(&folder).unwrap();
 
