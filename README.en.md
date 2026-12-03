@@ -28,7 +28,7 @@
 
 [GitHub Releases (backup source)](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS version (coming soon)](#macos-version-coming-soon) · [View source](https://github.com/Longt-audio/voxminutes)
 
-<sub>**Free · No account needed for local use · ~50 MB · AGPL-3.0** &nbsp;|&nbsp; 🪟 Windows 10 / 11 (available) · 🍎 macOS coming soon · 🐧 Linux planned — [vote on Issues](https://github.com/Longt-audio/voxminutes/issues) to move it up</sub>
+<sub>**Free · No account needed for local use · ~65 MB · AGPL-3.0** &nbsp;|&nbsp; 🪟 Windows 10 / 11 (available) · 🍎 macOS coming soon · 🐧 Linux planned — [vote on Issues](https://github.com/Longt-audio/voxminutes/issues) to move it up</sub>
 
 <img src="docs/assets/readme/english.gif" alt="VoxMinutes live transcription and translation demo" width="860" />
 
@@ -38,9 +38,9 @@
 
 ---
 
-> ## 🚀 v0.2.0 is out · Now Available
+> ## 🚀 v0.2.2 is out · Now Available
 >
-> This release does three things: **brings cloud models into the app, floats subtitles onto your desktop, and cleanly separates free from paid.**
+> Core capabilities since 0.2.0: **brings cloud models into the app, floats subtitles onto your desktop, and cleanly separates free from paid.**
 >
 > - 🪙 **Cloud models** — skip the multi-gigabyte downloads and call hosted models directly (Doubao / Qwen / MiMo / Deepgram, 30+ languages). You can even re-run the same meeting through a different model and compare
 > - 💬 **Floating desktop subtitles** — a separate always-on-top subtitle window you can drag, with adjustable line count and font size
@@ -99,7 +99,7 @@ On first launch the built-in wizard helps you download or import the models you 
 
 **Setup and first run:**
 
-1. Download the Windows installer (~50 MB) from the **official site**, or from [Releases](https://github.com/Longt-audio/voxminutes-releases/releases)
+1. Download the Windows installer (~65 MB) from the **official site**, or from [Releases](https://github.com/Longt-audio/voxminutes-releases/releases)
 2. On launch the **first-run wizard** downloads or imports the ASR model (required) plus translation / summary models (optional) — or pick a cloud model and skip downloading
 3. Choose your microphone and system audio, then hit record. Text appears live; turn on translation and desktop subtitles whenever you like
 4. Generate AI notes in one click. From history you can search, edit and re-recognise, then export TXT / SRT / Markdown / PDF
@@ -255,7 +255,7 @@ More commands in [docs/DEV_COMMANDS.md](docs/DEV_COMMANDS.md).
 | Version | Goals |
 |------|------|
 | v0.1.0 | Live/offline transcription, two translation engines, local meeting notes, history & export, model download/import, first-run wizard |
-| **v0.2.0 (current)** | **Cloud models (optional), floating desktop subtitles, read aloud, audio import / recording merge, credits system and a redesigned onboarding wizard** |
+| **v0.2.2 (current)** | **Cloud models (optional), floating desktop subtitles, read aloud, audio import / recording merge, credits system and a redesigned onboarding wizard** |
 | v0.3.0 | Select-to-translate, push-to-talk interpretation, live summaries, on-device speaker diarisation |
 | Later | macOS / Linux builds, team collaboration |
 
