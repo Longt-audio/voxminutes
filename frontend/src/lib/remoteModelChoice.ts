@@ -123,42 +123,6 @@ export function useRemoteModelChoice(
     persist(kind, models[0].id, models[0].mode).catch(() => {})
   }, [kind, loaded, models, value, persist])
 
-  // 2026-10-18 一次性默认迁移：qwen-flash 是旧的翻译/总结默认推荐；
-  // 网关把总结推荐改为 deepseek-flash（翻译推荐后续几经调整，见下）。
-  // 只迁移「旧默认值 / 尚未选择」，用户显式选过的其它模型不动。
-  // 用 localStorage 记录，迁移过一次后即使用户再选回 qwen-flash 也不再改。
-  //
-  // 2026-10-20（0.2.2）说明：翻译拆成「实时 translate_rt / 普通 translate」后本迁移只保留
-  // summary 分支 ——
-  //   · translate_rt 是新字段，起始为空 → 下面通用的「失配自动纠正」会持久化推荐模型
-  //     （rt 推荐 = qwen-flash），无需专门迁移；
-  //   · translate 保留用户已有值即可（doubao-mt 在 0.2.2 仍合法 —— 仅普通翻译）。
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    if (kind !== 'summary') return
-    if (wantUsage !== 'summary') return
-    if (!loaded || models.length === 0) return
-    const key = `vox.remoteDefaultMigration.2026-10-18.${kind}`
-    let done = false
-    try {
-      done = window.localStorage.getItem(key) === '1'
-    } catch {}
-    if (done) return
-    const recommended = models.find((m) => m.recommended)
-    // 网关目录还没刷新到新推荐时先不动，等 60s 轮询
-    if (!recommended || recommended.id === 'qwen-flash') return
-    const markDone = () => {
-      try {
-        window.localStorage.setItem(key, '1')
-      } catch {}
-    }
-    if (!value || value === 'qwen-flash') {
-      persist(kind, recommended.id, recommended.mode).then(markDone).catch(() => {})
-    } else {
-      markDone()
-    }
-  }, [kind, wantUsage, loaded, models, value, persist])
-
   const loading = !loaded || (catalogLoading && models.length === 0)
   return { models, value: effectiveValue, set, loading }
 }

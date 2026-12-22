@@ -50,7 +50,13 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
             }
         }
         "check_updates" => check_updates_handler(app),
-        "quit" => app.exit(0),
+        // P0-4: tray quit goes through the same graceful stop/save/finalize
+        // path as window close.  A second quit while exiting is the explicit
+        // bounded force-exit escape.  Never raw app.exit(0) while recording.
+        "quit" => crate::app_lifecycle::request_graceful_exit(
+            app.clone(),
+            crate::app_lifecycle::ExitTrigger::TrayQuit,
+        ),
         _ => {}
     }
 }
@@ -58,7 +64,10 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     focus_main_window(app);
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        if crate::is_recording().await {
+        // Use the same authoritative recording-or-stopping state as the stop
+        // coordinator: a stale RECORDING_FLAG or a stop in progress must not
+        // make toggle start a new recording over a pending finalization.
+        if crate::app_lifecycle::recording_or_finalizing() {
             // Immediately show stopping state
             set_tray_state(&app_clone, RecordingState::Stopping);
 
@@ -77,12 +86,11 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
             let timestamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
             let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
 
-            // Call Rust stop_recording command (like pause/resume pattern)
-            let stop_result = crate::audio::recording_commands::stop_recording(
+            // P0-4: go through the unified stop/finalize path so outer state
+            // (RECORDING_FLAG / tray / subtitles) is cleared for tray stops too.
+            let stop_result = crate::app_lifecycle::stop_and_finalize(
                 app_clone.clone(),
-                crate::audio::recording_commands::RecordingArgs {
-                    save_path: save_path.to_string_lossy().to_string(),
-                },
+                save_path.to_string_lossy().to_string(),
             )
             .await;
 
@@ -176,12 +184,12 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
         let timestamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
         let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
 
-        // Call Rust stop_recording command (like pause/resume pattern)
-        let stop_result = crate::audio::recording_commands::stop_recording(
+        // P0-4: go through the unified stop/finalize path (same as window
+        // close / tray quit / frontend stop) instead of bypassing the outer
+        // RECORDING_FLAG / tray / subtitle cleanup.
+        let stop_result = crate::app_lifecycle::stop_and_finalize(
             app_clone.clone(),
-            crate::audio::recording_commands::RecordingArgs {
-                save_path: save_path.to_string_lossy().to_string(),
-            },
+            save_path.to_string_lossy().to_string(),
         )
         .await;
 
@@ -238,8 +246,13 @@ pub fn set_tray_state<R: Runtime>(app: &AppHandle<R>, state: RecordingState) {
 }
 
 async fn get_current_recording_state() -> RecordingState {
-    // Check if currently recording
-    let is_recording = crate::audio::recording_commands::is_recording().await;
+    // P0-4: show the stopping state for any in-flight unified stop (including
+    // one started by window close/tray quit), and treat the outer recording
+    // flag as authoritative when IS_RECORDING is briefly inconsistent.
+    if crate::app_lifecycle::stop_or_finalize_in_progress() {
+        return RecordingState::Stopping;
+    }
+    let is_recording = crate::app_lifecycle::recording_or_finalizing();
     log::info!(
         "Tray: get_current_recording_state - is_recording: {}",
         is_recording

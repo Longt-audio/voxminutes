@@ -16,6 +16,7 @@ export interface TtsMessages {
   ttsPersistenceFailed: string
   ttsResetDefault: string
   ttsResetDefaultDone: string
+  ttsModelInactive: string
   ttsNoModelsHint: string
   /** 空列表时的具体失败原因（listRemoteModels 的真实错误，便于自助排查） */
   ttsNoModelsReason: string
@@ -124,6 +125,7 @@ export const TTS_MESSAGES: Record<Language, TtsMessages> = {
     ttsPersistenceFailed: 'Could not persist this TTS configuration. Your previous saved configuration is unchanged.',
     ttsResetDefault: 'Reset to provider default',
     ttsResetDefaultDone: 'Reset to provider default',
+    ttsModelInactive: "Unavailable",
     ttsNoModelsHint: 'No remote TTS model available. Configure the remote service in the Account page first.',
     ttsNoModelsReason: 'Reason',
     ttsRetry: 'Retry',
@@ -213,6 +215,7 @@ export const TTS_MESSAGES: Record<Language, TtsMessages> = {
     ttsPersistenceFailed: '无法持久化 TTS 配置，先前保存的配置未改变。',
     ttsResetDefault: '恢复供应商默认',
     ttsResetDefaultDone: '已恢复为供应商默认音色',
+    ttsModelInactive: "暂不可用",
     ttsNoModelsHint: '暂无可用远程 TTS 模型，请先到用户中心配置远程服务。',
     ttsNoModelsReason: '原因',
     ttsRetry: '重试',
@@ -302,6 +305,7 @@ export const TTS_MESSAGES: Record<Language, TtsMessages> = {
     ttsPersistenceFailed: '無法持久化 TTS 設定，先前儲存的設定未改變。',
     ttsResetDefault: '恢復供應商預設',
     ttsResetDefaultDone: '已恢復為供應商預設音色',
+    ttsModelInactive: "暫不可用",
     ttsNoModelsHint: '暫無可用遠端 TTS 模型，請先到使用者中心配置遠端服務。',
     ttsNoModelsReason: '原因',
     ttsRetry: '重試',
@@ -391,6 +395,7 @@ export const TTS_MESSAGES: Record<Language, TtsMessages> = {
     ttsPersistenceFailed: 'TTS 설정을 저장하지 못했습니다. 이전에 저장한 설정은 그대로입니다.',
     ttsResetDefault: '공급자 기본값으로 재설정',
     ttsResetDefaultDone: '공급자 기본 음색으로 재설정했습니다',
+    ttsModelInactive: "사용 불가",
     ttsNoModelsHint: '사용 가능한 원격 TTS 모델이 없습니다. 먼저 계정 페이지에서 원격 서비스를 설정하세요.',
     ttsNoModelsReason: '원인',
     ttsRetry: '다시 시도',
@@ -480,6 +485,7 @@ export const TTS_MESSAGES: Record<Language, TtsMessages> = {
     ttsPersistenceFailed: 'TTS 設定を保存できませんでした。以前の保存済み設定は変更されていません。',
     ttsResetDefault: 'プロバイダ既定に戻す',
     ttsResetDefaultDone: 'プロバイダ既定の音色に戻しました',
+    ttsModelInactive: "現在利用できません",
     ttsNoModelsHint: '利用可能なリモート TTS モデルがありません。先にアカウントページでリモートサービスを設定してください。',
     ttsNoModelsReason: '理由',
     ttsRetry: '再試行',

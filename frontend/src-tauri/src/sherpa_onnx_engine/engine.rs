@@ -262,8 +262,9 @@ mod tests {
 
         if let Some(result) = engine.recognizer.get_result(&stream) {
             eprintln!(
-                "text: {}",
-                result.text.chars().take(120).collect::<String>()
+                "text: {} chars, {} lines",
+                result.text.chars().count(),
+                result.text.lines().count()
             );
         }
         eprintln!(

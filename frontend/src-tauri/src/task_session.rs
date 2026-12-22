@@ -223,6 +223,17 @@ pub fn new_request_id() -> String {
     format!("rq-{:x}-{seq}", now_ms())
 }
 
+/// Gateway request-id contract: after its sanitising, only `[A-Za-z0-9._-]`
+/// and at most 64 characters survive. Persisted logical-shard ids must already
+/// satisfy that (otherwise truncation could collapse two ids into one).
+pub fn is_valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 #[cfg(test)]
 mod request_id_tests {
     use super::*;
@@ -241,7 +252,8 @@ mod request_id_tests {
             let id = new_request_id();
             assert!(seen.insert(id.clone()), "request id 重复: {id}");
             assert!(
-                id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'),
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'),
                 "request id 含非法字符: {id}"
             );
             assert!(id.len() <= 64, "request id 过长: {id}");
@@ -257,5 +269,16 @@ mod request_id_tests {
         let r = new_request_id();
         assert_ne!(s, r);
         assert!(r.starts_with("rq-"), "{r}");
+    }
+
+    #[test]
+    fn request_id_contract_is_enforced() {
+        assert!(is_valid_request_id(&new_request_id()));
+        assert!(is_valid_request_id("rq-abc-def-0"));
+        assert!(!is_valid_request_id(""));
+        assert!(!is_valid_request_id("rq with space"));
+        assert!(!is_valid_request_id("rq/with/slash"));
+        assert!(!is_valid_request_id(&"a".repeat(65)));
+        assert!(is_valid_request_id(&"a".repeat(64)));
     }
 }

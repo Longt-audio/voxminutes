@@ -2,42 +2,52 @@
 @tailwind components;
 @tailwind utilities;
 
-/* ── VoxMinutes 设计令牌（shadcn 风格，Streamlit 红强调色）────────────── */
-
 @layer base {
   :root {
     --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
-    --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
-    /* Streamlit 红 #FF4B4B */
-    --primary: 0 100% 64.7%;
+    --foreground: 228 15% 15%;
+    --card: var(--background);
+    --card-foreground: var(--foreground);
+    --popover: var(--card);
+    --popover-foreground: var(--foreground);
     --primary-foreground: 0 0% 100%;
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    /* 淡红 hover / 选中底色 */
-    --accent: 0 100% 97.1%;
-    --accent-foreground: 0 72.2% 50.6%;
-    --destructive: 0 84.2% 60.2%;
+    --secondary: 225 15% 96%;
+    --secondary-foreground: 224 13% 26%;
+    --muted: 225 15% 96%;
+    --muted-foreground: 225 8% 41%;
+    --destructive: 355 78% 45%;
     --destructive-foreground: 0 0% 100%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 0 100% 64.7%;
-    --radius: 0.5rem;
+    --border: 225 14% 92%;
+    --window-border: 225 10% 82%;
+    --input: 225 12% 85%;
+    --ring: var(--primary);
+    --radius: 0.75rem;
+    --frame-radius: 13px;
   }
-}
 
-@layer base {
   * {
     @apply border-border;
   }
 
+  /* The Windows webview is transparent outside the frame. Clip portals too. */
+  :root[data-maximized] { --frame-radius: 0px; }
+  html, body { background: transparent; }
   body {
-    @apply bg-background text-foreground;
+    @apply text-foreground antialiased;
+    clip-path: inset(0 round var(--frame-radius));
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  }
+  .app-frame {
+    border-radius: var(--frame-radius);
+    border: 1px solid hsl(var(--window-border));
+  }
+  :root[data-maximized] .app-frame { border-color: transparent; }
+  :where(input, progress) { accent-color: hsl(var(--primary)); }
+  ::selection { background: hsl(var(--brand) / 0.17); }
+
+  :is(button, a, select, [role="button"]):focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
   }
 }
 
@@ -144,4 +154,9 @@
 .md-body hr {
   margin: 0.8em 0;
   border-color: hsl(var(--border));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sh-rec-dot, .animate-ping, .animate-pulse { animation: none; }
+  button, a, [role="dialog"] { transition-duration: 0ms !important; }
 }

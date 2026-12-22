@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
-import { ArrowLeftRight, Copy, Check, ChevronDown, Loader2, X, Volume2, Download, Settings2 } from 'lucide-react'
+import { ArrowRight, ArrowLeftRight, Copy, Check, ChevronDown, Loader2, X, Volume2, Download, Settings2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import { Button } from '@/components/ui/button'
@@ -318,17 +318,17 @@ export default function TranslatePage() {
   )
 
   return (
-    <div className="h-full flex flex-col bg-background px-5 pt-8 pb-5 gap-4 overflow-y-auto custom-scrollbar">
+    <div className="h-full flex flex-col bg-background px-5 pt-5 pb-5 gap-4 overflow-y-auto custom-scrollbar">
       {/* 页头：标题 */}
       <header className="shrink-0">
         <h1 className="text-xl font-semibold">{t.trTitle}</h1>
       </header>
 
       {/* 语言指示 + 交换 + 翻译按钮（同一行） */}
-      <div className="flex items-center gap-3 shrink-0">
+      <div className="flex flex-wrap items-center gap-3 shrink-0">
         <select
           aria-label={t.trAutoDetect}
-          className="h-8 max-w-[150px] rounded-md border border-input bg-muted px-2 text-sm font-medium"
+          className="h-8 max-w-[150px] rounded-lg bg-muted/70 px-2 text-sm font-medium"
           value={sourceLang}
           onChange={(event) => setSourceLang(event.target.value)}
         >
@@ -337,18 +337,18 @@ export default function TranslatePage() {
             <option key={option.code} value={option.code}>{option.name}</option>
           ))}
         </select>
-        {showSwap && (
+        {showSwap ? (
           <Button variant="outline" size="sm" className="gap-1.5" onClick={handleSwap} title={t.trSwapTitle}>
             <ArrowLeftRight className="h-3.5 w-3.5" />
             {t.trSwap}
           </Button>
+        ) : (
+          <ArrowRight aria-hidden className="size-4 text-muted-foreground" />
         )}
-        <span className="text-sm font-medium min-w-[64px] text-center rounded-md bg-muted px-3 py-1.5">
-          {targetLabel}
-        </span>
 
         <select
-          className="h-8 rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none"
+          aria-label={t.trTargetLang}
+          className="h-8 rounded-lg bg-muted/70 px-2 text-sm font-medium"
           value={targetLang}
           onChange={(e) => handleTargetLangChange(e.target.value)}
           title={t.trTargetLang}
@@ -367,7 +367,7 @@ export default function TranslatePage() {
             type="button"
             onClick={() => setModelPickerOpen(true)}
             title={t.trPickModel}
-            className="flex h-8 max-w-[220px] items-center gap-1.5 rounded-md border border-input bg-background px-2 text-xs shadow-sm hover:text-foreground"
+            className="flex h-8 max-w-[220px] items-center gap-1.5 rounded-lg bg-muted/70 px-2 text-xs hover:text-foreground"
           >
             <span className="truncate">{currentModelLabel}</span>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -378,7 +378,7 @@ export default function TranslatePage() {
         <Link
           href="/translate/models"
           title={t.trModelSettings}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-input bg-background text-muted-foreground shadow-sm hover:text-foreground"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted/70 text-muted-foreground hover:text-foreground"
         >
           <Settings2 className="h-3.5 w-3.5" />
         </Link>
@@ -420,9 +420,9 @@ export default function TranslatePage() {
       )}
 
       {/* 输入 / 输出 */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="flex flex-col min-h-0 rounded-md border bg-card">
-          <div className="flex items-center justify-between px-3 py-2 border-b">
+      <div className="flex-1 grid grid-cols-1 auto-rows-fr md:grid-cols-2 min-h-[420px] md:min-h-[204px] gap-3">
+        <div data-translation-panel="source" className="flex min-w-0 min-h-0 flex-col rounded-xl border border-input transition-colors focus-within:border-primary/65">
+          <div className="flex items-center justify-between px-3 py-2">
             <span className="text-xs font-medium text-muted-foreground">{sourceLabel}</span>
             <div className="flex items-center gap-2">
               <span className="text-xs text-muted-foreground/70">
@@ -444,7 +444,7 @@ export default function TranslatePage() {
             </div>
           </div>
           <textarea
-            className="flex-1 min-h-[160px] resize-none bg-transparent p-3 text-sm leading-relaxed focus:outline-none custom-scrollbar"
+            className="flex-1 min-h-0 resize-none bg-transparent px-3 pb-3 pt-1 text-sm leading-relaxed rounded-b-xl focus-visible:outline-none custom-scrollbar"
             placeholder={t.trInputPlaceholder}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -457,8 +457,8 @@ export default function TranslatePage() {
           />
         </div>
 
-        <div className="flex flex-col min-h-0 rounded-md border bg-card">
-          <div className="flex items-center justify-between px-3 py-2 border-b">
+        <div data-translation-panel="target" className="flex min-w-0 min-h-0 flex-col rounded-xl border border-input">
+          <div className="flex items-center justify-between px-3 py-2">
             <span className="text-xs font-medium text-muted-foreground">{targetLabel}</span>
             <div className="flex items-center gap-3">
               <button
@@ -484,7 +484,7 @@ export default function TranslatePage() {
               </button>
             </div>
           </div>
-          <div className="flex-1 min-h-[160px] p-3 text-sm leading-relaxed overflow-y-auto custom-scrollbar whitespace-pre-wrap">
+          <div className="flex-1 min-h-0 px-3 pb-3 pt-1 text-sm leading-relaxed overflow-y-auto custom-scrollbar whitespace-pre-wrap [overflow-wrap:anywhere]">
             {output ? (
               // 流式期间 delta 已写入 output，直接可读
               output
@@ -502,7 +502,7 @@ export default function TranslatePage() {
 
       {/* TTS 播放器：合成完成后显示，可播放 / 下载保存音频 */}
       {ttsAudio && (
-        <div className="shrink-0 rounded-md border bg-card p-3 flex items-center gap-3">
+        <div className="shrink-0 px-3 py-2 flex items-center gap-3">
           <span className="text-xs font-medium text-muted-foreground shrink-0">{ttsAudio.label}</span>
           <audio ref={audioRef} controls src={ttsAudio.url} className="flex-1 min-w-0 h-9" />
           <Button

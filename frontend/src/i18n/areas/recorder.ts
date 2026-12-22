@@ -42,6 +42,7 @@ export interface RecorderMessages {
   recBadgeBatch: string
   recStreamingHint: string
   recLangSupport: string
+  recRemoteUnknown: string
   recRemoteModel: string
   recRemoteModelDesc: string
   recRemoteModelSelect: string
@@ -123,6 +124,7 @@ export interface RecorderMessages {
   recDeviceDisconnected: string
   recWaitingForDevice: string
   recStartFailed: string
+  recUpdateInProgress: string
   recStopFailed: string
   recActionFailed: string
   recRecognizing: string
@@ -155,6 +157,12 @@ export interface RecorderMessages {
   recRemoteEnableGuide: string
   recRemoteNoStreaming: string
   recRemoteNoBatch: string
+  recJumpLatest: string
+  recNewLines: string
+  recListening: string
+  recSpeakerTag: string
+  recSpeakerHelp: string
+  recCloudCost: string
   recOfflineHint: string
   recTestModelLabel: string
   /** 音频测试：开始测试按钮 */
@@ -186,6 +194,8 @@ export interface RecorderMessages {
    */
   recAsrWarningText: (code: string, fallback: string) => string
   /** 录音面板：录音中切换识别模型的下拉标题 */
+  recCollapse: string
+  recExpand: string
   recAsrSwitchLabel: string
   /** 录音中切换识别模型：切换进行中小字 */
   recAsrSwitching: string
@@ -314,6 +324,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recBadgeBatch: 'Batch',
     recStreamingHint: 'Streaming: words appear as you speak; Batch: text appears after each sentence.',
     recLangSupport: 'Languages',
+    recRemoteUnknown: "Remote model name unavailable",
     recRemoteModel: 'Remote Model',
     recRemoteModelDesc: 'Cloud speech recognition via the remote gateway',
     recRemoteModelSelect: 'Select remote model',
@@ -328,9 +339,9 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recLabelMic: 'Mic: ',
     recLabelSpeaker: 'Speaker: ',
     recNoDevice: 'Not detected',
-    recAudioDevices: 'Audio Devices',
+    recAudioDevices: 'Audio devices',
     recOpenSoundTitle: 'Open Windows Sound settings (audio devices page)',
-    recSourceHint: 'Records both system playback and microphone input',
+    recSourceHint: 'Choose a speech model and audio sources before recording.',
     recNoModelTitle: 'No speech recognition model installed',
     recNoModelPre: 'Go to',
     recNoModelLink: 'Settings',
@@ -339,19 +350,19 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recMicShort: 'Mic',
     recSysShort: 'Sys',
     recMicLevelTitle: 'Microphone level (should fluctuate when you speak; a constantly empty bar means no audio is reaching the app)',
-    recMicMutedHint: 'Mic is muted by default — only system audio is recorded. Click to unmute for speaking or in-person meetings',
+    recMicMutedHint: 'Mic muted. Click to unmute.',
     recMicMutedHintDismiss: 'Hide',
     recSysLevelTitle: 'System audio level (should fluctuate while sound is playing)',
     recSetupTitle: 'Before You Start Recording',
     recSetupDesc: 'Choose the model and audio devices for this recording.',
-    recAsrModel: 'Speech Recognition Model',
+    recAsrModel: 'Speech model',
     recXAsrDesc: 'Streaming recognition, Chinese / English',
     recSenseVoiceDesc: 'Multilingual recognition (ZH/EN/JA/KO/Cantonese)',
     recNotDownloaded: 'Not downloaded',
     recMic: 'Microphone',
     recSystemDefault: 'System default (auto-follow)',
     recSystemAudio: 'System Audio',
-    recRecogLang: 'Recognition Language',
+    recRecogLang: 'Speech language',
     recLangAuto: 'Auto Detect',
     recLangZh: '中文',
     recLangEn: 'English',
@@ -386,6 +397,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recDeviceDisconnected: 'Audio device disconnected',
     recWaitingForDevice: 'Waiting for the device to reconnect — recording will not stop',
     recStartFailed: 'Failed to start recording',
+    recUpdateInProgress: 'An update is downloading or installing. You can start a new recording after it finishes.',
     recStopFailed: 'Failed to stop recording',
     recActionFailed: 'Action failed',
     recRecognizing: 'Recognizing speech…',
@@ -418,6 +430,12 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recRemoteEnableGuide: 'Cloud models are off. Enable them in Account → Remote service for higher accuracy and more languages.',
     recRemoteNoStreaming: 'No streaming cloud models available',
     recRemoteNoBatch: 'No batch cloud models available',
+    recJumpLatest: "Back to live",
+    recNewLines: "New segments · {n}",
+    recListening: "Listening for speech",
+    recSpeakerTag: "Speaker labels",
+    recSpeakerHelp: "Choose a model with speaker labels to separate voices automatically. Click a label in the transcript to add a name.",
+    recCloudCost: "Audio is sent to the server. Credits are charged by usage.",
     recOfflineHint: 'Offline re-recognition uses batch models only: whole-file recognition is more accurate.',
     recTestModelLabel: 'Test model',
     recTestStart: 'Start Test',
@@ -433,13 +451,15 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrReconnectingLong: ASR_WARN_EN.reconnectingLong,
     recAsrUpstreamStalled: ASR_WARN_EN.upstreamStalled,
     recAsrWarningText: (code, fallback) => asrWarningText(code, fallback, ASR_WARN_EN),
-    recAsrSwitchLabel: 'Speech Recognition Model',
+    recCollapse: "Collapse recording controls",
+    recExpand: "Expand recording controls",
+    recAsrSwitchLabel: 'Speech model',
     recAsrSwitching: 'Switching…',
     recAsrSwitched: 'Recognition model switched',
     recAsrSwitchFailed: 'Failed to switch model: {error}',
     recAsrSwitchStreamingOnly: 'Only streaming models can be switched while recording. This model applies to the next recording.',
     recModelPickTips: '💡 Local models run offline for free and nothing is uploaded. Qwen is a multilingual all-rounder — the top pick for mixed Chinese-English meetings. Doubao has the strongest Chinese and dialect recognition. Deepgram is more accurate for English and Western languages but weaker in Chinese (streaming mode requires selecting the language manually).',
-    recTranslateModelLabel: 'Realtime Translation Model',
+    recTranslateModelLabel: 'Translation model',
     recLangsExpand: 'More',
     recLangsCollapse: 'Less',
     recCreditEstimate: 'Balance {credits} credits · about {duration} of live recognition left',
@@ -489,6 +509,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recBadgeBatch: '非流式',
     recStreamingHint: '流式：边说边出字；非流式：说完一句话后出字',
     recLangSupport: '支持语言',
+    recRemoteUnknown: "未获取到远程模型名",
     recRemoteModel: '远程模型',
     recRemoteModelDesc: '走远程网关的高精度语音识别',
     recRemoteModelSelect: '选择远程模型',
@@ -505,7 +526,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recNoDevice: '未检测到',
     recAudioDevices: '音频设备',
     recOpenSoundTitle: '打开 Windows 声音设置（音频设备页面）',
-    recSourceHint: '同时录制系统播放和麦克风输入的音频',
+    recSourceHint: '录音前可选择识别模型、系统声音和麦克风',
     recNoModelTitle: '尚未安装语音识别模型',
     recNoModelPre: '请先到',
     recNoModelLink: '设置页',
@@ -514,7 +535,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recMicShort: '麦',
     recSysShort: '系',
     recMicLevelTitle: '麦克风电平（说话时应有波动；恒为空说明系统未送到声音）',
-    recMicMutedHint: '麦克风默认静音，只录系统声音；需要自己发言或录制面对面会议时，点此开启麦克风',
+    recMicMutedHint: '当前仅录制系统声音，点此开启麦克风',
     recMicMutedHintDismiss: '不再显示',
     recSysLevelTitle: '系统音频电平（播放声音时应有波动）',
     recSetupTitle: '开始录音前确认',
@@ -561,6 +582,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recDeviceDisconnected: '音频设备已断开',
     recWaitingForDevice: '正在等待设备恢复，录制不会中断',
     recStartFailed: '启动录音失败',
+    recUpdateInProgress: '正在下载或安装更新，请等待完成后再开始新的录音。',
     recStopFailed: '停止录音失败',
     recActionFailed: '操作失败',
     recRecognizing: '正在识别…',
@@ -593,6 +615,12 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recRemoteEnableGuide: '远程模型未开启。可在「用户中心 → 远程服务」开启后使用（识别更准、语言更多）。',
     recRemoteNoStreaming: '暂无可用的流式远程模型',
     recRemoteNoBatch: '暂无可用的非流式远程模型',
+    recJumpLatest: "回到最新",
+    recNewLines: "{n} 条新内容",
+    recListening: "等待发言",
+    recSpeakerTag: "区分说话人",
+    recSpeakerHelp: "选择带「区分说话人」的模型，自动标记不同发言人。识别后点击“说话人 1”即可改名。",
+    recCloudCost: "音频将上传至服务器，按用量扣除积分。",
     recOfflineHint: '离线重识别只使用非流式模型：整段识别更准确。',
     recTestModelLabel: '测试模型',
     recTestStart: '开始测试',
@@ -608,6 +636,8 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrReconnectingLong: ASR_WARN_ZH.reconnectingLong,
     recAsrUpstreamStalled: ASR_WARN_ZH.upstreamStalled,
     recAsrWarningText: (code, fallback) => asrWarningText(code, fallback, ASR_WARN_ZH),
+    recCollapse: "收起录音工具栏",
+    recExpand: "展开录音工具栏",
     recAsrSwitchLabel: '语音识别模型',
     recAsrSwitching: '切换中…',
     recAsrSwitched: '已切换识别模型',
@@ -664,6 +694,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recBadgeBatch: '非流式',
     recStreamingHint: '流式：邊說邊出字；非流式：說完一句話後出字',
     recLangSupport: '支援語言',
+    recRemoteUnknown: "未取得遠端模型名稱",
     recRemoteModel: '遠端模型',
     recRemoteModelDesc: '走遠端閘道器的高精度語音識別',
     recRemoteModelSelect: '選擇遠端模型',
@@ -680,7 +711,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recNoDevice: '未檢測到',
     recAudioDevices: '音訊裝置',
     recOpenSoundTitle: '開啟 Windows 聲音設定（音訊裝置頁面）',
-    recSourceHint: '同時錄製系統播放和麥克風輸入的音訊',
+    recSourceHint: '錄音前可選擇辨識模型、系統聲音與麥克風',
     recNoModelTitle: '尚未安裝語音識別模型',
     recNoModelPre: '請先到',
     recNoModelLink: '設定頁',
@@ -689,7 +720,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recMicShort: '麥',
     recSysShort: '系',
     recMicLevelTitle: '麥克風電平（說話時應有波動；恆為空說明系統未送到聲音）',
-    recMicMutedHint: '麥克風預設靜音，只錄系統聲音；需要自己發言或錄製面對面會議時，點此開啟麥克風',
+    recMicMutedHint: '目前僅錄製系統聲音，點此開啟麥克風',
     recMicMutedHintDismiss: '不再顯示',
     recSysLevelTitle: '系統音訊電平（播放聲音時應有波動）',
     recSetupTitle: '開始錄音前確認',
@@ -735,6 +766,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recDeviceDisconnected: '音訊裝置已斷開',
     recWaitingForDevice: '正在等待裝置恢復，錄製不會中斷',
     recStartFailed: '啟動錄音失敗',
+    recUpdateInProgress: '正在下載或安裝更新，請等待完成後再開始新的錄音。',
     recStopFailed: '停止錄音失敗',
     recActionFailed: '操作失敗',
     recRecognizing: '正在識別…',
@@ -767,6 +799,12 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recRemoteEnableGuide: '遠端模型未開啟。可在「使用者中心 → 遠端服務」開啟後使用（識別更準、語言更多）。',
     recRemoteNoStreaming: '暫無可用的流式遠端模型',
     recRemoteNoBatch: '暫無可用的非流式遠端模型',
+    recJumpLatest: "回到最新",
+    recNewLines: "{n} 則新內容",
+    recListening: "等待發言",
+    recSpeakerTag: "區分說話者",
+    recSpeakerHelp: "選擇標有「區分說話者」的模型，自動標記不同發言人。辨識後點選「說話者 1」即可改名。",
+    recCloudCost: "音訊將上傳至伺服器，依用量扣除點數。",
     recOfflineHint: '離線重識別只使用非流式模型：整段識別更準確。',
     recTestModelLabel: '測試模型',
     recTestStart: '開始測試',
@@ -782,6 +820,8 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrReconnectingLong: ASR_WARN_ZH_HANT.reconnectingLong,
     recAsrUpstreamStalled: ASR_WARN_ZH_HANT.upstreamStalled,
     recAsrWarningText: (code, fallback) => asrWarningText(code, fallback, ASR_WARN_ZH_HANT),
+    recCollapse: "收合錄音工具列",
+    recExpand: "展開錄音工具列",
     recAsrSwitchLabel: '語音識別模型',
     recAsrSwitching: '切換中…',
     recAsrSwitched: '已切換識別模型',
@@ -838,6 +878,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recBadgeBatch: '배치',
     recStreamingHint: '스트리밍: 말하는 동안 실시간 표시, 배치: 문장이 끝난 후 표시',
     recLangSupport: '지원 언어',
+    recRemoteUnknown: "원격 모델 이름을 확인할 수 없음",
     recRemoteModel: '원격 모델',
     recRemoteModelDesc: '원격 게이트웨이의 고정밀 음성 인식',
     recRemoteModelSelect: '원격 모델 선택',
@@ -854,7 +895,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recNoDevice: '감지되지 않음',
     recAudioDevices: '오디오 기기',
     recOpenSoundTitle: 'Windows 소리 설정 열기(오디오 기기 페이지)',
-    recSourceHint: '시스템 재생 음성과 마이크 입력을 함께 녹음합니다',
+    recSourceHint: '녹음 전에 인식 모델과 시스템 오디오, 마이크를 선택할 수 있습니다.',
     recNoModelTitle: '음성 인식 모델이 설치되어 있지 않습니다',
     recNoModelPre: '먼저',
     recNoModelLink: '설정',
@@ -863,7 +904,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recMicShort: 'Mic',
     recSysShort: 'Sys',
     recMicLevelTitle: '마이크 레벨(말할 때 움직여야 합니다. 계속 비어 있으면 시스템에서 소리가 전달되지 않는 것입니다)',
-    recMicMutedHint: '마이크는 기본 음소거이며 시스템 오디오만 녹음됩니다. 발언하거나 대면 회의를 녹음하려면 클릭해 해제하세요',
+    recMicMutedHint: '시스템 소리만 녹음 중입니다. 클릭하여 마이크를 켜세요.',
     recMicMutedHintDismiss: '숨기기',
     recSysLevelTitle: '시스템 오디오 레벨(소리 재생 시 움직여야 합니다)',
     recSetupTitle: '녹음 시작 전 확인',
@@ -910,6 +951,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recDeviceDisconnected: '오디오 기기 연결이 끊겼습니다',
     recWaitingForDevice: '기기가 복구되기를 기다리는 중입니다. 녹음은 중단되지 않습니다',
     recStartFailed: '녹음 시작에 실패했습니다',
+    recUpdateInProgress: '업데이트를 다운로드하거나 설치하는 중입니다. 완료된 후에 새 녹음을 시작하세요.',
     recStopFailed: '녹음 중지에 실패했습니다',
     recActionFailed: '작업에 실패했습니다',
     recRecognizing: '음성 인식 중…',
@@ -942,6 +984,12 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recRemoteEnableGuide: '클라우드 모델이 꺼져 있습니다. 계정 → 원격 서비스에서 활성화하면 더 정확하고 많은 언어를 사용할 수 있습니다.',
     recRemoteNoStreaming: '사용 가능한 스트리밍 클라우드 모델이 없습니다',
     recRemoteNoBatch: '사용 가능한 배치 클라우드 모델이 없습니다',
+    recJumpLatest: "최신으로 이동",
+    recNewLines: "새 내용 {n}개",
+    recListening: "음성 대기 중",
+    recSpeakerTag: "화자 구분",
+    recSpeakerHelp: "화자 구분 모델이 발언자를 자동으로 구분합니다. 결과에서 화자 이름을 눌러 바꾸세요.",
+    recCloudCost: "오디오가 서버로 전송되며 사용량에 따라 크레딧이 차감됩니다.",
     recOfflineHint: '오프라인 재인식은 배치 모델만 사용합니다: 전체 파일 인식이 더 정확합니다.',
     recTestModelLabel: '테스트 모델',
     recTestStart: '테스트 시작',
@@ -957,6 +1005,8 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrReconnectingLong: ASR_WARN_KO.reconnectingLong,
     recAsrUpstreamStalled: ASR_WARN_KO.upstreamStalled,
     recAsrWarningText: (code, fallback) => asrWarningText(code, fallback, ASR_WARN_KO),
+    recCollapse: "녹음 도구 모음 접기",
+    recExpand: "녹음 도구 모음 펼치기",
     recAsrSwitchLabel: '음성 인식 모델',
     recAsrSwitching: '전환 중…',
     recAsrSwitched: '인식 모델을 전환했습니다',
@@ -1013,6 +1063,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recBadgeBatch: 'バッチ',
     recStreamingHint: 'ストリーミング：話しながら逐字表示、バッチ：一文話し終わってから表示',
     recLangSupport: '対応言語',
+    recRemoteUnknown: "リモートモデル名を取得できません",
     recRemoteModel: 'リモートモデル',
     recRemoteModelDesc: 'リモートゲートウェイの高精度音声認識',
     recRemoteModelSelect: 'リモートモデルを選択',
@@ -1029,7 +1080,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recNoDevice: '未検出',
     recAudioDevices: 'オーディオデバイス',
     recOpenSoundTitle: 'Windows のサウンド設定（オーディオデバイスページ）を開きます',
-    recSourceHint: 'システム再生音とマイク入力を同時に録音します',
+    recSourceHint: '録音前に認識モデル、システム音声、マイクを選択できます。',
     recNoModelTitle: '音声認識モデルがインストールされていません',
     recNoModelPre: 'まず',
     recNoModelLink: '設定ページ',
@@ -1038,7 +1089,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recMicShort: 'Mic',
     recSysShort: 'Sys',
     recMicLevelTitle: 'マイクレベル（話すと変動します。常に空の場合は音声が届いていません）',
-    recMicMutedHint: 'マイクは既定でミュートされており、システム音声のみ録音します。発言や対面会議の録音はクリックで解除してください',
+    recMicMutedHint: 'システム音声のみ録音中です。クリックでマイクをオンにします。',
     recMicMutedHintDismiss: '非表示',
     recSysLevelTitle: 'システム音声レベル（音の再生中に変動します）',
     recSetupTitle: '録音開始前の確認',
@@ -1085,6 +1136,7 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recDeviceDisconnected: 'オーディオデバイスが切断されました',
     recWaitingForDevice: 'デバイスの復旧を待っています。録音は中断されません',
     recStartFailed: '録音の開始に失敗しました',
+    recUpdateInProgress: '更新をダウンロードまたはインストール中です。完了してから新しい録音を開始してください。',
     recStopFailed: '録音の停止に失敗しました',
     recActionFailed: '操作に失敗しました',
     recRecognizing: '音声認識中…',
@@ -1117,6 +1169,12 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recRemoteEnableGuide: 'クラウドモデルが無効です。「アカウント → リモートサービス」で有効にすると、より高精度で多くの言語が使えます。',
     recRemoteNoStreaming: '利用可能なストリーミングクラウドモデルがありません',
     recRemoteNoBatch: '利用可能なバッチクラウドモデルがありません',
+    recJumpLatest: "最新に戻る",
+    recNewLines: "新着 {n} 件",
+    recListening: "発話を待っています",
+    recSpeakerTag: "話者分離",
+    recSpeakerHelp: "話者分離に対応したモデルは発言者を自動で区別します。結果の話者名をクリックして変更できます。",
+    recCloudCost: "音声はサーバーに送信され、使用量に応じてクレジットを消費します。",
     recOfflineHint: 'オフライン再認識はバッチモデルのみ使用します：ファイル全体の認識がより正確です。',
     recTestModelLabel: 'テストモデル',
     recTestStart: 'テスト開始',
@@ -1132,6 +1190,8 @@ export const RECORDER_MESSAGES: Record<Language, RecorderMessages> = {
     recAsrReconnectingLong: ASR_WARN_JA.reconnectingLong,
     recAsrUpstreamStalled: ASR_WARN_JA.upstreamStalled,
     recAsrWarningText: (code, fallback) => asrWarningText(code, fallback, ASR_WARN_JA),
+    recCollapse: "録音ツールバーを折りたたむ",
+    recExpand: "録音ツールバーを展開",
     recAsrSwitchLabel: '音声認識モデル',
     recAsrSwitching: '切り替え中…',
     recAsrSwitched: '認識モデルを切り替えました',

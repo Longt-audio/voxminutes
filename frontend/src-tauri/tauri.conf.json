@@ -1,7 +1,7 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "VoxMinutes",
-    "version": "0.2.2",
+    "version": "0.2.3",
     "identifier": "com.voxminutes.app",
     "build": {
         "frontendDist": "../out",
@@ -191,6 +191,8 @@
                 "silent": true
             },
             "nsis": {
+                "installerIcon": "icons/app_icon.ico",
+                "uninstallerIcon": "icons/app_icon.ico",
                 "installMode": "currentUser",
                 "languages": [
                     "English",

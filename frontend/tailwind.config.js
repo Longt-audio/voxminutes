@@ -8,6 +8,11 @@ module.exports = {
   ],
   theme: {
   	extend: {
+      fontSize: {
+        sm: ['0.8125rem', '1.25rem'],
+        base: ['0.875rem', '1.375rem'],
+        lg: ['1rem', '1.5rem'],
+      },
   		fontFamily: {
   			sans: [
   				'-apple-system',

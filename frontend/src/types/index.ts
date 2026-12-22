@@ -116,11 +116,19 @@ export interface ImportModelResult {
 // ── 历史记录（recordings） ────────────────────────────────────────────────────
 
 export interface RecordingListItem {
+  status?: string | null
   id: string
   title: string
   created_at: string
   updated_at: string
   folder_path?: string | null
+  /** 是否已有离线转写结果（source='offline_asr'） */
+  has_offline?: boolean
+  /** P1-4: 'complete' | 'partial' | 'partial_preserved' | null (legacy baseline). */
+  offline_result_status?: 'complete' | 'partial' | 'partial_preserved' | string | null
+  has_preserved_complete_draft?: boolean
+  /** P1-4: DB owner job id for the current official offline result. */
+  offline_result_job_id?: string | null
 }
 
 export interface RecordingSegment {
@@ -147,6 +155,15 @@ export interface RecordingDetails {
   language?: string | null
   status?: string | null
   segments: RecordingSegment[]
+  /** P1-4 additive offline-result metadata (partial result is not a full completion). */
+  offline_result_status?: 'complete' | 'partial' | 'partial_preserved' | string | null
+  /** Structured missing intervals; defaults to [] from the backend. */
+  offline_missing_ranges?: RetranscriptionMissingRange[] | null
+  offline_partial_path?: string | null
+  /** P1-4: DB owner job id for the current official offline result. */
+  offline_result_job_id?: string | null
+  /** True when the previous complete offline transcript was kept beside the partial result. */
+  has_preserved_complete_draft?: boolean
 }
 
 export interface PaginatedSegmentsResponse {
@@ -168,6 +185,17 @@ export interface MergedRecordingResult {
   asr_engine?: string | null
   language?: string | null
   status?: string | null
+  /**
+   * P1-2: the merged recording is committed and usable, but archiving some or
+   * all source projects failed or was skipped. The sources remain in place for
+   * recovery. Backend currently returns a plain string; structured fields may
+   * be added later.
+   */
+  source_archive_warning?: string | null
+  /** P1-2 structured failed-source details (omitted on normal success). */
+  source_archive_failed_ids?: string[]
+  source_archive_failed_titles?: string[]
+  source_archive_failed?: Array<{ id: string; title: string; folder_path?: string | null }>
 }
 
 export interface SearchTranscriptResult {
@@ -240,6 +268,30 @@ export interface RetranscriptionError {
   error: string
 }
 
+/** P0-2: audio ranges that were not transcribed in a partial result. */
+export interface RetranscriptionMissingRange {
+  start_ms: number
+  end_ms: number
+}
+
+/**
+ * `retranscription-partial-complete` payload (P0-2). A terminal partial
+ * result: some audio failed, but usable segments were kept and must not be
+ * treated as a normal completion.
+ */
+export interface RetranscriptionPartialComplete {
+  meeting_id: string
+  segments_count: number
+  duration_seconds: number
+  language?: string
+  elapsed_seconds?: number
+  warnings?: string[]
+  partial: true
+  failed_chunks?: number[] | number | null
+  missing_ranges?: RetranscriptionMissingRange[] | null
+  partial_result_path?: string | null
+}
+
 /** retranscription-partial 事件 payload：单个音频块的增量识别结果 */
 export interface RetranscriptionPartial {
   meeting_id: string
@@ -248,6 +300,98 @@ export interface RetranscriptionPartial {
   text: string
   start_ms: number
   end_ms: number
+}
+
+/** 持久化转写队列任务（Issue #12） */
+export interface RetranscriptionQueueJob {
+  id: string
+  recording_id: string
+  folder_path: string
+  language?: string | null
+  model?: string | null
+  provider?: string | null
+  estimated_rtf?: number | null
+  source: 'manual' | 'selected' | 'bulk' | string
+  status:
+    | 'pending'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'cancelled'
+    | 'awaiting_confirmation'
+    | 'partial'
+    | string
+  error?: string | null
+  /**
+   * 录音开始导致的临时暂停，或恢复被安全拦下时的机器码原因；用户取消不会设置此字段。
+   * 机器码：legacy_unknown_billing / account_mismatch / audio_mismatch /
+   * model_mismatch / language_mismatch / slicing_version_mismatch /
+   * checkpoint_corrupt / checkpoint_missing / checkpoint_version_mismatch / checkpoint_stale /
+   * service_mismatch / result_expired。
+   */
+  pause_reason?:
+    | 'recording'
+    | 'legacy_unknown_billing'
+    | 'account_mismatch'
+    | 'audio_mismatch'
+    | 'model_mismatch'
+    | 'language_mismatch'
+    | 'slicing_version_mismatch'
+    | 'checkpoint_corrupt'
+    | 'checkpoint_missing'
+    | 'checkpoint_version_mismatch'
+    | 'checkpoint_stale'
+    | 'service_mismatch'
+    | 'result_expired'
+    | 'idempotency_result_expired'
+    | string
+    | null
+  /** P0-2 additive resume metadata (stable identifiers persisted by the backend). */
+  resume_version?: string | number | null
+  resume_epoch?: string | number | null
+  cancel_requested?: boolean
+  failed_chunks?: number[] | number | null
+  missing_ranges?: RetranscriptionMissingRange[] | null
+  partial_result_path?: string | null
+  result_status?: 'complete' | 'partial' | 'recoverable' | string | null
+  /** Mixed-expiry confirmation scope for a paused `result_expired` job. */
+  redo_scope?: 'completed_shards' | 'whole_job' | string | null
+  /** Stable id of this task's produced result (distinguishes same-job retries). */
+  result_id?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface RetranscriptionQueueUpdate {
+  jobs: RetranscriptionQueueJob[]
+  paused_for_recording?: boolean
+}
+
+/** Result of abandon_retranscription_recovery (removes only this job's local recovery data). */
+export interface AbandonRecoveryResult {
+  job_id: string
+  recording_id: string
+  status: 'abandoned' | string
+  affected_sidecar_path?: string | null
+  affected_checkpoint_path?: string | null
+  removed_sidecar?: boolean
+  removed_checkpoint?: boolean
+  protected_official_outputs?: boolean
+  other_jobs_untouched?: boolean
+}
+
+export interface RetranscriptionEnqueueResult {
+  enqueued: number
+  skipped: number
+  job_ids: string[]
+}
+
+export interface RetranscriptionBatchPreview {
+  /** 数据库中无 offline_asr 的候选数 */
+  candidates: number
+  /** 当前音频有效且未在 pending/running 中的可入队数 */
+  enqueueable: number
+  skipped: number
 }
 
 // ── 远程 ASR（预留接口，MVP 不实现） ──────────────────────────────────────────
@@ -262,6 +406,18 @@ export interface RemoteAsrConfig {
   license: string
   model: string
   configured: boolean
+}
+
+// ── 远程授权码凭据存储状态（P0-1） ────────────────────────────────────────────
+
+export type RemoteLicenseStorageState = 'ok' | 'conflict' | 'read_failed' | 'save_failed' | 'unavailable'
+
+/** Non-secret status returned by `remote_license_storage_status`. */
+export interface RemoteLicenseStorageStatus {
+  state: RemoteLicenseStorageState
+  conflict: boolean
+  code: string | null
+  active: boolean
 }
 
 // ── 翻译 ──────────────────────────────────────────────────────────────────────

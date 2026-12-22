@@ -35,14 +35,7 @@ pub async fn tts_synthesize(
 ) -> Result<TtsSynthesisResult, String> {
     // 远程服务总开关（2026-10-17）：TTS 全部走网关，开关关闭时必须硬拒绝，
     // 否则「播放译文 / 语音合成页」仍会静默消耗积分。
-    crate::audio::transcription::ensure_remote_enabled()?;
-    let base = crate::audio::transcription::remote_api_base()
-        .ok_or_else(|| "远程服务未配置（缺少服务器地址）".to_string())?;
-    let license = crate::audio::transcription::get_remote_license();
-    if license.is_empty() {
-        return Err("远程服务未配置（缺少授权码）".to_string());
-    }
-
+    let config = crate::audio::transcription::engine::enabled_request_config()?;
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("TTS 文本为空".to_string());
@@ -52,13 +45,13 @@ pub async fn tts_synthesize(
     // 都没有时交给网关走默认上游。
     let chosen = model
         .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| crate::audio::transcription::get_remote_tts_model());
+        .unwrap_or_else(|| config.tts_model.clone());
 
     // 日志：tts_synthesize 以前**一行日志都没有**，TTS 出问题在 App 日志里完全不可见
     // （2026-09-22 排查「所有 TTS 都没声音」时，只能靠网关 usage_log 反推）。
-    // 只记长度与前 20 字，不整段落盘。
+    // 只记模型/音色/长度等元数据，不记录正文（日志可能随反馈上传）。
     log::info!(
-        "🔊 TTS 合成请求: model={} voice={} lang={} 文本 {} 字: {}",
+        "🔊 TTS 合成请求: model={} voice={} lang={} 文本 {} 字（{} 行）",
         if chosen.is_empty() {
             "(网关默认)"
         } else {
@@ -71,7 +64,7 @@ pub async fn tts_synthesize(
             .unwrap_or("(默认音色)"),
         language.as_deref().map(str::trim).filter(|l| !l.is_empty()).unwrap_or("(未指定)"),
         text.chars().count(),
-        text.chars().take(20).collect::<String>()
+        text.lines().count()
     );
 
     let mut body = serde_json::json!({ "input": text });
@@ -102,15 +95,7 @@ pub async fn tts_synthesize(
 
     let started = std::time::Instant::now();
     let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{}/audio/speech", base))
-        .bearer_auth(&license)
-        // 任务会话 + 请求 id（2026-09-22）：会话用于把「朗读这段纪要」的多段合成归成一个任务；
-        // 请求 id 用于网关去重 —— TTS 按字符计费且单笔金额明显，超时重发重复扣费最容易被发现。
-        .header("x-vox-session", crate::task_session::current_session())
-        .header("x-vox-request-id", crate::task_session::new_request_id())
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(120))
+    let resp = gateway_speech_request(&client, &config, &body)
         .send()
         .await
         .map_err(|e| {
@@ -153,6 +138,22 @@ pub async fn tts_synthesize(
         audio_base64: BASE64.encode(&bytes),
         content_type,
     })
+}
+
+pub(crate) fn gateway_speech_request(
+    client: &reqwest::Client,
+    config: &crate::audio::transcription::RemoteRequestConfigSnapshot,
+    body: &serde_json::Value,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{}/audio/speech", config.api_base))
+        .bearer_auth(&config.license)
+        // 任务会话 + 请求 id（2026-09-22）：会话用于把「朗读这段纪要」的多段合成归成一个任务；
+        // 请求 id 用于网关去重 —— TTS 按字符计费且单笔金额明显，超时重发重复扣费最容易被发现。
+        .header("x-vox-session", crate::task_session::current_session())
+        .header("x-vox-request-id", crate::task_session::new_request_id())
+        .json(body)
+        .timeout(std::time::Duration::from_secs(120))
 }
 
 /// 保存 TTS 音频到用户选择的位置（弹出保存对话框）。

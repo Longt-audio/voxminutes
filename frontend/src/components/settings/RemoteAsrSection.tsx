@@ -20,6 +20,8 @@ import { useMessages } from '@/i18n/useMessages'
 import { remoteModelOptionLabel, modelUsageAllows } from '@/lib/remoteModelChoice'
 import { catalogByKind } from '@/stores/remoteCatalogStore'
 import { useRemoteModelChoiceStore } from '@/stores/remoteModelChoiceStore'
+import { dispatchRemoteConfigChanged } from '@/lib/remoteConfigSync'
+import { classifyRemoteLicenseError, remoteLicenseErrorMessageKey } from '@/lib/remoteLicenseStatus'
 
 /** 设置页 API tab：远程服务配置（服务器地址 + 授权码 + 总开关），ASR/翻译/TTS 三者共用 */
 export function RemoteAsrSection() {
@@ -99,9 +101,11 @@ export function RemoteAsrSection() {
     setSaving(true)
     try {
       await setRemoteConfig(url, license.trim())
+      dispatchRemoteConfigChanged({})
       toast.success(t.setEndpointSaved)
     } catch (e) {
-      toast.error(t.setSaveFailed.replace('{error}', String(e)))
+      toast.error(t[remoteLicenseErrorMessageKey(classifyRemoteLicenseError(e))])
+      dispatchRemoteConfigChanged({})
     } finally {
       setSaving(false)
     }

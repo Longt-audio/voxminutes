@@ -318,12 +318,12 @@ impl RemoteAsrStreamingProvider {
     /// 连网关 WebSocket，返回连接；endpoint 形如 http://host:port 或 https://。
     /// 与 `probe_streaming_channel()` 共用 `open_streaming_ws`，避免两条路径漂移。
     async fn connect(&self) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
-        let base = crate::audio::transcription::remote_api_base()
-            .ok_or_else(|| "远程服务未配置（缺少服务器地址）".to_string())?;
-        let license = crate::audio::transcription::get_remote_license();
-        if license.is_empty() {
-            return Err("远程服务未配置（缺少授权码）".to_string());
+        let config = super::engine::enabled_request_config()?;
+        if config.endpoint.trim_end_matches('/') != self.endpoint || config.model != self.model_name
+        {
+            return Err("remote_config_changed".to_string());
         }
+        let (base, license) = (config.api_base, config.license);
         // ⚠️ 必须有超时：半死链路上 connect_async 会一直挂在 OS TCP 超时（几十秒），
         // 看门狗此时并不在跑（读循环还没进去），用户看到的就是「一直在重连」。
         let ws = tokio::time::timeout(
@@ -504,7 +504,7 @@ impl RemoteAsrStreamingProvider {
         //   00:45 ？好的主持人…           ← 段首是「？」
         // 而 qwen / deepgram 的 final 本身是完整句子（标点在段尾），**不需要**这个处理，
         // 且用户明确反馈「其他 asr 状态还可以」——所以严格按模型名收窄，不动其他上游。
-        let cur_model = crate::audio::transcription::get_remote_asr_model();
+        let cur_model = &self.model_name;
         let doubao_stream = cur_model.contains("doubao");
         flow.set_upstream_final_punct_shifted(doubao_stream);
         if doubao_stream {
@@ -900,7 +900,13 @@ impl RemoteAsrStreamingProvider {
                                             "error" => {
                                                 let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
                                                 let m = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                                                warn!("远程流式 ASR 网关错误: code={} message={}", code, m);
+                                                // 网关 message 可回显上游/用户内容；日志只记 code 与长度，
+                                                // 完整 message 仍用于重试分类与前端用户提示。
+                                                warn!(
+                                                    "远程流式 ASR 网关错误: code={} message_chars={}",
+                                                    code,
+                                                    m.chars().count()
+                                                );
                                                 let _ = app.emit("transcription-warning", m.to_string());
                                                 // 终结判定收敛（2026-10-16，C1）：优先结构化 code，
                                                 // 无 code 回退旧文案匹配（客户端新版 + 网关旧版不劣化）。
@@ -933,7 +939,11 @@ impl RemoteAsrStreamingProvider {
                                                 // 带 code 的 JSON 由前端 useTranscriptionErrorToasts 解析。
                                                 let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
                                                 let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                                                warn!("远程流式 ASR 网关提示 code={} message={}", code, msg);
+                                                warn!(
+                                                    "远程流式 ASR 网关提示 code={} message_chars={}",
+                                                    code,
+                                                    msg.chars().count()
+                                                );
                                                 // 用户主动暂停时不推音频是预期行为，audio_stall 不应报成采集故障。
                                                 if code == "audio_stall"
                                                     && crate::audio::recording_commands::is_recording_paused().await
@@ -1231,16 +1241,10 @@ pub async fn probe_streaming_channel() -> Result<(), String> {
     const TIMEOUT: Duration = Duration::from_secs(10);
 
     // 必须先于缓存命中：关闭开关后，旧预检成功缓存不能放行新会话。
-    crate::audio::transcription::ensure_remote_enabled()?;
-    let base = crate::audio::transcription::remote_api_base()
-        .ok_or_else(|| "远程服务未配置（缺少服务器地址）".to_string())?;
-    let model = crate::audio::transcription::get_remote_asr_model();
+    let config = super::engine::enabled_request_config()?;
+    let (base, model, license) = (config.api_base, config.model, config.license);
     if model.is_empty() {
         return Err("未选择远程流式识别模型".to_string());
-    }
-    let license = crate::audio::transcription::get_remote_license();
-    if license.is_empty() {
-        return Err("远程服务未配置（缺少授权码）".to_string());
     }
     // 与 engine.rs 建 provider 时同一套语言语义：'auto'/空 → 不传 language
     let pref = crate::get_language_preference_internal().unwrap_or_else(|| "auto".to_string());
@@ -1250,7 +1254,10 @@ pub async fn probe_streaming_channel() -> Result<(), String> {
         pref
     };
 
-    let cache_key = format!("{}|{}|{}|{}", base, model, license, language);
+    let cache_key = format!(
+        "{}|{}|{}|{}",
+        base, model, config.account_fingerprint, language
+    );
     if let Ok(guard) = OK_CACHE.lock() {
         if let Some((key, at)) = guard.as_ref() {
             if key == &cache_key && at.elapsed() < CACHE_TTL {

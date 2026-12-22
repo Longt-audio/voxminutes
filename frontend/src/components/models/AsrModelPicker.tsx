@@ -15,7 +15,8 @@ import { cn } from '@/lib/utils'
 import { ModelSelectCard, type ModelCardBadge } from '@/components/models/ModelSelectCard'
 import { AsrLanguagePicker } from '@/components/models/AsrLanguagePicker'
 import { LOCAL_ASR_LANGUAGE_SUPPORT } from '@/lib/asrLanguages'
-import { Cloud, HardDrive } from 'lucide-react'
+import { supportsSpeakerLabels } from '@/lib/speakerLabels'
+import { Cloud, HardDrive, UsersRound } from 'lucide-react'
 import { toast } from 'sonner'
 import type { ModelInfo } from '@/types'
 
@@ -147,7 +148,7 @@ interface AsrModelPickerProps {
   onLanguageChange?: (code: string) => void
   /** 是否在组件内渲染识别语言选择行（默认 true）。
    *  录音设置弹窗把语言选择放到了底部按钮行，传 false 关掉内嵌行；
-   *  历史页重识别弹窗保持默认（内嵌）。 */
+   *  历史页的单条和批量识别也将语言选择放在固定底栏。 */
   showLanguagePicker?: boolean
 }
 
@@ -227,7 +228,7 @@ export function AsrModelPicker({
             </span>
           )}
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <div className={cn('grid grid-cols-1 gap-2', localModels.length > 1 && 'sm:grid-cols-2')}>
           {localModels.map((m) => {
             const available = m.status !== 'Missing'
             const isX = m.name.startsWith('x-asr-')
@@ -236,10 +237,10 @@ export function AsrModelPicker({
                 key={m.name}
                 title={localAsrModelLabel(m.name, t) + t.mdLocalSuffix}
                 description={
-                  (isX ? t.recXAsrDesc : t.recSenseVoiceDesc) +
-                  (available ? '' : ` · ${t.recNotDownloaded}`)
+                  (isX ? t.recXAsrDesc : scene === 'offline' ? '' : t.recSenseVoiceDesc) +
+                  (available ? '' : scene === 'offline' ? t.recNotDownloaded : ` · ${t.recNotDownloaded}`)
                 }
-                badges={
+                badges={scene === 'offline' ? [] :
                   isX
                     ? [
                         { text: t.recRecommended.trim(), tone: 'recommended' },
@@ -261,18 +262,25 @@ export function AsrModelPicker({
         </div>
       </div>
 
-      {/* ── 远程模型区（中性底色分区 + 推荐引导；选中态高亮在卡片上） ── */}
-      <div className="space-y-1.5 rounded-lg border border-border/60 bg-muted/30 p-2.5">
+      {/* ── 远程模型区（标题分区 + 推荐引导；选中态高亮在卡片上） ── */}
+      <div className="space-y-1.5 pt-2">
         <GroupHeader
           icon={<Cloud className="h-4 w-4" />}
           title={t.recAsrGroupRemote}
           badge={t.recBadgeRemote}
         />
-        {/* 远程模型的好处（引导用户使用远程） */}
-        <p className="text-[11px] leading-relaxed text-muted-foreground">{t.recRemoteBenefits}</p>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {scene === 'offline' ? t.recCloudCost : t.recRemoteBenefits}
+        </p>
+        {scene === 'offline' && remoteEnabled && remoteAsr.models.some(supportsSpeakerLabels) && (
+          <div className="flex gap-2 rounded-lg bg-accent px-3 py-2 text-xs leading-5 text-accent-foreground">
+            <UsersRound className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
+            <p>{t.recSpeakerHelp}</p>
+          </div>
+        )}
 
         {!remoteEnabled ? (
-          <p className="rounded-md border border-dashed border-border px-3 py-2 text-[11px] text-muted-foreground">
+          <p className="py-2 text-[11px] text-muted-foreground">
             {t.recRemoteEnableGuide}
           </p>
         ) : remoteAsr.models.length === 0 ? (
@@ -300,6 +308,7 @@ export function AsrModelPicker({
                   title={remoteModelDisplayName(m)}
                   badges={badges}
                   tags={m.tags}
+                  speakerLabel={scene === 'offline' && supportsSpeakerLabels(m) ? t.recSpeakerTag : undefined}
                   languages={m.languages ? t.recLangSupported.replace('{list}', pickLangSegment(m.languages, lang)) : undefined}
                   collapsibleLanguages
                   priceLabel={formatModelPrice(m, t)}
@@ -336,7 +345,7 @@ export function AsrModelPicker({
 
       {/* 离线场景的说明小字仍留底部（realtime 的流式说明已上移到「本地模型」标题行） */}
       {showHint && scene === 'offline' && (
-        <p className="text-[11px] text-muted-foreground/70">{t.recOfflineHint}</p>
+        <p className="text-xs text-muted-foreground">{t.recOfflineHint}</p>
       )}
     </div>
   )

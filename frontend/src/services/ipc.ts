@@ -25,7 +25,14 @@ import type {
   RetranscriptionResult,
   RetranscriptionError,
   RetranscriptionPartial,
+  RetranscriptionPartialComplete,
+  RetranscriptionQueueJob,
+  RetranscriptionQueueUpdate,
+  RetranscriptionEnqueueResult,
+  RetranscriptionBatchPreview,
+  AbandonRecoveryResult,
   RemoteAsrConfig,
+  RemoteLicenseStorageStatus,
   AudioLevelUpdate,
   TranslateUpdate,
   TranslateTextStreamEvent,
@@ -405,6 +412,11 @@ export async function setRemoteConfig(serverUrl: string, license: string, modelN
   return invoke('set_remote_config', { serverUrl, license, modelName: modelName ?? null })
 }
 
+/** P0-1: read credential storage health metadata (never returns secrets). */
+export async function getRemoteLicenseStorageStatus(): Promise<RemoteLicenseStorageStatus> {
+  return invoke<RemoteLicenseStorageStatus>('remote_license_storage_status')
+}
+
 /** 只更新远程服务器地址（空串 = 恢复内置默认 https://api.voxmin.top），不动授权码/模型选择。 */
 export async function setRemoteEndpoint(endpoint: string): Promise<void> {
   return invoke('set_remote_endpoint', { endpoint })
@@ -462,6 +474,7 @@ export interface RemoteModelItem {
    *  用于在 ASR 模型旁渲染「识别语言」下拉框；客户端只发规范码，
    *  到各上游实际代码（豆包 zh-CN / Deepgram 粤语 zh-HK 等）的转换在网关完成。 */
   language_codes?: string[]
+  speaker_labels?: boolean
   /** 推荐模型（排序置顶 + 推荐标记） */
   recommended?: boolean
   price?: number
@@ -634,7 +647,7 @@ export async function startRetranscription(
   provider?: string | null,
   /** 识别语言（规范码）。'auto'/空 = 交给上游自动检测。 */
   language?: string | null
-): Promise<{ meeting_id: string; message: string }> {
+): Promise<{ meeting_id: string; message: string; job_id?: string | null }> {
   return invoke('start_retranscription_command', {
     meetingId,
     meetingFolderPath,
@@ -647,8 +660,8 @@ export async function startRetranscription(
   })
 }
 
-export async function cancelRetranscription(): Promise<void> {
-  return invoke('cancel_retranscription_command')
+export async function cancelRetranscription(recordingId?: string): Promise<void> {
+  return invoke('cancel_retranscription_command', { recordingId: recordingId ?? null })
 }
 
 /** 翻译链路告警（如「模型返回空译文」）——后端 60s 节流后下发，前端 toast 提示。 */
@@ -673,8 +686,120 @@ export function onRetranscriptionCancelled(callback: (e: { meeting_id: string })
   return listen<{ meeting_id: string }>('retranscription-cancelled', (e) => callback(e.payload))
 }
 
+/** cancel_all 的 pending 任务聚合事件：一次批量取消只触发一次 UI 提示。 */
+export function onRetranscriptionQueueCancelled(callback: (e: { meeting_ids: string[] }) => void): Promise<UnlistenFn> {
+  return listen<{ meeting_ids: string[] }>('retranscription-queue-cancelled', (e) => callback(e.payload))
+}
+
+/** 每次实际启动/恢复队列任务；用于清空同一录音上一次尝试的进度与 partial。 */
+export function onRetranscriptionAttemptStarted(callback: (e: { meeting_id: string }) => void): Promise<UnlistenFn> {
+  return listen<{ meeting_id: string }>('retranscription-attempt-started', (e) => callback(e.payload))
+}
+
+/** 录音开始导致当前任务临时暂停；不是用户取消。 */
+export function onRetranscriptionRecordingPaused(callback: (e: { meeting_id: string }) => void): Promise<UnlistenFn> {
+  return listen<{ meeting_id: string }>('retranscription-recording-paused', (e) => callback(e.payload))
+}
+
+// ── 转写队列（Issue #12：队列/批量） ────────────────────────────────────────
+
+export async function getRetranscriptionQueue(): Promise<RetranscriptionQueueJob[]> {
+  return invoke<RetranscriptionQueueJob[]>('get_retranscription_queue')
+}
+
+export function onRetranscriptionQueueUpdated(
+  callback: (update: RetranscriptionQueueUpdate) => void
+): Promise<UnlistenFn> {
+  return listen<RetranscriptionQueueUpdate>('retranscription-queue-updated', (e) => callback(e.payload))
+}
+
+export async function previewUntranscribedRecordings(): Promise<RetranscriptionBatchPreview> {
+  return invoke<RetranscriptionBatchPreview>('preview_untranscribed_recordings')
+}
+
+/** 按选中 ID 入队。音频目录完全由后端数据库解析，前端不传路径。 */
+export async function enqueueSelectedRetranscriptions(
+  recordingIds: string[],
+  model?: string | null,
+  provider?: string | null,
+  language?: string | null
+): Promise<RetranscriptionEnqueueResult> {
+  return invoke<RetranscriptionEnqueueResult>('enqueue_selected_retranscriptions', {
+    recordingIds,
+    model: model ?? null,
+    provider: provider ?? null,
+    language: language && language !== '' ? language : 'auto',
+    estimatedRtf: null,
+  })
+}
+
+export async function enqueueUntranscribedRecordings(
+  model?: string | null,
+  provider?: string | null,
+  language?: string | null
+): Promise<number> {
+  return invoke<number>('enqueue_untranscribed_recordings', {
+    model: model ?? null,
+    provider: provider ?? null,
+    language: language && language !== '' ? language : 'auto',
+    estimatedRtf: null,
+  })
+}
+
+export async function cancelRetranscriptionJob(jobId: string): Promise<void> {
+  return invoke('cancel_retranscription_job', { jobId })
+}
+
+export async function cancelAllRetranscriptions(): Promise<void> {
+  return invoke('cancel_all_retranscriptions')
+}
+
+/**
+ * P0-2: explicitly continue an `awaiting_confirmation` job. Passing
+ * `allowDuplicateCharge: true` is only valid from a direct user click — never
+ * call this automatically after a resume/reload.
+ */
+export async function confirmRetranscriptionJob(
+  jobId: string,
+  options?: { allowWholeJobRedo?: boolean }
+): Promise<void> {
+  return invoke('confirm_retranscription_job', {
+    jobId,
+    allowDuplicateCharge: true,
+    ...(options?.allowWholeJobRedo === true ? { allowWholeJobRedo: true } : {}),
+  })
+}
+
+/** P0-2: retry only the failed chunks of a `partial` job (no new charge for completed chunks). */
+export async function retryFailedRetranscriptionJob(jobId: string): Promise<void> {
+  return invoke('retry_failed_retranscription_job', { jobId })
+}
+
+/**
+ * P1-4 follow-up: finish saving a `partial` job's already-produced output
+ * locally. This must never call a cloud model or charge again.
+ */
+export async function recoverRetranscriptionOutputsLocally(jobId: string): Promise<void> {
+  return invoke('recover_retranscription_outputs_locally', { jobId })
+}
+
+/**
+ * Permanently abandon THIS job's unconsumed local recovery sidecar/checkpoint.
+ * Backend is single-job only and leaves official outputs plus other jobs intact.
+ */
+export async function abandonRecoveryJob(jobId: string): Promise<AbandonRecoveryResult> {
+  return invoke<AbandonRecoveryResult>('abandon_retranscription_recovery', { jobId })
+}
+
 export function onRetranscriptionPartial(callback: (p: RetranscriptionPartial) => void): Promise<UnlistenFn> {
   return listen<RetranscriptionPartial>('retranscription-partial', (e) => callback(e.payload))
+}
+
+/** P0-2 terminal partial result: usable text was kept but some audio failed. */
+export function onRetranscriptionPartialComplete(
+  callback: (r: RetranscriptionPartialComplete) => void
+): Promise<UnlistenFn> {
+  return listen<RetranscriptionPartialComplete>('retranscription-partial-complete', (e) => callback(e.payload))
 }
 
 // ── 音频测试（模型验证） ──────────────────────────────────────────────────────
@@ -802,7 +927,13 @@ export function onOrphanRecordingsRecovered(
   return listen<OrphanRecoveredPayload>('orphan-recordings-recovered', (e) => callback(e.payload))
 }
 
+export function onRecordingHistoryReady(callback: (id: string) => void): Promise<UnlistenFn> {
+  return listen<{ recording_id: string }>('recording-history-ready', ({ payload }) => callback(payload.recording_id))
+}
+
 export interface RecordingStoppedPayload {
+  recording_id?: string | null
+  committed_id?: string | null
   message: string
   folder_path?: string
   meeting_name?: string

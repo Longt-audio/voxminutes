@@ -2,6 +2,16 @@ import type { Language } from '../languages'
 
 /** 设置页文案：tab、模型下载、音频、导出、远程 ASR、Advanced 占位。 */
 export interface SettingsMessages {
+  setTabAppearance: string
+  setThemePreview: string
+  setThemeColor: string
+  setGarnet: string
+  setCoral: string
+  setBlue: string
+  setTeal: string
+  setIris: string
+  setThemeHint: string
+  setThemeTemporary: string
   setPageSubtitle: string
   setTabModels: string
   setTabAudioExport: string
@@ -35,6 +45,10 @@ export interface SettingsMessages {
   setUpdDownloading: string
   /** 自动更新：正在安装并会重启 */
   setUpdInstalling: string
+  /** 自动更新：录音/保存/恢复/付费任务占用时被安全阻止 */
+  setUpdBlocked: string
+  /** 自动更新：会话所有者失效/过期，安全中止 */
+  setUpdOwnerLost: string
   /** 自动更新：失败（{error} 会被替换） */
   setUpdFailed: string
   /** 自动更新：失败后的兜底提示（引导手动下载或去官网） */
@@ -178,6 +192,16 @@ export interface SettingsMessages {
 
 export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
   en: {
+    setTabAppearance: "Appearance",
+    setThemePreview: "Color preview",
+    setThemeColor: "Theme color",
+    setGarnet: "Garnet (default)",
+    setCoral: "Classic red",
+    setBlue: "Cobalt",
+    setTeal: "Jade",
+    setIris: "Iris",
+    setThemeHint: "Applies immediately to the main window and floating recorder. The desktop icon stays the same.",
+    setThemeTemporary: "Could not save the color. Applied to this window for now.",
     setPageSubtitle: "Model, audio and export preferences",
     setTabModels: "Local models",
     setTabAudioExport: "Audio & export",
@@ -191,7 +215,7 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAboutVersion: "Current version",
     setAboutChangelogTitle: "What's new in this version",
     setAboutChangelog:
-      "• Fixed repeated remote ASR reconnects after long pauses; resume and stop are safer\n• Recording saves are now WAV-first, with more reliable stop/window-close saving and recoverable files on failure\n• History recordings now support playback, speed control, seeking, and transcript timeline sync\n• More reliable subtitle always-on-top; separate model choices for live and manual translation; current recognition language shown while recording\n• Clearer, persistent remote-service switch; added device-migration and license recovery guidance in Account\n• Fixed Doubao streaming segmentation and final-text merging; more reliable silence diagnostics, TTS routing, and feedback log upload",
+      "• Fixed MP4 saves failing with 44-byte files; pinned verified FFmpeg with startup self-test/fallback\n• transcripts.json now stores real audio start/end/duration and recording-relative display_time\n• Fixed unclickable toast close button\n• Deleting a recording now moves its folder to Recordings/.archive before removing the database row\n• Added a persistent transcription queue: multi-select recordings and add them to the queue, batch offline transcription with model/language confirmation, and pause/resume while recording\n• Windows now stores the remote authorization code in the native Credential Manager instead of falling back to a plaintext file on every launch\n• FFmpeg children are now tied to a kill-on-close job object; startup recovery is cancellable/bounded on exit\n• Added a known-issue note for Windows 11 DWM/MPO taskbar/cursor freezes (reversible system-level workaround; app never changes system settings automatically)",
     setAboutCheckUpdate: "Check for updates",
     setAboutLegal: "Legal",
     setAboutChecking: "Checking…",
@@ -203,6 +227,8 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setUpdNow: "Update now",
     setUpdDownloading: "Downloading {percent}%",
     setUpdInstalling: "Installing — the app will restart automatically…",
+    setUpdBlocked: "Can't update yet. Finish recording, saving, recovery, or a paid transcription task first. Checking for updates does not interrupt your work.",
+    setUpdOwnerLost: "The update session expired or belongs to another window. Download/install was cancelled for safety — check for updates and try again.",
     setUpdFailed: "Update failed: {error}",
     setUpdManualHint: "You can install manually with “Download latest” instead.",
     setAboutWebsite: "Visit website",
@@ -334,6 +360,16 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAdvHelpDesc: "Built-in guides and FAQ",
   },
   zh: {
+    setTabAppearance: "外观",
+    setThemePreview: "配色预览",
+    setThemeColor: "主题色",
+    setGarnet: "石榴红（默认）",
+    setCoral: "经典红",
+    setBlue: "钴蓝",
+    setTeal: "松石绿",
+    setIris: "鸢尾紫",
+    setThemeHint: "选择后立即应用到主窗口和悬浮球，桌面图标保持不变。",
+    setThemeTemporary: "颜色暂时只在当前窗口生效，无法保存到本机。",
     setPageSubtitle: "模型、音频与导出偏好",
     setTabModels: "本地模型",
     setTabAudioExport: "音频与导出",
@@ -347,7 +383,7 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAboutVersion: "当前版本",
     setAboutChangelogTitle: "本版本新增功能",
     setAboutChangelog:
-      "• 修复长时间暂停后远程识别反复重连，恢复与停止更安全\n• 录音保存改为 WAV 优先，停止/关窗保存更可靠；失败时保留可恢复材料\n• 历史录音支持播放、倍速、拖动和段落时间轴联动\n• 字幕置顶更稳定；实时翻译与普通翻译独立选模型；录音界面显示当前识别语言设置\n• 远程服务开关更醒目并持久化；用户中心新增换机与授权码说明\n• 修复豆包流式断句与 final 文本合并；静音录音诊断、TTS 路由和反馈日志上传更可靠",
+      "• 修复 MP4 保存失败、只生成 44 字节文件的问题；固定已验证 FFmpeg，并在启动时自检/异常回退\n• transcripts.json 写入真实音频 start/end/duration，display_time 改为录音内相对时间\n• 修复通知 toast 左上角关闭按钮点不掉\n• 删除录音时先把目录移动到 Recordings/.archive，再删除数据库记录\n• 新增持久化转写队列：支持多选录音加入队列、批量离线转写（确认数量/模型/语言），以及录音期间暂停/恢复\n• Windows 远程授权码改用系统凭据管理器原生保存，不再每次启动回退到明文文件\n• FFmpeg 子进程接入 kill-on-close Job Object；启动恢复在退出时可取消/有界等待\n• 新增 Windows 11 DWM/MPO 任务栏/鼠标冻结的已知问题说明和可回滚系统 workaround（应用不会自动修改系统设置）",
     setAboutCheckUpdate: "检查更新",
     setAboutLegal: "法律条款",
     setAboutChecking: "检查中…",
@@ -359,6 +395,8 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setUpdNow: "立即更新",
     setUpdDownloading: "正在下载 {percent}%",
     setUpdInstalling: "正在安装，完成后会自动重启…",
+    setUpdBlocked: "暂时无法更新：请先完成录音、保存、异常恢复或付费转写任务。检查更新不会打断这些工作。",
+    setUpdOwnerLost: "更新会话已失效或属于其他窗口。为安全起见已取消下载/安装，请重新检查更新后再试。",
     setUpdFailed: "更新失败：{error}",
     setUpdManualHint: "可以改用「下载最新版」手动安装，或到官网下载。",
     setAboutWebsite: "访问官网",
@@ -490,6 +528,16 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAdvHelpDesc: "内置使用指南与常见问题",
   },
   'zh-Hant': {
+    setTabAppearance: "外觀",
+    setThemePreview: "配色預覽",
+    setThemeColor: "主題色",
+    setGarnet: "石榴紅（預設）",
+    setCoral: "經典紅",
+    setBlue: "鈷藍",
+    setTeal: "松石綠",
+    setIris: "鳶尾紫",
+    setThemeHint: "選取後立即套用至主視窗和懸浮球，桌面圖示維持不變。",
+    setThemeTemporary: "顏色暫時只在目前視窗生效，無法儲存到本機。",
     setPageSubtitle: "模型、音訊與匯出偏好",
     setTabModels: "本地模型",
     setTabAudioExport: "音訊與匯出",
@@ -503,7 +551,7 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAboutVersion: "當前版本",
     setAboutChangelogTitle: "本版本新增功能",
     setAboutChangelog:
-      "• 修正長時間暫停後遠端辨識反覆重新連線，恢復與停止更安全\n• 錄音儲存改為 WAV 優先，停止/關閉視窗儲存更可靠；失敗時保留可復原材料\n• 歷史錄音支援播放、倍速、拖曳和段落時間軸連動\n• 字幕置頂更穩定；即時翻譯與一般翻譯獨立選模型；錄音介面顯示目前辨識語言設定\n• 遠端服務開關更醒目並持久化；使用者中心新增換機與授權碼說明\n• 修正豆包串流斷句與 final 文字合併；靜音錄音診斷、TTS 路由和回饋日誌上傳更可靠",
+      "• 修正 MP4 儲存失敗、只產生 44 位元組檔案的問題；固定已驗證 FFmpeg，並在啟動時自檢/異常回退\n• transcripts.json 寫入真實音訊 start/end/duration，display_time 改為錄音內相對時間\n• 修正通知 toast 左上角關閉按鈕無法點擊\n• 刪除錄音時先把目錄移動到 Recordings/.archive，再刪除資料庫記錄\n• 新增持久化轉寫佇列：支援多選錄音加入佇列、批次離線轉寫（確認數量/模型/語言），以及錄音期間暫停/恢復\n• Windows 遠端授權碼改用系統憑證管理員原生儲存，不再每次啟動回退到明文檔案\n• FFmpeg 子程序接入 kill-on-close Job Object；啟動恢復在退出時可取消/有界等待\n• 新增 Windows 11 DWM/MPO 工作列/滑鼠凍結的已知問題說明和可回滾系統 workaround（應用不會自動修改系統設定）",
     setAboutCheckUpdate: "檢查更新",
     setAboutLegal: "法律條款",
     setAboutChecking: "檢查中…",
@@ -515,6 +563,8 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setUpdNow: "立即更新",
     setUpdDownloading: "正在下載 {percent}%",
     setUpdInstalling: "正在安裝，完成後會自動重啟…",
+    setUpdBlocked: "暫時無法更新：請先完成錄音、儲存、異常復原或付費轉寫任務。檢查更新不會打斷這些工作。",
+    setUpdOwnerLost: "更新工作階段已失效或屬於其他視窗。為安全起見已取消下載/安裝，請重新檢查更新後再試。",
     setUpdFailed: "更新失敗：{error}",
     setUpdManualHint: "可以改用「下載最新版」手動安裝，或到官網下載。",
     setAboutWebsite: "訪問官網",
@@ -646,6 +696,16 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAdvHelpDesc: "內建使用指南與常見問題",
   },
   ko: {
+    setTabAppearance: "모양",
+    setThemePreview: "색상 미리보기",
+    setThemeColor: "테마 색상",
+    setGarnet: "가넷 (기본값)",
+    setCoral: "클래식 레드",
+    setBlue: "코발트 블루",
+    setTeal: "청록",
+    setIris: "아이리스",
+    setThemeHint: "기본 창과 플로팅 버튼에 바로 적용됩니다. 바탕 화면 아이콘은 그대로 유지됩니다.",
+    setThemeTemporary: "색상을 저장할 수 없어 현재 창에만 적용했습니다.",
     setPageSubtitle: "모델, 오디오 및 내보내기 환경 설정",
     setTabModels: "로컬 모델",
     setTabAudioExport: "오디오 및 내보내기",
@@ -659,7 +719,7 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAboutVersion: "현재 버전",
     setAboutChangelogTitle: "이 버전의 새 기능",
     setAboutChangelog:
-      "• 장시간 일시정지 후 원격 인식이 반복 재연결되던 문제를 수정하고, 재개/중지 안정성을 개선했습니다\n• 녹음 저장을 WAV 우선 방식으로 변경해 중지/창 닫기 저장이 더 안정적이며, 실패 시 복구 가능한 파일을 보존합니다\n• 기록된 녹음의 재생, 배속, 탐색, 자막 타임라인 연동을 지원합니다\n• 자막 항상 위 표시가 더 안정적이고, 실시간/일반 번역 모델을 분리 선택할 수 있으며, 녹음 중 현재 인식 언어 설정을 표시합니다\n• 원격 서비스 스위치를 더 눈에 띄게 하고 상태를 유지하며, 계정에 기기 이전/라이선스 복구 안내를 추가했습니다\n• Doubao 스트리밍 문장 분할과 final 텍스트 병합을 수정했고, 무음 진단/TTS 라우팅/피드백 로그 업로드 안정성을 개선했습니다",
+      "• MP4 저장이 실패하고 44바이트 파일만 생성되던 문제를 수정했습니다. 검증된 FFmpeg를 고정하고 시작 시 자체 점검/실패 시 대체합니다\n• transcripts.json에 실제 오디오 start/end/duration을 기록하고 display_time을 녹음 기준 상대 시간으로 변경했습니다\n• 하단 toast의 닫기 버튼이 클릭되지 않던 문제를 수정했습니다\n• 녹음 삭제 시 폴더를 Recordings/.archive로 이동한 후 데이터베이스 행을 삭제합니다\n• 영구 전사 대기열 개선: 여러 녹음을 선택해 대기열에 추가, 모델/언어 확인 후 일괄 오프라인 전사, 녹음 중 일시정지/재개 지원\n• Windows 원격 인증 코드를 시스템 자격 증명 관리자에 기본 저장하여 매번 시작 시 평문 파일로 대체하지 않습니다\n• FFmpeg 자식 프로세스를 kill-on-close Job Object에 연결하고, 시작 복구 작업을 종료 시 취소/제한 대기합니다\n• Windows 11 DWM/MPO 작업 표시줄/마우스 커서 멈춤에 대한 알려진 문제와 되돌릴 수 있는 시스템 수준 workaround를 추가했습니다(앱이 시스템 설정을 자동 변경하지 않음)",
     setAboutCheckUpdate: "업데이트 확인",
     setAboutLegal: "법적 고지",
     setAboutChecking: "확인 중…",
@@ -671,6 +731,8 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setUpdNow: "지금 업데이트",
     setUpdDownloading: "다운로드 중 {percent}%",
     setUpdInstalling: "설치 중입니다. 완료되면 자동으로 다시 시작됩니다…",
+    setUpdBlocked: "지금은 업데이트할 수 없습니다. 녹음, 저장, 복구 또는 유료 받아쓰기 작업을 먼저 완료하세요. 업데이트 확인은 작업을 중단하지 않습니다.",
+    setUpdOwnerLost: "업데이트 세션이 만료되었거나 다른 창에 속해 있습니다. 안전을 위해 다운로드/설치를 취소했습니다. 업데이트를 다시 확인한 후 시도하세요.",
     setUpdFailed: "업데이트 실패: {error}",
     setUpdManualHint: "‘최신 버전 다운로드’로 직접 설치하거나 공식 사이트에서 받으세요.",
     setAboutWebsite: "웹사이트 방문",
@@ -802,6 +864,16 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAdvHelpDesc: "내장 사용 가이드와 FAQ",
   },
   ja: {
+    setTabAppearance: "外観",
+    setThemePreview: "カラーのプレビュー",
+    setThemeColor: "テーマカラー",
+    setGarnet: "ガーネット（標準）",
+    setCoral: "クラシックレッド",
+    setBlue: "コバルトブルー",
+    setTeal: "ジェイド",
+    setIris: "アイリス",
+    setThemeHint: "メインウィンドウとフローティングボタンにすぐ反映されます。デスクトップアイコンは変わりません。",
+    setThemeTemporary: "色を保存できないため、現在のウィンドウにのみ適用しました。",
     setPageSubtitle: "モデル・オーディオ・エクスポートの設定",
     setTabModels: "ローカルモデル",
     setTabAudioExport: "オーディオとエクスポート",
@@ -815,7 +887,7 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setAboutVersion: "現在のバージョン",
     setAboutChangelogTitle: "このバージョンの新機能",
     setAboutChangelog:
-      "• 長時間の一時停止後にリモート認識が繰り返し再接続される問題を修正し、再開・停止の安全性を改善しました\n• 録音保存を WAV 優先方式に変更し、停止/ウィンドウを閉じる際の保存をより確実にしました。失敗時は復旧可能なファイルを保持します\n• 過去の録音の再生、倍速、シーク、字幕タイムライン連動に対応しました\n• 字幕の常に最前面表示をより安定させ、リアルタイム翻訳と通常翻訳のモデルを分離し、録音中に現在の認識言語設定を表示します\n• リモートサービススイッチを見やすくし、状態を保持します。アカウントに機種変更/ライセンス復元の案内を追加しました\n• Doubao のストリーミング文分割と final テキスト結合を修正し、無音診断/TTS ルーティング/フィードバックログ送信の信頼性を改善しました",
+      "• MP4 保存が失敗し 44 バイトのファイルしか生成されない問題を修正しました。検証済み FFmpeg を固定し、起動時にセルフテスト/異常時フォールバックします\n• transcripts.json に実際の audio start/end/duration を書き込み、display_time を録音内の相対時間に変更しました\n• 下部 toast の閉じるボタンがクリックできない問題を修正しました\n• 録音削除時にフォルダを Recordings/.archive に移動してからデータベース行を削除します\n• 永続的な文字起こしキューを改善：複数録音の選択追加、モデル/言語を確認する一括オフライン文字起こし、録音中の一時停止/再開に対応\n• Windows のリモート認証コードをネイティブの資格情報マネージャーに保存し、起動のたびに平文ファイルへフォールバックしないようにしました\n• FFmpeg 子プロセスを kill-on-close Job Object に接続し、起動時復旧タスクを終了時にキャンセル/有界待機します\n• Windows 11 DWM/MPO によるタスクバー/マウスカーソルのフリーズについて、既知の問題とロールバック可能なシステムレベルの workaround を追加しました（アプリがシステム設定を自動変更することはありません）",
     setAboutCheckUpdate: "アップデートを確認",
     setAboutLegal: "法的情報",
     setAboutChecking: "確認中…",
@@ -827,6 +899,8 @@ export const SETTINGS_MESSAGES: Record<Language, SettingsMessages> = {
     setUpdNow: "今すぐ更新",
     setUpdDownloading: "ダウンロード中 {percent}%",
     setUpdInstalling: "インストール中です。完了後に自動で再起動します…",
+    setUpdBlocked: "今は更新できません。録音・保存・復旧・有料の文字起こし処理を先に完了してください。更新の確認は作業を中断しません。",
+    setUpdOwnerLost: "更新セッションが期限切れか別のウィンドウに属しています。安全のためダウンロード/インストールを中止しました。更新を再確認してからやり直してください。",
     setUpdFailed: "更新に失敗しました: {error}",
     setUpdManualHint: "「最新版をダウンロード」で手動インストールするか、公式サイトから入手してください。",
     setAboutWebsite: "公式サイトへ",

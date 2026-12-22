@@ -94,7 +94,13 @@ pub async fn quick_transcribe<R: Runtime>(
     if model_name.starts_with("x-asr-") {
         if let Some(xasr) = provider.as_any().downcast_ref::<XAsrProvider>() {
             let text = xasr.transcribe_file(&resolved_path).await?;
-            info!("X-ASR quick transcribe result: '{}'", text);
+            // 只记模型/长度，不记转写正文（日志可随反馈上传）。
+            info!(
+                "X-ASR quick transcribe result: model={} chars={} lines={}",
+                model_name,
+                text.chars().count(),
+                text.lines().count()
+            );
             return Ok(text);
         }
         return Err("X-ASR provider downcast failed".to_string());
@@ -103,7 +109,12 @@ pub async fn quick_transcribe<R: Runtime>(
     match provider.transcribe(samples, language).await {
         Ok(result) => {
             let text = result.text.trim().to_string();
-            info!("Quick transcribe result: '{}'", text);
+            info!(
+                "Quick transcribe result: model={} chars={} lines={}",
+                model_name,
+                text.chars().count(),
+                text.lines().count()
+            );
             Ok(text)
         }
         Err(e) => Err(format!("Transcription failed: {}", e)),
@@ -137,9 +148,11 @@ async fn get_or_init_provider(model_name: &str) -> Result<Arc<dyn TranscriptionP
 
 /// Get or initialize the remote ASR transcription provider.
 async fn get_or_init_remote_asr() -> Result<Arc<dyn TranscriptionProvider>> {
-    let endpoint = crate::audio::transcription::effective_remote_endpoint();
+    let snapshot =
+        crate::audio::transcription::engine::enabled_request_config().map_err(|e| anyhow!(e))?;
+    let endpoint = snapshot.endpoint;
     // 导入音频属于离线转写：用独立的「离线远程模型」选择（非流式）
-    let model_name = crate::audio::transcription::get_remote_asr_offline_model();
+    let model_name = snapshot.offline_model;
 
     if endpoint.is_empty() {
         // 内置默认地址兜底下实际不可达，保留作防御
@@ -152,13 +165,8 @@ async fn get_or_init_remote_asr() -> Result<Arc<dyn TranscriptionProvider>> {
             "离线转写未选择远程模型：请先选择非流式的远程语音识别模型（流式模型不能用于离线转写）"
         ));
     }
-    if crate::audio::transcription::is_remote_asr_streaming_model(&model_name) {
-        return Err(anyhow!(
-            "离线转写不能使用流式模型「{}」：请选择非流式模型",
-            model_name
-        ));
-    }
-
+    // 离线字段来自目录的 batch 列表，旧配置回退也先检查 mode。
+    // 网关在预扣之前校验真实模式，不从任意型号字符串推断协议。
     info!(
         "Using remote ASR for quick transcribe: {} (model: {})",
         endpoint, model_name

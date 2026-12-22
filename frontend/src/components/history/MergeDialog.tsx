@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { Loader2 } from 'lucide-react'
+import { AlertTriangle, Loader2 } from 'lucide-react'
 import type { RecordingListItem } from '@/types'
 import { apiMergeRecordings } from '@/services/ipc'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -10,6 +10,12 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useMessages } from '@/i18n/useMessages'
 import { useHistoryFormat } from './format'
+import {
+  getSourceArchiveWarning,
+  resolveMergeArchiveSources,
+  snapshotMergeSources,
+  type MergeArchiveSource,
+} from '@/lib/mergeArchive'
 
 interface MergeDialogProps {
   open: boolean
@@ -27,6 +33,7 @@ export function MergeDialog({ open, onOpenChange, recordings, onMerged }: MergeD
   const [title, setTitle] = useState('')
   const [deleteSources, setDeleteSources] = useState(false)
   const [merging, setMerging] = useState(false)
+  const [archiveWarning, setArchiveWarning] = useState<{ warning: string; sources: MergeArchiveSource[] } | null>(null)
 
   // 按创建时间升序（合并顺序 = 时间顺序）
   const sorted = useMemo(
@@ -40,6 +47,7 @@ export function MergeDialog({ open, onOpenChange, recordings, onMerged }: MergeD
       setTitle('')
       setDeleteSources(false)
       setMerging(false)
+      setArchiveWarning(null)
     }
   }, [open])
 
@@ -56,6 +64,23 @@ export function MergeDialog({ open, onOpenChange, recordings, onMerged }: MergeD
         deleteSources,
         t.histMergeMarker
       )
+      const warning = getSourceArchiveWarning(result)
+      if (warning) {
+        // The merged recording is committed and usable, but some/all source
+        // projects were kept in place. Keep the dialog open with an inline
+        // result warning and show a persistent toast. Capture source titles
+        // before onMerged clears the selection.
+        setArchiveWarning({
+          warning,
+          sources: resolveMergeArchiveSources(result, snapshotMergeSources(sorted)),
+        })
+        toast.warning(t.histMergeArchiveWarningTitle, {
+          description: `${t.histMergeArchiveWarningBody}\n${t.histMergeArchiveWarningDetail.replace('{warning}', warning)}`,
+          duration: Infinity,
+        })
+        onMerged(result.id)
+        return
+      }
       toast.success(t.histMergeSuccess)
       onOpenChange(false)
       onMerged(result.id)
@@ -73,6 +98,45 @@ export function MergeDialog({ open, onOpenChange, recordings, onMerged }: MergeD
           <DialogTitle className="text-base">{t.histMergeTitle}</DialogTitle>
         </DialogHeader>
 
+        {archiveWarning ? (
+          <>
+            <div
+              role="alert"
+              className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0 space-y-2">
+                  <div className="font-medium">{t.histMergeArchiveWarningTitle}</div>
+                  <p className="text-[11px] leading-relaxed">{t.histMergeArchiveWarningBody}</p>
+                  <div>
+                    <div className="text-[11px] font-medium">{t.histMergeArchiveWarningSources}</div>
+                    <ul className="mt-0.5 list-disc pl-4 text-[11px]">
+                      {archiveWarning.sources.map((source, i) => (
+                        <li
+                          key={`${source.id}-${i}`}
+                          className="break-words"
+                          title={source.folder_path ?? undefined}
+                        >
+                          {source.title || source.id}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  <p className="break-words text-[11px] text-amber-800/90">
+                    {t.histMergeArchiveWarningDetail.replace('{warning}', archiveWarning.warning)}
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end pt-1">
+              <Button size="sm" onClick={() => onOpenChange(false)}>
+                {t.comClose}
+              </Button>
+            </div>
+          </>
+        ) : (
+          <>
         {/* 待合并工程列表（按时间顺序） */}
         <div className="max-h-[220px] overflow-y-auto custom-scrollbar rounded-md border divide-y">
           {sorted.map((r, i) => (
@@ -120,6 +184,8 @@ export function MergeDialog({ open, onOpenChange, recordings, onMerged }: MergeD
             {merging ? t.histMergeInProgress : t.histMergeConfirm}
           </Button>
         </div>
+          </>
+        )}
       </DialogContent>
     </Dialog>
   )

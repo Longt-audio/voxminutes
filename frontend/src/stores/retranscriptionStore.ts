@@ -14,7 +14,12 @@
 // 进度照常推进、完成后照常刷新与提示。
 
 import { create } from 'zustand'
-import type { RetranscriptionPartial, RetranscriptionProgress, RetranscriptionResult } from '@/types'
+import type {
+  RetranscriptionPartial,
+  RetranscriptionPartialComplete,
+  RetranscriptionProgress,
+  RetranscriptionResult,
+} from '@/types'
 
 export interface RetranscriptionResultInfo {
   meetingId: string
@@ -25,6 +30,8 @@ export interface RetranscriptionResultInfo {
   elapsedSeconds: number | null
   /** 用户可见告警（上游内容风控部分拦截 / 档位降级 / 部分分片失败…） */
   warnings: string[]
+  /** P0-2: terminal partial result — kept for UI/tests to distinguish from a full completion. */
+  partial?: boolean
 }
 
 interface RetranscriptionState {
@@ -40,16 +47,28 @@ interface RetranscriptionState {
   partials: RetranscriptionPartial[]
   /** 已点「停止识别」、等待后端中断的过渡态 */
   stopping: boolean
+  /** 录音开始导致本次识别临时暂停（与用户取消不同） */
+  paused: boolean
   /** 完成一次识别 +1：历史页据此刷新列表与详情（跨页面也能收到） */
   completionTick: number
   /** 最近一次完成的结果信息（音频时长 / 识别耗时） */
   lastResult: RetranscriptionResultInfo | null
 
   start: (meetingId: string, modelId: string, modelLabel: string) => void
+  /** 同一 recording 的新尝试（含录音暂停后的恢复）重置旧进度/partial */
+  resetAttempt: (meetingId: string) => void
+  setRecordingPaused: (meetingId: string, paused: boolean) => void
   setProgress: (p: RetranscriptionProgress) => void
   setPartial: (p: RetranscriptionPartial) => void
   finish: (r: RetranscriptionResult) => void
-  conclude: () => void
+  /** P0-2: partial terminal result — reset the attempt but never mark it fully complete. */
+  partialComplete: (r: RetranscriptionPartialComplete) => void
+  /** Queue recovery/abandon action changed persisted results; refresh history. */
+  notifyQueueChanged: (recordingId?: string) => void
+  /** 传 id 时仅清理匹配任务；不传为调用方明确要求强制复位 */
+  conclude: (meetingId?: string) => void
+  /** 批量取消只清理命中的当前任务，由调用方统一展示一次 toast */
+  concludeMany: (meetingIds: string[]) => void
   setStopping: (v: boolean) => void
 }
 
@@ -62,6 +81,7 @@ export const useRetranscriptionStore = create<RetranscriptionState>((set) => ({
   stage: '',
   partials: [],
   stopping: false,
+  paused: false,
   completionTick: 0,
   lastResult: null,
 
@@ -75,7 +95,24 @@ export const useRetranscriptionStore = create<RetranscriptionState>((set) => ({
       stage: 'starting',
       partials: [],
       stopping: false,
+      paused: false,
     }),
+
+  resetAttempt: (meetingId) =>
+    set((s) => {
+      if (s.meetingId !== meetingId) return s
+      return {
+        progress: 0,
+        message: '',
+        stage: 'starting',
+        partials: [],
+        stopping: false,
+        paused: false,
+      }
+    }),
+
+  setRecordingPaused: (meetingId, paused) =>
+    set((s) => (s.meetingId === meetingId ? { paused } : s)),
 
   setProgress: (p) =>
     set((s) => {
@@ -95,31 +132,99 @@ export const useRetranscriptionStore = create<RetranscriptionState>((set) => ({
     }),
 
   finish: (r) =>
-    set((s) => ({
-      meetingId: null,
-      progress: null,
-      message: '',
-      stage: '',
-      partials: [],
-      stopping: false,
-      completionTick: s.completionTick + 1,
-      lastResult: {
+    set((s) => {
+      const lastResult = {
         meetingId: r.meeting_id,
         segmentsCount: r.segments_count,
         durationSeconds: r.duration_seconds,
         elapsedSeconds: r.elapsed_seconds ?? null,
         warnings: r.warnings ?? [],
-      },
+      }
+      // 其他队列任务完成仍需刷新/toast，但不能清掉当前手动任务的进度。
+      if (s.meetingId && s.meetingId !== r.meeting_id) {
+        return { completionTick: s.completionTick + 1, lastResult }
+      }
+      return {
+        meetingId: null,
+        progress: null,
+        message: '',
+        stage: '',
+        partials: [],
+        stopping: false,
+        paused: false,
+        completionTick: s.completionTick + 1,
+        lastResult,
+      }
+    }),
+
+  partialComplete: (r) =>
+    set((s) => {
+      const lastResult: RetranscriptionResultInfo = {
+        meetingId: r.meeting_id,
+        segmentsCount: r.segments_count,
+        durationSeconds: r.duration_seconds,
+        elapsedSeconds: r.elapsed_seconds ?? null,
+        warnings: r.warnings ?? [],
+        partial: true,
+      }
+      if (s.meetingId && s.meetingId !== r.meeting_id) {
+        return { completionTick: s.completionTick + 1, lastResult }
+      }
+      return {
+        meetingId: null,
+        progress: null,
+        message: '',
+        stage: '',
+        partials: [],
+        stopping: false,
+        paused: false,
+        completionTick: s.completionTick + 1,
+        lastResult,
+      }
+    }),
+
+  notifyQueueChanged: (recordingId) =>
+    set((s) => ({
+      completionTick: s.completionTick + 1,
+      ...(recordingId
+        ? {
+            lastResult: {
+              meetingId: recordingId,
+              segmentsCount: 0,
+              durationSeconds: 0,
+              elapsedSeconds: null,
+              warnings: [],
+            },
+          }
+        : {}),
     })),
 
-  conclude: () =>
-    set({
-      meetingId: null,
-      progress: null,
-      message: '',
-      stage: '',
-      partials: [],
-      stopping: false,
+  conclude: (meetingId) =>
+    set((s) => {
+      if (meetingId && s.meetingId && s.meetingId !== meetingId) return s
+      return {
+        meetingId: null,
+        progress: null,
+        message: '',
+        stage: '',
+        partials: [],
+        stopping: false,
+        paused: false,
+      }
+    }),
+
+  concludeMany: (meetingIds) =>
+    set((s) => {
+      if (s.meetingId && !meetingIds.includes(s.meetingId)) return s
+      return {
+        meetingId: null,
+        progress: null,
+        message: '',
+        stage: '',
+        partials: [],
+        stopping: false,
+        paused: false,
+      }
     }),
 
   setStopping: (v) => set({ stopping: v }),

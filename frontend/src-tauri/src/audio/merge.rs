@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::audio_processing::create_meeting_folder;
 use super::decoder::probe_audio_duration;
 use super::ffmpeg::find_existing_ffmpeg_path as ffmpeg_for_merge;
+use super::recording_archive::ArchiveClaimToken;
 use super::recording_preferences::resolved_recordings_folder;
 use super::retranscription::{find_audio_file, is_retranscription_in_progress};
 use crate::database::models::Recording;
@@ -115,9 +116,19 @@ fn resolve_duration_ms(
 }
 
 /// Concatenate audio files with bounded FFmpeg, validation, and atomic commit.
-async fn concat_audio_files(inputs: &[PathBuf], output: &Path, expected_seconds: f64) -> Result<()> {
+async fn concat_audio_files(
+    inputs: &[PathBuf],
+    output: &Path,
+    expected_seconds: f64,
+) -> Result<()> {
     let ffmpeg_path = ffmpeg_for_merge()
         .ok_or_else(|| anyhow!("FFmpeg not found locally; merge was not started"))?;
+    let operation_timeout = super::encode::finalize_timeout_for_duration(expected_seconds);
+    info!(
+        "History merge timeout: duration={:.3}s budget={:.1}s",
+        expected_seconds,
+        operation_timeout.as_secs_f64()
+    );
     let list_file = output
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -162,12 +173,15 @@ async fn concat_audio_files(inputs: &[PathBuf], output: &Path, expected_seconds:
             args.extend(codec_args);
             args.push("-y".to_string());
             args.push(output_arg);
-            let args = args.into_iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+            let args = args
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>();
             super::encode::run_ffmpeg_bounded(
                 &ffmpeg_path,
                 &args,
                 None,
-                super::encode::FINALIZE_TIMEOUT,
+                operation_timeout,
                 "history recording merge",
             )
             .await
@@ -189,7 +203,7 @@ async fn concat_audio_files(inputs: &[PathBuf], output: &Path, expected_seconds:
             &ffmpeg_path,
             &temp_output,
             Some(expected_seconds),
-            super::encode::VALIDATE_TIMEOUT,
+            operation_timeout,
         )
         .await?;
         super::encode::atomic_replace_file(&temp_output, output)?;
@@ -293,6 +307,18 @@ pub async fn api_merge_recordings<R: Runtime>(
     }
     let _guard = MergeGuard::acquire()?;
 
+    // P1-3: atomically claim every source for archiving BEFORE any merge work,
+    // under the same queue lock used by enqueue/confirm/retry.  The guard is
+    // held through the merged output commit and the source archive/DB delete.
+    let source_claim = if delete_sources {
+        Some(
+            crate::audio::retranscription_queue::try_claim_recordings_for_archive(&recording_ids)
+                .map_err(|e| format!("录音正在转写队列中使用，无法合并并删除源工程：{}", e))?,
+        )
+    } else {
+        None
+    };
+
     // 合并产物建在用户配置的录音目录下（与实时录音/导入一致），
     // 此前硬编码默认目录导致设置不生效。
     let base_folder = resolved_recordings_folder(&app).await;
@@ -303,6 +329,9 @@ pub async fn api_merge_recordings<R: Runtime>(
         title,
         delete_sources,
         marker_template.as_deref(),
+        source_claim
+            .as_ref()
+            .map(|claim| claim as &dyn ArchiveClaimToken),
     )
     .await
 }
@@ -317,6 +346,34 @@ pub(crate) async fn merge_recordings_core(
     title: Option<String>,
     delete_sources: bool,
     marker_template: Option<&str>,
+    source_claim: Option<&dyn ArchiveClaimToken>,
+) -> Result<serde_json::Value, String> {
+    merge_recordings_core_with_hook(
+        pool,
+        base_folder,
+        recording_ids,
+        title,
+        delete_sources,
+        marker_template,
+        source_claim,
+        None,
+    )
+    .await
+}
+
+/// Same as [`merge_recordings_core`] with an optional callback that runs after
+/// the merged audio has been verified and immediately before the merged JSON
+/// files are written.  Production always passes `None`; tests use it to inject
+/// a real file-write failure through the production flow.
+async fn merge_recordings_core_with_hook(
+    pool: &sqlx::SqlitePool,
+    base_folder: &Path,
+    recording_ids: &[String],
+    title: Option<String>,
+    delete_sources: bool,
+    marker_template: Option<&str>,
+    source_claim: Option<&dyn ArchiveClaimToken>,
+    before_files: Option<&(dyn Fn(&Path) + Send + Sync)>,
 ) -> Result<serde_json::Value, String> {
     if recording_ids.len() < 2 {
         return Err("At least two recordings are required to merge".to_string());
@@ -353,6 +410,22 @@ pub(crate) async fn merge_recordings_core(
             audio_path,
         });
     }
+
+    // P1-3: the externally acquired archive claim must cover every source
+    // before any merge work starts.  This replaces the old snapshot check.
+    if delete_sources {
+        let Some(claim) = source_claim else {
+            return Err("缺少归档占用声明，无法合并并删除源工程".to_string());
+        };
+        for source in &sources {
+            if !claim.covers(&source.recording.id) {
+                return Err(format!(
+                    "录音「{}」不在归档占用声明内，无法合并并删除源工程。请等待转写结束或取消后重试。",
+                    source.recording.title
+                ));
+            }
+        }
+    }
     sources.sort_by(|a, b| a.recording.created_at.0.cmp(&b.recording.created_at.0));
 
     // Resolve durations in sorted order, then build the cumulative offsets.
@@ -382,6 +455,7 @@ pub(crate) async fn merge_recordings_core(
     // From here on, clean up the folder on failure.
     let merge_result = run_merge(
         pool,
+        base_folder,
         &sources,
         &offsets_ms,
         total_ms,
@@ -391,12 +465,27 @@ pub(crate) async fn merge_recordings_core(
         &merged_audio_path,
         marker_template.unwrap_or(DEFAULT_MARKER_TEMPLATE),
         delete_sources,
+        before_files,
+        source_claim,
     )
     .await;
 
     if let Err(e) = &merge_result {
         warn!("Merge failed, cleaning up folder: {}", e);
-        let _ = std::fs::remove_dir_all(&meeting_folder);
+        // This is the freshly-created, uncommitted merged folder only.
+        // Source folders are never recursively deleted (P1-2).
+        if let Err(cleanup_error) =
+            crate::audio::recording_archive::discard_uncommitted_meeting_folder(
+                base_folder,
+                &meeting_folder,
+            )
+        {
+            warn!(
+                "Failed to clean up uncommitted merge folder {}: {}",
+                meeting_folder.display(),
+                cleanup_error
+            );
+        }
     }
 
     merge_result
@@ -405,6 +494,7 @@ pub(crate) async fn merge_recordings_core(
 #[allow(clippy::too_many_arguments)]
 async fn run_merge(
     pool: &sqlx::SqlitePool,
+    base_folder: &Path,
     sources: &[MergeSource],
     offsets_ms: &[i64],
     total_ms: i64,
@@ -414,6 +504,8 @@ async fn run_merge(
     merged_audio_path: &Path,
     marker_template: &str,
     delete_sources: bool,
+    before_files: Option<&(dyn Fn(&Path) + Send + Sync)>,
+    source_claim: Option<&dyn ArchiveClaimToken>,
 ) -> Result<serde_json::Value, String> {
     // 3. Concatenate audio with a bounded child lifecycle and validated atomic output.
     let inputs: Vec<PathBuf> = sources.iter().map(|s| s.audio_path.clone()).collect();
@@ -597,61 +689,164 @@ async fn run_merge(
         }
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit merge transaction: {}", e))?;
-
-    // Release the pooled connection before the source-deletion phase below —
-    // otherwise a pool with max_connections=1 (e.g. in tests) deadlocks.
-    // (commit() consumed `tx`, ending its borrow of `conn`.)
-    drop(conn);
-
-    // 6. Write transcripts.json / transcripts_offline.json / metadata.json.
-    if let Err(e) = super::common::write_transcripts_json(meeting_folder, &realtime_json_segments) {
-        warn!("Failed to write merged transcripts.json: {}", e);
-    }
-    if !offline_json_segments.is_empty() {
-        if let Err(e) =
-            write_merged_offline_transcripts_json(meeting_folder, &offline_json_segments)
-        {
-            warn!("Failed to write merged transcripts_offline.json: {}", e);
-        }
-    }
     let merged_from: Vec<String> = sources.iter().map(|s| s.recording.id.clone()).collect();
-    if let Err(e) = write_merge_metadata(
+
+    // 6. Verify the yet-uncommitted DB transaction before trusting it.
+    let stored_row: Option<(String, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT title, folder_path, audio_path, duration_ms FROM recordings WHERE id = ?",
+    )
+    .bind(merged_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| format!("Failed to verify merged recording row: {}", e))?;
+    let Some((stored_title, stored_folder, stored_audio, stored_duration)) = stored_row else {
+        return Err("Merged recording row missing inside its own transaction".to_string());
+    };
+    if stored_title != merged_title
+        || stored_folder.as_deref() != Some(meeting_folder.to_string_lossy().as_ref())
+        || stored_audio.as_deref() != Some(merged_audio_path.to_string_lossy().as_ref())
+        || stored_duration != Some(total_ms)
+    {
+        return Err("Merged recording row verification failed".to_string());
+    }
+    let stored_realtime_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transcript_segments
+         WHERE recording_id = ? AND COALESCE(source, '') != 'offline_asr'",
+    )
+    .bind(merged_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| format!("Failed to verify merged realtime segments: {}", e))?;
+    let stored_offline_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM transcript_segments
+         WHERE recording_id = ? AND source = 'offline_asr'",
+    )
+    .bind(merged_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| format!("Failed to verify merged offline segments: {}", e))?;
+    if stored_realtime_count as usize != realtime_json_segments.len()
+        || stored_offline_count as usize != offline_json_segments.len()
+    {
+        return Err(format!(
+            "Merged segment verification failed: realtime {} (expected {}), offline {} (expected {})",
+            stored_realtime_count,
+            realtime_json_segments.len(),
+            stored_offline_count,
+            offline_json_segments.len()
+        ));
+    }
+
+    // 7. Write transcripts.json / transcripts_offline.json / metadata.json and
+    //    verify them BEFORE committing the DB row.  A partial JSON write used
+    //    to be only a warning and the sources were deleted anyway (P1-2).
+    if let Some(hook) = before_files {
+        hook(meeting_folder);
+    }
+    super::common::write_transcripts_json(meeting_folder, &realtime_json_segments)
+        .map_err(|e| format!("写入合并转写 transcripts.json 失败：{}", e))?;
+    if !offline_json_segments.is_empty() {
+        write_merged_offline_transcripts_json(meeting_folder, &offline_json_segments)
+            .map_err(|e| format!("写入合并离线转写 transcripts_offline.json 失败：{}", e))?;
+    }
+    write_merge_metadata(
         meeting_folder,
         merged_id,
         merged_title,
         &first.created_at.0.to_rfc3339(),
         total_ms as f64 / 1000.0,
         &merged_from,
-    ) {
-        warn!("Failed to write merged metadata.json: {}", e);
-    }
+    )
+    .map_err(|e| format!("写入合并 metadata.json 失败：{}", e))?;
 
-    // 7. Optionally delete the source recordings (DB row → CASCADE segments,
-    //    then the on-disk meeting folder). Folder removal failures only warn.
+    verify_merged_files(
+        meeting_folder,
+        merged_audio_path,
+        merged_id,
+        merged_title,
+        total_ms,
+        &merged_from,
+        realtime_json_segments.len(),
+        offline_json_segments.len(),
+    )?;
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit merge transaction: {}", e))?;
+
+    // Release the pooled connection before the source-archive phase below —
+    // otherwise a pool with max_connections=1 (e.g. in tests) deadlocks.
+    // (commit() consumed `tx`, ending its borrow of `conn`.)
+    drop(conn);
+
+    // 8. ONLY after merged audio + DB + files are verified and committed, move
+    //    the source projects into the safe archive.  The old code called
+    //    remove_dir_all on each source folder and warned-only on failures.
+    let mut source_archive_warning: Option<String> = None;
     if delete_sources {
-        for source in sources {
-            if let Err(e) = RecordingsRepository::delete_recording(pool, &source.recording.id).await
-            {
-                warn!(
-                    "Failed to delete source recording {} from DB: {}",
-                    source.recording.id, e
-                );
-                continue;
-            }
-            if let Some(folder) = &source.recording.folder_path {
-                let folder_path = PathBuf::from(folder);
-                if folder_path.exists() && folder_path != meeting_folder {
-                    if let Err(e) = std::fs::remove_dir_all(&folder_path) {
-                        warn!(
-                            "Failed to remove source recording folder {}: {}",
-                            folder_path.display(),
-                            e
+        let meeting_canon = meeting_folder
+            .canonicalize()
+            .unwrap_or_else(|_| meeting_folder.to_path_buf());
+        let source_overlaps_merged = sources.iter().any(|source| {
+            source
+                .recording
+                .folder_path
+                .as_deref()
+                .map(PathBuf::from)
+                .map(|folder| {
+                    let folder_canon = folder
+                        .canonicalize()
+                        .unwrap_or_else(|_| folder.to_path_buf());
+                    folder_canon == meeting_canon || meeting_canon.starts_with(&folder_canon)
+                })
+                .unwrap_or(false)
+        });
+        if source_overlaps_merged {
+            let warning = "源工程路径与合并结果重叠，已保留全部源工程，未执行归档".to_string();
+            warn!("{}", warning);
+            source_archive_warning = Some(warning);
+        } else {
+            let source_ids: Vec<String> = sources.iter().map(|s| s.recording.id.clone()).collect();
+            if let Some(claim) = source_claim {
+                match crate::audio::recording_archive::archive_and_delete_recordings_with_operation(
+                    pool,
+                    base_folder,
+                    &source_ids,
+                    &crate::audio::recording_archive::RealArchiveFs,
+                    claim,
+                    "merge_delete_sources",
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        info!(
+                            "Merge archived {} source recording(s): {:?}",
+                            outcome.archived.len(),
+                            outcome
+                                .archived
+                                .iter()
+                                .map(|entry| entry.archived.as_str())
+                                .collect::<Vec<_>>()
                         );
                     }
+                    Err(e) => {
+                        // The merged recording is already committed and valid.
+                        // The shared helper rolled the source renames back (or
+                        // kept the fsync'd crash journal for startup replay),
+                        // so the source projects are preserved.  Keep the
+                        // merged result and surface the structured warning
+                        // instead of throwing it away.
+                        warn!(
+                            "Merged recording {} committed, but archiving its sources failed: {}",
+                            merged_id, e
+                        );
+                        source_archive_warning = Some(e);
+                    }
                 }
+            } else {
+                let warning = "缺少归档占用声明，已保留全部源工程，未执行归档".to_string();
+                warn!("{}", warning);
+                source_archive_warning = Some(warning);
             }
         }
     }
@@ -663,8 +858,8 @@ async fn run_merge(
         total_ms
     );
 
-    // 8. Return the new recording (same shape as api_get_recording's metadata).
-    Ok(serde_json::json!({
+    // 9. Return the new recording (same shape as api_get_recording's metadata).
+    let mut result = serde_json::json!({
         "id": merged_id,
         "title": merged_title,
         "created_at": first.created_at.0.to_rfc3339(),
@@ -676,7 +871,135 @@ async fn run_merge(
         "asr_engine": first.asr_engine,
         "language": first.language,
         "status": "completed",
-    }))
+    });
+    if let Some(warning) = source_archive_warning {
+        // Stable structured fields for the frontend (which also consumes the
+        // human-readable string).  The merge itself is committed and usable;
+        // every source that could not be archived stays in place.
+        let failed_ids: Vec<String> = sources.iter().map(|s| s.recording.id.clone()).collect();
+        let failed_titles: Vec<String> =
+            sources.iter().map(|s| s.recording.title.clone()).collect();
+        let source_summary = sources
+            .iter()
+            .map(|s| format!("{}（{}）", s.recording.title, s.recording.id))
+            .collect::<Vec<_>>()
+            .join("、");
+        let detailed_warning = format!(
+            "合并已完成，但原工程归档失败，源工程仍保留：{}。{}",
+            source_summary, warning
+        );
+        result["source_archive_warning"] = serde_json::Value::String(detailed_warning);
+        result["source_archive_failed_ids"] = serde_json::json!(failed_ids);
+        result["source_archive_failed_titles"] = serde_json::json!(failed_titles);
+        result["source_archive_failed"] = serde_json::json!(sources
+            .iter()
+            .map(|s| serde_json::json!({
+                "id": s.recording.id,
+                "title": s.recording.title,
+                "folder_path": s.recording.folder_path,
+            }))
+            .collect::<Vec<_>>());
+    }
+    Ok(result)
+}
+
+fn read_merged_json(path: &Path, label: &str) -> Result<serde_json::Value, String> {
+    let raw =
+        std::fs::read_to_string(path).map_err(|e| format!("读取合并文件 {} 失败：{}", label, e))?;
+    serde_json::from_str(&raw).map_err(|e| format!("合并文件 {} 不是合法 JSON：{}", label, e))
+}
+
+/// Re-read and validate the merged files that will be the only durable copy of
+/// the source content after archival.  Called before the DB transaction commit.
+fn verify_merged_files(
+    meeting_folder: &Path,
+    merged_audio_path: &Path,
+    merged_id: &str,
+    merged_title: &str,
+    total_ms: i64,
+    merged_from: &[String],
+    realtime_segment_count: usize,
+    offline_segment_count: usize,
+) -> Result<(), String> {
+    let audio_meta =
+        std::fs::metadata(merged_audio_path).map_err(|e| format!("合并音频文件不可用：{}", e))?;
+    if !audio_meta.is_file() || audio_meta.len() == 0 {
+        return Err(format!(
+            "合并音频文件为空或不是普通文件：{}",
+            merged_audio_path.display()
+        ));
+    }
+    let expected_seconds = total_ms as f64 / 1000.0;
+    let measured = probe_audio_duration(merged_audio_path)
+        .map_err(|e| format!("无法再次校验合并音频时长：{}", e))?;
+    let tolerance = (expected_seconds * 0.03).max(1.5);
+    if !measured.is_finite() || measured <= 0.0 || (measured - expected_seconds).abs() > tolerance {
+        return Err(format!(
+            "合并音频时长校验失败：期望 {:.2}s，实际 {:.2}s",
+            expected_seconds, measured
+        ));
+    }
+
+    let transcripts =
+        read_merged_json(&meeting_folder.join("transcripts.json"), "transcripts.json")?;
+    if transcripts.get("total_segments").and_then(|v| v.as_u64())
+        != Some(realtime_segment_count as u64)
+        || transcripts
+            .get("segments")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            != Some(realtime_segment_count)
+    {
+        return Err("合并 transcripts.json 段落数校验失败".to_string());
+    }
+
+    if offline_segment_count > 0 {
+        let offline = read_merged_json(
+            &meeting_folder.join("transcripts_offline.json"),
+            "transcripts_offline.json",
+        )?;
+        if offline.get("total_segments").and_then(|v| v.as_u64())
+            != Some(offline_segment_count as u64)
+            || offline
+                .get("segments")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                != Some(offline_segment_count)
+        {
+            return Err("合并 transcripts_offline.json 段落数校验失败".to_string());
+        }
+    }
+
+    let metadata = read_merged_json(&meeting_folder.join("metadata.json"), "metadata.json")?;
+    let metadata_matches = metadata.get("meeting_id").and_then(|v| v.as_str()) == Some(merged_id)
+        && metadata.get("meeting_name").and_then(|v| v.as_str()) == Some(merged_title)
+        && metadata.get("audio_file").and_then(|v| v.as_str()) == Some("audio.mp4")
+        && metadata.get("transcript_file").and_then(|v| v.as_str()) == Some("transcripts.json")
+        && metadata.get("status").and_then(|v| v.as_str()) == Some("completed")
+        && metadata.get("source").and_then(|v| v.as_str()) == Some("merged");
+    if !metadata_matches {
+        return Err("合并 metadata.json 字段校验失败".to_string());
+    }
+    let duration = metadata
+        .get("duration_seconds")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| "合并 metadata.json 缺少时长".to_string())?;
+    if !duration.is_finite() || (duration - expected_seconds).abs() > 0.001 {
+        return Err(format!(
+            "合并 metadata.json 时长校验失败：期望 {:.3}s，实际 {:.3}s",
+            expected_seconds, duration
+        ));
+    }
+    let stored_from: Vec<&str> = metadata
+        .get("merged_from")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let expected_from: Vec<&str> = merged_from.iter().map(|s| s.as_str()).collect();
+    if stored_from != expected_from {
+        return Err("合并 metadata.json 的 merged_from 校验失败".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -684,6 +1007,14 @@ mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+
+    struct AllowAllClaim;
+
+    impl ArchiveClaimToken for AllowAllClaim {
+        fn covers(&self, _recording_id: &str) -> bool {
+            true
+        }
+    }
 
     // ── pure helpers ────────────────────────────────────────────────────────
 
@@ -903,6 +1234,9 @@ mod tests {
             .with_timezone(&Utc);
         let folder1 = make_meeting_folder(&base, "会议A_2026-01-01_10-00", 440);
         let folder2 = make_meeting_folder(&base, "会议B_2026-01-01_11-00", 550);
+        std::fs::write(folder1.join("summary.md"), "source A summary").unwrap();
+        std::fs::write(folder1.join("speakers.json"), r#"{"1":"Alice"}"#).unwrap();
+        std::fs::write(folder2.join("speakers.json"), r#"{"2":"Bob"}"#).unwrap();
         insert_source_recording(&pool, "recording-a", "会议A", t1, &folder1).await;
         insert_source_recording(&pool, "recording-b", "会议B", t2, &folder2).await;
 
@@ -917,6 +1251,7 @@ mod tests {
             None,
             false,
             Some("MARKER n={n} title={title} time={time}"),
+            None,
         )
         .await
         .expect("merge should succeed");
@@ -1043,6 +1378,9 @@ mod tests {
         let folder2 = make_meeting_folder(&base, "会议B_2026-01-01_11-00", 550);
         insert_source_recording(&pool, "recording-a", "会议A", t1, &folder1).await;
         insert_source_recording(&pool, "recording-b", "会议B", t2, &folder2).await;
+        std::fs::write(folder1.join("summary.md"), "source A summary").unwrap();
+        std::fs::write(folder1.join("speakers.json"), r#"{"1":"Alice"}"#).unwrap();
+        std::fs::write(folder2.join("speakers.json"), r#"{"2":"Bob"}"#).unwrap();
 
         let result = merge_recordings_core(
             &pool,
@@ -1051,6 +1389,7 @@ mod tests {
             Some("合并测试".to_string()),
             true, // delete_sources
             None, // falls back to DEFAULT_MARKER_TEMPLATE
+            Some(&AllowAllClaim),
         )
         .await
         .expect("merge should succeed");
@@ -1082,10 +1421,387 @@ mod tests {
             assert_eq!(remaining, 0, "segments of {} should be cascade-deleted", id);
         }
 
-        // Source folders removed from disk; merged folder intact.
+        // Source folders were archived (NOT recursively removed); merged
+        // folder intact.  Unique source-only artifacts must survive the move.
         assert!(!folder1.exists());
         assert!(!folder2.exists());
+        let archive = base.canonicalize().unwrap().join(".archive");
+        let archived_a = archive.join("会议A_2026-01-01_10-00");
+        let archived_b = archive.join("会议B_2026-01-01_11-00");
+        assert!(archived_a.join("audio.mp4").exists());
+        assert!(archived_b.join("audio.mp4").exists());
+        assert_eq!(
+            std::fs::read_to_string(archived_a.join("summary.md")).unwrap(),
+            "source A summary"
+        );
+        assert_eq!(
+            std::fs::read_to_string(archived_a.join("speakers.json")).unwrap(),
+            r#"{"1":"Alice"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(archived_b.join("speakers.json")).unwrap(),
+            r#"{"2":"Bob"}"#
+        );
         assert!(PathBuf::from(&merged.folder).join("audio.mp4").exists());
+        assert!(PathBuf::from(&merged.folder).join("metadata.json").exists());
+    }
+
+    async fn insert_two_sources(base: &Path, pool: &SqlitePool) -> (PathBuf, PathBuf) {
+        let t1 = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-01-01T11:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let folder1 = make_meeting_folder(base, "会议A_2026-01-01_10-00", 440);
+        let folder2 = make_meeting_folder(base, "会议B_2026-01-01_11-00", 550);
+        std::fs::write(folder1.join("summary.md"), "source A summary").unwrap();
+        std::fs::write(folder2.join("speakers.json"), r#"{"2":"Bob"}"#).unwrap();
+        insert_source_recording(pool, "recording-a", "会议A", t1, &folder1).await;
+        insert_source_recording(pool, "recording-b", "会议B", t2, &folder2).await;
+        (folder1, folder2)
+    }
+
+    fn merge_folder_count(base: &Path) -> usize {
+        std::fs::read_dir(base)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("Rec_"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn merge_merged_json_write_failure_preserves_sources_and_removes_partial_merge() {
+        if ffmpeg_or_skip().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("recordings");
+        std::fs::create_dir_all(&base).unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let (folder1, folder2) = insert_two_sources(&base, &pool).await;
+
+        // Make the real write_transcripts_json rename fail: pre-create
+        // transcripts.json as a directory after the audio is verified.
+        let hook = |folder: &Path| {
+            std::fs::create_dir(folder.join("transcripts.json")).unwrap();
+        };
+        let err = merge_recordings_core_with_hook(
+            &pool,
+            &base,
+            &["recording-a".to_string(), "recording-b".to_string()],
+            None,
+            true,
+            None,
+            Some(&AllowAllClaim),
+            Some(&hook),
+        )
+        .await
+        .expect_err("partial merged JSON write must fail the merge");
+        assert!(err.contains("transcripts.json"), "unexpected error: {err}");
+
+        // Sources untouched: DB rows, segments, folders and unique files.
+        for id in ["recording-a", "recording-b"] {
+            assert!(RecordingsRepository::get_recording(&pool, id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        assert!(folder1.join("summary.md").exists());
+        assert!(folder2.join("speakers.json").exists());
+        assert_eq!(segment_count(&pool, "recording-a", false).await, 1);
+        assert_eq!(segment_count(&pool, "recording-a", true).await, 1);
+        // No merged row was committed and no partial merged folder remains.
+        let total_recordings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recordings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total_recordings, 2);
+        assert_eq!(merge_folder_count(&base), 0);
+        assert!(!base.join(".archive").exists());
+    }
+
+    #[tokio::test]
+    async fn merge_db_insert_failure_preserves_sources_and_cleans_partial_folder() {
+        if ffmpeg_or_skip().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("recordings");
+        std::fs::create_dir_all(&base).unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let (folder1, folder2) = insert_two_sources(&base, &pool).await;
+        sqlx::query(
+            "CREATE TRIGGER block_merge_insert BEFORE INSERT ON recordings
+             WHEN NEW.title = 'merge-db-fail'
+             BEGIN SELECT RAISE(ABORT, 'injected merge db failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let err = merge_recordings_core(
+            &pool,
+            &base,
+            &["recording-a".to_string(), "recording-b".to_string()],
+            Some("merge-db-fail".to_string()),
+            true,
+            None,
+            Some(&AllowAllClaim),
+        )
+        .await
+        .expect_err("DB insert failure must fail the merge");
+        assert!(
+            err.contains("Failed to create merged recording"),
+            "unexpected error: {err}"
+        );
+        for id in ["recording-a", "recording-b"] {
+            assert!(RecordingsRepository::get_recording(&pool, id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        assert!(folder1.join("audio.mp4").exists());
+        assert!(folder2.join("audio.mp4").exists());
+        let total_recordings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recordings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total_recordings, 2);
+        assert_eq!(merge_folder_count(&base), 0);
+        assert!(!base.join(".archive").exists());
+    }
+
+    #[tokio::test]
+    async fn merge_source_archive_db_failure_keeps_sources_and_merged_recording() {
+        if ffmpeg_or_skip().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("recordings");
+        std::fs::create_dir_all(&base).unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let (folder1, folder2) = insert_two_sources(&base, &pool).await;
+        sqlx::query(
+            "CREATE TRIGGER block_source_delete BEFORE DELETE ON recordings
+             WHEN OLD.id IN ('recording-a', 'recording-b')
+             BEGIN SELECT RAISE(ABORT, 'injected source delete failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let result = merge_recordings_core(
+            &pool,
+            &base,
+            &["recording-a".to_string(), "recording-b".to_string()],
+            None,
+            true,
+            None,
+            Some(&AllowAllClaim),
+        )
+        .await
+        .expect("merged recording stays successful when source archive rolls back");
+        let merged = parse_result(result.clone());
+        assert!(
+            result["source_archive_warning"]
+                .as_str()
+                .map(|w| w.contains("回滚"))
+                .unwrap_or(false),
+            "expected a source archive rollback warning, got: {result}"
+        );
+        let warning = result["source_archive_warning"].as_str().unwrap();
+        assert!(warning.contains("recording-a") && warning.contains("recording-b"));
+        assert!(warning.contains("会议A") && warning.contains("会议B"));
+        let failed_ids: Vec<&str> = result["source_archive_failed_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        assert_eq!(failed_ids, vec!["recording-a", "recording-b"]);
+        let failed_titles: Vec<&str> = result["source_archive_failed_titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        assert_eq!(failed_titles, vec!["会议A", "会议B"]);
+        assert_eq!(result["source_archive_failed"].as_array().unwrap().len(), 2);
+        // Merged result is committed and intact.
+        assert!(RecordingsRepository::get_recording(&pool, &merged.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(PathBuf::from(&merged.folder).join("audio.mp4").exists());
+        assert_eq!(segment_count(&pool, &merged.id, false).await, 3);
+        assert_eq!(segment_count(&pool, &merged.id, true).await, 2);
+        // Both sources survived the rolled-back archive.
+        for id in ["recording-a", "recording-b"] {
+            assert!(RecordingsRepository::get_recording(&pool, id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        assert!(folder1.join("summary.md").exists());
+        assert!(folder2.join("speakers.json").exists());
+        assert!(!base
+            .join(".archive")
+            .join("会议A_2026-01-01_10-00")
+            .exists());
+        assert!(!base
+            .join(".archive")
+            .join("会议B_2026-01-01_11-00")
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn merge_partial_archive_rename_failure_rolls_back_and_warns() {
+        use std::os::unix::fs::PermissionsExt;
+        if ffmpeg_or_skip().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("root-a");
+        let root_c = tmp.path().join("root-c");
+        let new_root = tmp.path().join("new-root");
+        for dir in [&root_a, &root_c, &new_root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let pool = test_pool(tmp.path()).await;
+        let t1 = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-01-01T11:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let folder_a = make_meeting_folder(&root_a, "会议A_2026-01-01_10-00", 440);
+        let folder_b = make_meeting_folder(&root_c, "会议B_2026-01-01_11-00", 550);
+        std::fs::write(folder_a.join("summary.md"), "source A summary").unwrap();
+        std::fs::write(folder_b.join("summary.md"), "source C summary").unwrap();
+        insert_source_recording(&pool, "recording-a", "会议A", t1, &folder_a).await;
+        insert_source_recording(&pool, "recording-b", "会议B", t2, &folder_b).await;
+
+        // root-c already has .archive, so planning succeeds; making root-c
+        // read-only makes the second rename fail after the first one moved.
+        std::fs::create_dir_all(root_c.join(".archive")).unwrap();
+        let original_mode = std::fs::metadata(&root_c).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&root_c, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = root_c.join(".archive").join(".write_probe");
+        if std::fs::write(&probe, b"x").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&root_c, std::fs::Permissions::from_mode(original_mode))
+                .unwrap();
+            eprintln!("skipping partial rename test (privileged user)");
+            return;
+        }
+
+        let result = merge_recordings_core(
+            &pool,
+            &new_root,
+            &["recording-a".to_string(), "recording-b".to_string()],
+            None,
+            true,
+            None,
+            Some(&AllowAllClaim),
+        )
+        .await;
+        std::fs::set_permissions(&root_c, std::fs::Permissions::from_mode(original_mode)).unwrap();
+        let result =
+            result.expect("partial rename failure should roll back and keep merged result");
+        assert!(
+            result["source_archive_warning"]
+                .as_str()
+                .map(|w| w.contains("回滚"))
+                .unwrap_or(false),
+            "expected rollback warning, got: {result}"
+        );
+        assert_eq!(
+            result["source_archive_failed_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let warning = result["source_archive_warning"].as_str().unwrap();
+        assert!(warning.contains("recording-a") && warning.contains("recording-b"));
+        let merged = parse_result(result.clone());
+        assert!(RecordingsRepository::get_recording(&pool, &merged.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(PathBuf::from(&merged.folder).join("audio.mp4").exists());
+        for id in ["recording-a", "recording-b"] {
+            assert!(RecordingsRepository::get_recording(&pool, id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        assert!(folder_a.join("summary.md").exists());
+        assert!(folder_b.join("summary.md").exists());
+        assert!(!root_a
+            .join(".archive")
+            .join("会议A_2026-01-01_10-00")
+            .exists());
+        assert!(!root_c
+            .join(".archive")
+            .join("会议B_2026-01-01_11-00")
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn merge_after_save_directory_change_archives_old_root_sources() {
+        if ffmpeg_or_skip().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let old_root = tmp.path().join("old-recordings");
+        let new_root = tmp.path().join("new-recordings");
+        std::fs::create_dir_all(&old_root).unwrap();
+        std::fs::create_dir_all(&new_root).unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let (folder1, folder2) = insert_two_sources(&old_root, &pool).await;
+
+        // Merged output goes to the new configured root; sources live in A.
+        let result = merge_recordings_core(
+            &pool,
+            &new_root,
+            &["recording-a".to_string(), "recording-b".to_string()],
+            None,
+            true,
+            None,
+            Some(&AllowAllClaim),
+        )
+        .await
+        .expect("historical root sources should archive into A/.archive");
+        let merged = parse_result(result.clone());
+        assert!(result.get("source_archive_warning").is_none(), "{result}");
+        assert!(PathBuf::from(&merged.folder)
+            .canonicalize()
+            .unwrap()
+            .starts_with(new_root.canonicalize().unwrap()));
+        assert!(old_root
+            .join(".archive")
+            .join("会议A_2026-01-01_10-00")
+            .exists());
+        assert!(old_root
+            .join(".archive")
+            .join("会议B_2026-01-01_11-00")
+            .exists());
+        assert!(!folder1.exists());
+        assert!(!folder2.exists());
+        assert!(!new_root.join(".archive").exists());
+        assert!(RecordingsRepository::get_recording(&pool, &merged.id)
+            .await
+            .unwrap()
+            .is_some());
+        for id in ["recording-a", "recording-b"] {
+            assert!(RecordingsRepository::get_recording(&pool, id)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 
     #[tokio::test]
@@ -1098,6 +1814,7 @@ mod tests {
             &["only-one".to_string()],
             None,
             false,
+            None,
             None,
         )
         .await
@@ -1116,9 +1833,45 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await
         .unwrap_err();
         assert!(err.contains("Recording not found"));
+    }
+
+    #[tokio::test]
+    async fn merge_delete_sources_without_archive_claim_is_rejected_before_work() {
+        if ffmpeg_or_skip().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("recordings");
+        std::fs::create_dir_all(&base).unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let (folder1, folder2) = insert_two_sources(&base, &pool).await;
+
+        let err = merge_recordings_core(
+            &pool,
+            &base,
+            &["recording-a".to_string(), "recording-b".to_string()],
+            None,
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect_err("delete_sources requires an archive claim");
+        assert!(err.contains("归档占用声明"), "unexpected error: {err}");
+        assert!(folder1.join("summary.md").exists());
+        assert!(folder2.join("audio.mp4").exists());
+        assert_eq!(merge_folder_count(&base), 0);
+        assert!(!base.join(".archive").exists());
+        for id in ["recording-a", "recording-b"] {
+            assert!(RecordingsRepository::get_recording(&pool, id)
+                .await
+                .unwrap()
+                .is_some());
+        }
     }
 }

@@ -1,17 +1,19 @@
 use super::encode::{
     abort_and_join_bounded, atomic_replace_file, encode_wav_audio_with_cancellable,
-    run_ffmpeg_bounded_cancellable, temporary_audio_path, validate_audio_file,
-    validate_audio_file_with, validate_audio_file_with_cancellable, write_wav_recovery,
+    finalize_timeout_for_duration, run_ffmpeg_bounded_cancellable, temporary_audio_path,
+    validate_audio_file, validate_audio_file_with_cancellable, write_wav_recovery,
     BoundedJoinOutcome, TemporaryFileGuard, CHECKPOINT_ENCODE_TIMEOUT, CHECKPOINT_VALIDATE_TIMEOUT,
-    FINALIZE_TIMEOUT,
+    VOICE_AAC_BITRATE,
 };
+#[cfg(test)]
+use super::encode::{validate_audio_file_with, FINALIZE_TIMEOUT};
 use super::ffmpeg::find_existing_ffmpeg_path;
 use super::recording_state::AudioChunk;
 use crate::win_short_path::to_short_path_string;
 use anyhow::{anyhow, Result};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -27,6 +29,11 @@ const OPTIONAL_ENCODER_ABORT_GRACE: Duration = Duration::from_secs(2);
 const TAIL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// MP4 快路径等待在飞 encoder 时预留的清理时间（协作取消 + abort join）。
 const FINALIZE_CLEANUP_RESERVE: Duration = Duration::from_secs(5);
+/// 实时编码失败后先冷却两个新 durable checkpoint；连续失败按 2、4 个分片退避。
+const REALTIME_ENCODE_RETRY_BASE_CHECKPOINTS: u32 = 2;
+const REALTIME_ENCODE_RETRY_MAX_CHECKPOINTS: u32 = 4;
+/// 连续三次失败后不再做实时重试；完整 WAV 仍会在 finalize 走一次最终合成。
+const MAX_CONSECUTIVE_REALTIME_ENCODE_FAILURES: u32 = 3;
 
 #[derive(Clone)]
 struct AudioData {
@@ -107,25 +114,30 @@ pub struct IncrementalAudioSaver {
     total_samples: u64,
     ffmpeg_path: Option<PathBuf>,
     encode_timeout: Duration,
-    finalize_timeout: Duration,
+    /// 生产为 None，按实际样本时长计算；测试构造器用 Some 注入短超时。
+    finalize_timeout_override: Option<Duration>,
     /// 最多一个在飞编码；PCM writer 只负责原子 WAV 落盘，不等待此任务。
     encode_task: Option<CheckpointEncodeTask>,
     /// RecordingSaver 的外部停止超时与 Drop 共用；FFmpeg 收到后会 kill + wait。
     cancellation: CancellationToken,
-    /// 实时阶段一次失败后不再逐分片撞同一个坏编码器；finalize 仍会从 WAV 重试。
+    /// 失败后先熔断冷却，再在指定 durable checkpoint 半开；finalize 始终可从 WAV 重试。
     realtime_encode_failed: bool,
+    realtime_encode_failures: u32,
+    realtime_encode_retry_after: u32,
+    /// 按输入 PCM 样本数节流的未提交尾部快照，避免每个小 chunk 都重写 WAV。
+    last_tail_snapshot_sample: u64,
     /// 仅用于诊断与最终错误上下文，不再作为停止时放弃恢复的闩锁。
     recovery_error: Option<String>,
 }
 
 impl IncrementalAudioSaver {
     pub fn new(meeting_folder: PathBuf, sample_rate: u32) -> Result<Self> {
-        Self::new_with_ffmpeg(
+        Self::new_with_timeouts(
             meeting_folder,
             sample_rate,
             find_existing_ffmpeg_path(),
             CHECKPOINT_ENCODE_TIMEOUT,
-            FINALIZE_TIMEOUT,
+            None,
         )
     }
 
@@ -135,6 +147,22 @@ impl IncrementalAudioSaver {
         ffmpeg_path: Option<PathBuf>,
         encode_timeout: Duration,
         finalize_timeout: Duration,
+    ) -> Result<Self> {
+        Self::new_with_timeouts(
+            meeting_folder,
+            sample_rate,
+            ffmpeg_path,
+            encode_timeout,
+            Some(finalize_timeout),
+        )
+    }
+
+    fn new_with_timeouts(
+        meeting_folder: PathBuf,
+        sample_rate: u32,
+        ffmpeg_path: Option<PathBuf>,
+        encode_timeout: Duration,
+        finalize_timeout_override: Option<Duration>,
     ) -> Result<Self> {
         let checkpoints_dir = meeting_folder.join(".checkpoints");
         if !checkpoints_dir.is_dir() {
@@ -155,11 +183,20 @@ impl IncrementalAudioSaver {
             total_samples: 0,
             ffmpeg_path,
             encode_timeout,
-            finalize_timeout,
+            finalize_timeout_override,
             encode_task: None,
             cancellation: CancellationToken::new(),
             realtime_encode_failed: false,
+            realtime_encode_failures: 0,
+            realtime_encode_retry_after: 0,
+            last_tail_snapshot_sample: 0,
             recovery_error: None,
+        })
+    }
+
+    fn effective_finalize_timeout(&self) -> Duration {
+        self.finalize_timeout_override.unwrap_or_else(|| {
+            finalize_timeout_for_duration(self.total_samples as f64 / self.sample_rate as f64)
         })
     }
 
@@ -174,8 +211,64 @@ impl IncrementalAudioSaver {
         if buffered >= self.checkpoint_interval_samples {
             self.save_checkpoint().await?;
             self.checkpoint_buffer.clear();
+        } else if self
+            .total_samples
+            .saturating_sub(self.last_tail_snapshot_sample)
+            >= self.sample_rate as u64
+        {
+            // 完整 checkpoint 仍保持原频率；这里只持久化其后的活跃尾部。
+            self.persist_active_tail().await;
         }
         Ok(())
+    }
+
+    async fn persist_active_tail(&mut self) {
+        let audio_data = self.buffered_samples();
+        if audio_data.is_empty() {
+            return;
+        }
+        self.last_tail_snapshot_sample = self.total_samples;
+        let base_sample = self.checkpoint_samples.iter().copied().sum::<u64>();
+        let tail_samples = audio_data.len() as u64;
+        let path = active_tail_path(&self.checkpoints_dir, base_sample);
+        let result = tokio::time::timeout(
+            TAIL_WRITE_TIMEOUT,
+            write_wav_recovery(&path, &audio_data, self.sample_rate),
+        )
+        .await;
+        match result {
+            Ok(Ok(())) => self.persist_recovery_manifest(Some(ActiveTailRecord {
+                base_sample,
+                samples: tail_samples,
+            })),
+            Ok(Err(error)) => warn!(
+                "Active tail snapshot failed; recording continues with recovery inputs preserved: path={} error={}",
+                path.display(),
+                error
+            ),
+            Err(_) => warn!(
+                "Active tail snapshot exceeded its {:.1}s bound; recording continues: path={}",
+                TAIL_WRITE_TIMEOUT.as_secs_f64(),
+                path.display()
+            ),
+        }
+    }
+
+    fn persist_recovery_manifest(&self, active_tail: Option<ActiveTailRecord>) {
+        let manifest = RecoveryManifest {
+            version: RECOVERY_MANIFEST_VERSION,
+            sample_rate: self.sample_rate,
+            chunk_samples: self.checkpoint_samples.clone(),
+            active_tail,
+        };
+        if let Err(error) = write_recovery_manifest(&self.checkpoints_dir, &manifest) {
+            // The WAV remains the authoritative recovery input. Without a
+            // manifest we fall back to the legacy (header-only) validation.
+            warn!(
+                "Recovery sample-count evidence could not be persisted; WAV inputs remain authoritative: {}",
+                error
+            );
+        }
     }
 
     fn buffered_samples(&self) -> Vec<f32> {
@@ -207,6 +300,15 @@ impl IncrementalAudioSaver {
         self.checkpoint_samples.push(audio_data.len() as u64);
         self.checkpoint_count += 1;
         self.next_chunk_index += 1;
+        self.last_tail_snapshot_sample = self.total_samples;
+        self.persist_recovery_manifest(None);
+        if let Err(error) = remove_active_tail_snapshots(&self.checkpoints_dir) {
+            // 旧 tail 的 base 已小于新完整 WAV 序列，恢复会忽略它；清理失败不影响主路径。
+            warn!(
+                "Active tail cleanup after durable checkpoint failed; stale offsets will be ignored: {}",
+                error
+            );
+        }
         info!(
             "Checkpoint WAV durable: index={} duration={:.3}s samples={} path={}",
             index,
@@ -227,11 +329,26 @@ impl IncrementalAudioSaver {
             return Ok(());
         }
         if self.realtime_encode_failed {
+            if self.realtime_encode_failures >= MAX_CONSECUTIVE_REALTIME_ENCODE_FAILURES {
+                info!(
+                    "Checkpoint encode deferred: index={} realtime retry limit reached; finalize will use authoritative WAV",
+                    index
+                );
+                return Ok(());
+            }
+            if self.next_chunk_index < self.realtime_encode_retry_after {
+                info!(
+                    "Checkpoint encode deferred: index={} circuit cooling until durable next_chunk_index={} (currently {})",
+                    index,
+                    self.realtime_encode_retry_after,
+                    self.next_chunk_index
+                );
+                return Ok(());
+            }
             info!(
-                "Checkpoint encode deferred: index={} realtime encoder circuit is open; finalize will retry from WAV",
-                index
+                "Checkpoint encoder entering half-open retry: index={} previous_failures={}",
+                index, self.realtime_encode_failures
             );
-            return Ok(());
         }
         let Some(program) = self.ffmpeg_path.clone() else {
             self.recovery_error =
@@ -277,20 +394,48 @@ impl IncrementalAudioSaver {
         result: std::result::Result<Result<()>, tokio::task::JoinError>,
     ) {
         match result {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                if self.realtime_encode_failed {
+                    info!("Checkpoint encoder half-open retry succeeded; circuit closed");
+                }
+                self.realtime_encode_failed = false;
+                self.realtime_encode_failures = 0;
+                self.realtime_encode_retry_after = 0;
+            }
             Ok(Err(e)) => {
-                let message = format!("checkpoint background encode/validation failed: {e}");
-                error!("❌ {}；WAV 保留，停止时允许重试", message);
-                self.realtime_encode_failed = true;
-                self.recovery_error = Some(message);
+                self.record_encode_failure(format!(
+                    "checkpoint background encode/validation failed: {e}"
+                ));
             }
             Err(e) => {
-                let message = format!("checkpoint background encode task join failed: {e}");
-                error!("❌ {}；WAV 保留，停止时允许重试", message);
-                self.realtime_encode_failed = true;
-                self.recovery_error = Some(message);
+                self.record_encode_failure(format!(
+                    "checkpoint background encode task join failed: {e}"
+                ));
             }
         }
+    }
+
+    fn record_encode_failure(&mut self, message: String) {
+        self.realtime_encode_failed = true;
+        self.realtime_encode_failures = self.realtime_encode_failures.saturating_add(1);
+        if self.realtime_encode_failures >= MAX_CONSECUTIVE_REALTIME_ENCODE_FAILURES {
+            self.realtime_encode_retry_after = u32::MAX;
+            error!(
+                "❌ {}；WAV 保留，连续 {} 次失败后停止实时重试，finalize 仍从 WAV 合成",
+                message, self.realtime_encode_failures
+            );
+        } else {
+            let exponent = self.realtime_encode_failures.saturating_sub(1).min(1);
+            let cooldown = REALTIME_ENCODE_RETRY_BASE_CHECKPOINTS
+                .saturating_mul(1 << exponent)
+                .min(REALTIME_ENCODE_RETRY_MAX_CHECKPOINTS);
+            self.realtime_encode_retry_after = self.next_chunk_index.saturating_add(cooldown);
+            error!(
+                "❌ {}；WAV 保留，将在 durable next_chunk_index={} 半开重试（连续失败 {} 次）",
+                message, self.realtime_encode_retry_after, self.realtime_encode_failures
+            );
+        }
+        self.recovery_error = Some(message);
     }
 
     /// wait=false 只回收已经完成的结果，绝不等待正在运行的编码器。
@@ -449,8 +594,15 @@ impl IncrementalAudioSaver {
 
     /// 成品验证成功后返回；绝不在此处删除 checkpoints，清理由历史状态提交方执行。
     pub async fn finalize(&mut self) -> Result<PathBuf> {
-        info!("Finalizing incremental recording: writer drained, flushing tail");
-        let budget = FinalizeBudget::new(self.finalize_timeout, self.cancellation.clone());
+        let expected_duration = self.total_samples as f64 / self.sample_rate as f64;
+        let finalize_timeout = self.effective_finalize_timeout();
+        info!(
+            "Finalizing incremental recording: writer drained, duration={:.3}s total_budget={:.1}s timeout_override={}",
+            expected_duration,
+            finalize_timeout.as_secs_f64(),
+            self.finalize_timeout_override.is_some()
+        );
+        let budget = FinalizeBudget::new(finalize_timeout, self.cancellation.clone());
         if !self.checkpoint_buffer.is_empty() {
             // 尾片只需持久化 WAV；最终完整序列会一次合成，不再启动额外分片编码。
             // 写盘同样受总预算与取消约束，超时后 TemporaryFileGuard 清理半成品。
@@ -483,7 +635,6 @@ impl IncrementalAudioSaver {
             self.join_encode_task_for_finalize(&budget).await?;
         }
 
-        let expected_duration = self.total_samples as f64 / self.sample_rate as f64;
         let checkpoint_durations = self
             .checkpoint_samples
             .iter()
@@ -494,11 +645,19 @@ impl IncrementalAudioSaver {
             .ffmpeg_path
             .clone()
             .ok_or_else(|| anyhow!("FFmpeg not found for final recovery/merge"))?;
+        // `total_samples` is the writer's independent sample count. It is a
+        // trusted expectation here (not a transcript-derived hint): every WAV
+        // sample received must be present in the recovered sequence.
+        let evidence = AudioDurationEvidence {
+            trusted_samples: Some(self.total_samples),
+            sample_rate: Some(self.sample_rate),
+            lower_bound_seconds: None,
+        };
         // 完整 WAV 一次合成；只有 WAV 不完整时才校验完整 MP4 快路径。
         recover_checkpoint_audio(
             &self.meeting_folder,
             &program,
-            Some(expected_duration),
+            &evidence,
             Some(self.next_chunk_index as usize),
             Some(&checkpoint_durations),
             &budget,
@@ -530,6 +689,14 @@ impl IncrementalAudioSaver {
 
     pub fn get_checkpoint_count(&self) -> u32 {
         self.checkpoint_count
+    }
+
+    pub fn total_sample_count(&self) -> u64 {
+        self.total_samples
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 }
 
@@ -601,7 +768,7 @@ async fn concat_and_encode_checkpoints(
     program: &Path,
     checkpoint_files: &[PathBuf],
     output: &Path,
-    expected_duration_seconds: Option<f64>,
+    evidence: &AudioDurationEvidence,
     budget: &FinalizeBudget,
     input_kind: &str,
 ) -> Result<f64> {
@@ -639,7 +806,7 @@ async fn concat_and_encode_checkpoints(
         os("-c:a"),
         os("aac"),
         os("-b:a"),
-        os("192k"),
+        os(VOICE_AAC_BITRATE),
         os("-ar"),
         os("48000"),
         os("-ac"),
@@ -668,11 +835,12 @@ async fn concat_and_encode_checkpoints(
         let measured = validate_audio_file_with_cancellable(
             program,
             temp_output.path(),
-            expected_duration_seconds,
+            None,
             budget.remaining()?,
             budget.cancellation.clone(),
         )
         .await?;
+        evidence.validate_measured_seconds(measured)?;
         budget.remaining()?;
         atomic_replace_file(temp_output.path(), output)?;
         info!("Finalize atomic replace committed: {}", output.display());
@@ -695,6 +863,269 @@ pub struct AudioRecoveryStatus {
     pub estimated_duration_seconds: f64,
     pub audio_file_path: Option<String>,
     pub message: String,
+    /// Authoritative sample count when recovery was validated from PCM WAV
+    /// inputs (or from trusted metadata that matched them).
+    #[serde(default)]
+    pub audio_samples: Option<u64>,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+}
+
+const RECOVERY_MANIFEST_FILE: &str = "recovery_manifest.json";
+const RECOVERY_MANIFEST_VERSION: u32 = 1;
+
+/// Independently recorded checkpoint sample counts.
+///
+/// The manifest is written after the corresponding WAV/active-tail file is
+/// durable. A manifest that lags behind the files is acceptable (the extra
+/// contiguous WAV is still real data), but a manifest that expects more
+/// chunks/tail samples than exist means a chunk is missing or truncated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryManifest {
+    version: u32,
+    sample_rate: u32,
+    #[serde(default)]
+    chunk_samples: Vec<u64>,
+    #[serde(default)]
+    active_tail: Option<ActiveTailRecord>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct ActiveTailRecord {
+    base_sample: u64,
+    samples: u64,
+}
+
+fn recovery_manifest_path(checkpoints_dir: &Path) -> PathBuf {
+    checkpoints_dir.join(RECOVERY_MANIFEST_FILE)
+}
+
+fn read_recovery_manifest(checkpoints_dir: &Path) -> Result<Option<RecoveryManifest>> {
+    let path = recovery_manifest_path(checkpoints_dir);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(anyhow!("Cannot read recovery manifest: {error}")),
+    };
+    let manifest: RecoveryManifest = serde_json::from_str(&raw)
+        .map_err(|error| anyhow!("Recovery manifest is corrupt: {error}"))?;
+    if manifest.version != RECOVERY_MANIFEST_VERSION {
+        return Err(anyhow!(
+            "Unsupported recovery manifest version {}",
+            manifest.version
+        ));
+    }
+    if manifest.sample_rate == 0 {
+        return Err(anyhow!("Recovery manifest has a zero sample rate"));
+    }
+    Ok(Some(manifest))
+}
+
+fn write_recovery_manifest(checkpoints_dir: &Path, manifest: &RecoveryManifest) -> Result<()> {
+    use std::io::Write;
+    let path = recovery_manifest_path(checkpoints_dir);
+    let tmp = checkpoints_dir.join(".recovery_manifest.json.tmp");
+    let bytes = serde_json::to_vec(manifest)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    atomic_replace_file(&tmp, &path)?;
+    Ok(())
+}
+
+fn duration_tolerance(seconds: f64) -> f64 {
+    (seconds.abs() * 0.03).max(1.5)
+}
+
+/// How a duration value may be used while validating recovered audio.
+///
+/// * `trusted_samples` is only written after the recording's PCM samples were
+///   counted independently; it must agree with the samples on disk.
+/// * `lower_bound_seconds` covers legacy `duration_seconds` values (old
+///   versions persisted transcript-end estimates here) and the last transcript
+///   sentence end. It is a LOWER BOUND only: a longer valid recording must
+///   never be rejected because text ended earlier.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AudioDurationEvidence {
+    pub trusted_samples: Option<u64>,
+    pub sample_rate: Option<u32>,
+    pub lower_bound_seconds: Option<f64>,
+}
+
+impl AudioDurationEvidence {
+    pub(crate) fn from_metadata_value(meta: &serde_json::Value) -> Self {
+        let samples = meta
+            .get("audio_samples")
+            .and_then(|value| value.as_u64())
+            .filter(|value| *value > 0);
+        let sample_rate = meta
+            .get("sample_rate")
+            .and_then(|value| value.as_u64())
+            .filter(|value| *value > 0)
+            .and_then(|value| u32::try_from(value).ok());
+        // A sample count is only trusted when the matching sample rate is
+        // present too; otherwise it cannot be compared with decoded audio.
+        let (trusted_samples, sample_rate) = match (samples, sample_rate) {
+            (Some(samples), Some(sample_rate)) => (Some(samples), Some(sample_rate)),
+            _ => (None, None),
+        };
+        let lower_bound_seconds = meta
+            .get("duration_seconds")
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite() && *value > 0.0);
+        Self {
+            trusted_samples,
+            sample_rate,
+            lower_bound_seconds,
+        }
+    }
+
+    pub(crate) fn add_lower_bound_hint(&mut self, seconds: Option<f64>) {
+        if let Some(seconds) = seconds.filter(|value| value.is_finite() && *value > 0.0) {
+            self.lower_bound_seconds = Some(
+                self.lower_bound_seconds
+                    .map(|current| current.max(seconds))
+                    .unwrap_or(seconds),
+            );
+        }
+    }
+
+    fn validate_lower_bound(&self, measured_seconds: f64) -> Result<()> {
+        if let Some(hint) = self
+            .lower_bound_seconds
+            .filter(|value| value.is_finite() && *value > 0.0)
+        {
+            let tolerance = duration_tolerance(hint);
+            if measured_seconds + tolerance < hint {
+                return Err(anyhow!(
+                    "Recovered audio is shorter than its duration hint: hint {:.2}s, measured {:.2}s (tolerance {:.2}s)",
+                    hint,
+                    measured_seconds,
+                    tolerance
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate authoritative PCM sample counts (`samples` at `sample_rate`).
+    pub(crate) fn validate_wav_samples(&self, samples: u64, sample_rate: u32) -> Result<()> {
+        if let (Some(expected), Some(expected_rate)) = (self.trusted_samples, self.sample_rate) {
+            if expected_rate != sample_rate {
+                return Err(anyhow!(
+                    "Recovered WAV sample rate {} Hz does not match trusted metadata {} Hz",
+                    sample_rate,
+                    expected_rate
+                ));
+            }
+            if samples != expected {
+                return Err(anyhow!(
+                    "Recovered WAV sample total does not match trusted metadata: expected {} samples, found {} samples",
+                    expected,
+                    samples
+                ));
+            }
+        }
+        self.validate_lower_bound(samples as f64 / sample_rate as f64)
+    }
+
+    /// Validate a decoded/measured duration (AAC output or an existing
+    /// `audio.mp4`). Trusted sample counts get the codec-padding tolerance;
+    /// lower bounds only reject audio that is clearly shorter than the hint.
+    pub(crate) fn validate_measured_seconds(&self, measured: f64) -> Result<()> {
+        if let (Some(expected), Some(expected_rate)) = (self.trusted_samples, self.sample_rate) {
+            let expected_seconds = expected as f64 / expected_rate as f64;
+            let tolerance = duration_tolerance(expected_seconds);
+            if (measured - expected_seconds).abs() > tolerance {
+                return Err(anyhow!(
+                    "Audio duration mismatch against trusted sample count: expected {:.3}s ({} samples @ {} Hz), decoded {:.3}s (tolerance {:.3}s)",
+                    expected_seconds,
+                    expected,
+                    expected_rate,
+                    measured,
+                    tolerance
+                ));
+            }
+        }
+        self.validate_lower_bound(measured)
+    }
+}
+
+pub(crate) fn audio_duration_evidence_from_metadata_value(
+    meta: &serde_json::Value,
+) -> AudioDurationEvidence {
+    AudioDurationEvidence::from_metadata_value(meta)
+}
+
+pub(crate) fn audio_duration_evidence_from_metadata_folder(
+    meeting_folder: &Path,
+) -> AudioDurationEvidence {
+    std::fs::read_to_string(meeting_folder.join("metadata.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|meta| AudioDurationEvidence::from_metadata_value(&meta))
+        .unwrap_or_default()
+}
+
+fn active_tail_path(checkpoints_dir: &Path, base_sample: u64) -> PathBuf {
+    checkpoints_dir.join(format!("active_tail_{base_sample}.recovery.wav"))
+}
+
+fn parse_active_tail_name(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    if name.contains(".tmp.") {
+        return None;
+    }
+    let digits = name
+        .strip_prefix("active_tail_")?
+        .strip_suffix(".recovery.wav")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn active_tail_snapshots(checkpoints_dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    if !checkpoints_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut snapshots = Vec::new();
+    for entry in std::fs::read_dir(checkpoints_dir)? {
+        let path = entry?.path();
+        if let Some(base_sample) = parse_active_tail_name(&path) {
+            snapshots.push((base_sample, path));
+        }
+    }
+    snapshots.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(snapshots)
+}
+
+fn matching_active_tail(checkpoints_dir: &Path, base_sample: u64) -> Result<Option<PathBuf>> {
+    let matching = active_tail_snapshots(checkpoints_dir)?
+        .into_iter()
+        .filter(|(snapshot_base, _)| *snapshot_base == base_sample)
+        .map(|(_, path)| path)
+        .collect::<Vec<_>>();
+    if matching.len() > 1 {
+        return Err(anyhow!(
+            "Duplicate active tail snapshots for base sample {base_sample}"
+        ));
+    }
+    Ok(matching.into_iter().next())
+}
+
+fn remove_active_tail_snapshots(checkpoints_dir: &Path) -> Result<()> {
+    for (_, path) in active_tail_snapshots(checkpoints_dir)? {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn active_tail_snapshot_count(checkpoints_dir: &Path) -> u32 {
+    active_tail_snapshots(checkpoints_dir)
+        .map(|snapshots| snapshots.len() as u32)
+        .unwrap_or(0)
 }
 
 fn recovery_files(checkpoints_dir: &Path, extension: &str) -> Vec<PathBuf> {
@@ -778,23 +1209,20 @@ fn scan_checkpoint_parts(checkpoints_dir: &Path) -> Result<Vec<CheckpointParts>>
     Ok(parts)
 }
 
-fn ensure_expected_total(expected: Option<f64>, measured: f64) -> Result<()> {
-    if let Some(expected) = expected.filter(|value| value.is_finite() && *value > 0.0) {
-        let tolerance = (expected * 0.03).max(1.5);
-        if (measured - expected).abs() > tolerance {
-            return Err(anyhow!(
-                "Checkpoint input duration mismatch: expected {:.3}s, got {:.3}s (tolerance {:.3}s)",
-                expected,
-                measured,
-                tolerance
-            ));
-        }
+#[derive(Debug, Clone, Copy)]
+struct WavInfo {
+    samples: u64,
+    sample_rate: u32,
+}
+
+impl WavInfo {
+    fn duration_seconds(self) -> f64 {
+        self.samples as f64 / self.sample_rate as f64
     }
-    Ok(())
 }
 
 /// 读取不可变 PCM WAV 的 fmt/data chunk，样本数必须与实际文件长度一致。
-fn wav_duration_seconds(path: &Path) -> Result<f64> {
+fn wav_info(path: &Path) -> Result<WavInfo> {
     let mut file = std::fs::File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut riff = [0u8; 12];
@@ -853,11 +1281,164 @@ fn wav_duration_seconds(path: &Path) -> Result<f64> {
     if data_bytes == 0 || block_align == 0 || data_bytes % block_align as u64 != 0 {
         return Err(anyhow!("WAV sample data is empty or misaligned"));
     }
-    let duration = data_bytes as f64 / block_align as f64 / sample_rate as f64;
-    if !duration.is_finite() || duration <= 0.0 {
+    let samples = data_bytes / block_align as u64;
+    let duration = samples as f64 / sample_rate as f64;
+    if samples == 0 || !duration.is_finite() || duration <= 0.0 {
         return Err(anyhow!("WAV has no valid duration"));
     }
-    Ok(duration)
+    Ok(WavInfo {
+        samples,
+        sample_rate,
+    })
+}
+
+fn wav_duration_seconds(path: &Path) -> Result<f64> {
+    wav_info(path).map(WavInfo::duration_seconds)
+}
+
+#[derive(Debug)]
+struct ValidatedWavSequence {
+    files: Vec<PathBuf>,
+    total_samples: u64,
+    sample_rate: u32,
+}
+
+#[derive(Debug)]
+struct RecoveredAudio {
+    measured_seconds: f64,
+    total_samples: Option<u64>,
+    sample_rate: Option<u32>,
+}
+
+/// Validate the full PCM recovery input: contiguous indices (enforced by
+/// `scan_checkpoint_parts`), consistent sample rates, a matching active tail
+/// whose base sample equals the committed sample total, and the independently
+/// recorded manifest sample counts when one exists.
+///
+/// Returns `Ok(None)` only when at least one checkpoint has no WAV and the
+/// MP4 fast path may be tried. A manifest that records more chunks or tail
+/// samples than exist is a hard error (missing/truncated input), not `None`.
+fn validated_wav_sequence(
+    checkpoints_dir: &Path,
+    parts: &[CheckpointParts],
+) -> Result<Option<ValidatedWavSequence>> {
+    if parts.iter().any(|part| part.wav.is_none()) {
+        return Ok(None);
+    }
+    let manifest = read_recovery_manifest(checkpoints_dir)?;
+    let mut files = Vec::with_capacity(parts.len());
+    let mut chunk_samples = Vec::with_capacity(parts.len());
+    let mut sample_rate = None::<u32>;
+    let mut total = 0u64;
+    for part in parts {
+        let wav = part.wav.as_ref().expect("checked above");
+        let info = wav_info(wav)
+            .map_err(|e| anyhow!("Checkpoint {} WAV is incomplete: {e}", part.index))?;
+        if sample_rate.is_some_and(|rate| rate != info.sample_rate) {
+            return Err(anyhow!(
+                "Checkpoint WAV sample rates differ across the sequence"
+            ));
+        }
+        sample_rate = Some(info.sample_rate);
+        total = total
+            .checked_add(info.samples)
+            .ok_or_else(|| anyhow!("Checkpoint WAV sample count overflow"))?;
+        files.push(wav.clone());
+        chunk_samples.push(info.samples);
+    }
+    if let Some(manifest) = manifest.as_ref() {
+        if let Some(rate) = sample_rate {
+            if rate != manifest.sample_rate {
+                return Err(anyhow!(
+                    "Recovery manifest sample rate {} Hz does not match checkpoint WAV {} Hz",
+                    manifest.sample_rate,
+                    rate
+                ));
+            }
+        }
+        if manifest.chunk_samples.len() > parts.len() {
+            return Err(anyhow!(
+                "Recovery manifest records {} checkpoints but only {} are present",
+                manifest.chunk_samples.len(),
+                parts.len()
+            ));
+        }
+        for (index, expected) in manifest.chunk_samples.iter().enumerate() {
+            if chunk_samples[index] != *expected {
+                return Err(anyhow!(
+                    "Checkpoint {} WAV has {} samples but the recovery manifest records {} samples",
+                    index,
+                    chunk_samples[index],
+                    expected
+                ));
+            }
+        }
+    }
+    // A tail at an offset ahead of the committed WAV samples means that some
+    // committed chunk is missing. A tail behind it is a stale snapshot that
+    // was already superseded by a newer durable checkpoint and must be ignored.
+    for (base, _) in active_tail_snapshots(checkpoints_dir)? {
+        if base > total {
+            return Err(anyhow!(
+                "Active tail base sample {} is ahead of committed WAV samples {}; committed chunks are missing",
+                base,
+                total
+            ));
+        }
+    }
+    let manifest_tail = manifest.as_ref().and_then(|value| value.active_tail);
+    if let Some(tail) = matching_active_tail(checkpoints_dir, total)? {
+        let tail_info = wav_info(&tail).map_err(|error| {
+            anyhow!("Active tail WAV at base sample {total} is incomplete: {error}")
+        })?;
+        if let Some(rate) = sample_rate {
+            if rate != tail_info.sample_rate {
+                return Err(anyhow!(
+                    "Active tail WAV sample rate does not match committed checkpoints"
+                ));
+            }
+        } else {
+            sample_rate = Some(tail_info.sample_rate);
+        }
+        if let Some(recorded) = manifest_tail {
+            if recorded.base_sample == total && tail_info.samples < recorded.samples {
+                // A manifest may lag one tail rewrite behind, but a tail with
+                // fewer samples than recorded means data was lost/truncated.
+                return Err(anyhow!(
+                    "Active tail WAV is shorter than the recovery manifest records: expected at least {} samples, found {}",
+                    recorded.samples,
+                    tail_info.samples
+                ));
+            }
+        }
+        info!(
+            "Active tail appended after committed WAV sequence: base_sample={} samples={} path={}",
+            total,
+            tail_info.samples,
+            tail.display()
+        );
+        total = total
+            .checked_add(tail_info.samples)
+            .ok_or_else(|| anyhow!("Checkpoint WAV sample count overflow"))?;
+        files.push(tail);
+    } else if let Some(recorded) = manifest_tail {
+        if recorded.base_sample == total {
+            return Err(anyhow!(
+                "Recovery manifest records an active tail at base sample {} ({} samples) but its snapshot is missing",
+                recorded.base_sample,
+                recorded.samples
+            ));
+        }
+    }
+    if files.is_empty() {
+        return Err(anyhow!("No audio checkpoint files found"));
+    }
+    let sample_rate = sample_rate.ok_or_else(|| anyhow!("No valid WAV sample rate"))?;
+    Ok(Some(ValidatedWavSequence {
+        files,
+        total_samples: total,
+        sample_rate,
+    }))
 }
 
 /// 返回 Some 仅表示 index 连续且每个分片都有结构完整、样本数可读的 WAV。
@@ -882,6 +1463,7 @@ fn complete_wav_sequence(parts: &[CheckpointParts]) -> Result<Option<(Vec<PathBu
 fn expected_mp4_durations(
     parts: &[CheckpointParts],
     checkpoint_durations: Option<&[f64]>,
+    manifest: Option<&RecoveryManifest>,
 ) -> Result<Vec<f64>> {
     if let Some(durations) = checkpoint_durations {
         if durations.len() != parts.len() || durations.iter().any(|value| *value <= 0.0) {
@@ -891,9 +1473,36 @@ fn expected_mp4_durations(
         }
         return Ok(durations.to_vec());
     }
+    if let Some(manifest) = manifest {
+        if manifest.chunk_samples.len() > parts.len() {
+            return Err(anyhow!(
+                "Recovery manifest records {} checkpoints but only {} are present",
+                manifest.chunk_samples.len(),
+                parts.len()
+            ));
+        }
+    }
     parts
         .iter()
-        .map(|part| {
+        .enumerate()
+        .map(|(index, part)| {
+            if let Some(manifest) = manifest {
+                if let Some(samples) = manifest.chunk_samples.get(index) {
+                    if let Some(wav) = part.wav.as_ref() {
+                        if let Ok(info) = wav_info(wav) {
+                            if info.samples != *samples {
+                                return Err(anyhow!(
+                                    "Checkpoint {} same-index WAV ({} samples) disagrees with the recovery manifest ({} samples)",
+                                    part.index,
+                                    info.samples,
+                                    samples
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(*samples as f64 / manifest.sample_rate as f64);
+                }
+            }
             part.wav
                 .as_ref()
                 .and_then(|path| wav_duration_seconds(path).ok())
@@ -912,17 +1521,14 @@ fn expected_mp4_durations(
 async fn recover_checkpoint_audio(
     meeting_folder: &Path,
     program: &Path,
-    expected_duration_seconds: Option<f64>,
+    evidence: &AudioDurationEvidence,
     expected_chunk_count: Option<usize>,
     checkpoint_durations: Option<&[f64]>,
     budget: &FinalizeBudget,
-) -> Result<f64> {
+) -> Result<RecoveredAudio> {
     budget.remaining()?;
     let checkpoints_dir = meeting_folder.join(".checkpoints");
     let parts = scan_checkpoint_parts(&checkpoints_dir)?;
-    if parts.is_empty() {
-        return Err(anyhow!("No audio checkpoint files found"));
-    }
     if expected_chunk_count.is_some_and(|count| count != parts.len()) {
         return Err(anyhow!(
             "Checkpoint tail/count is incomplete: writer expected {}, found {}",
@@ -931,34 +1537,50 @@ async fn recover_checkpoint_audio(
         ));
     }
     let output = meeting_folder.join("audio.mp4");
+    let manifest = read_recovery_manifest(&checkpoints_dir)?;
     let wav_candidate = complete_wav_sequence(&parts);
     match wav_candidate {
-        Ok(Some((files, durations))) => {
-            ensure_expected_total(expected_duration_seconds, durations.iter().sum())?;
+        Ok(Some(_)) => {
+            // The sequence has readable WAV headers. Tail continuity and
+            // manifest sample-count failures are hard errors: do NOT let the
+            // MP4 fallback hide a missing/truncated tail.
+            let plan = validated_wav_sequence(&checkpoints_dir, &parts)?
+                .ok_or_else(|| anyhow!("Complete WAV sequence disappeared during validation"))?;
+            evidence.validate_wav_samples(plan.total_samples, plan.sample_rate)?;
             info!(
                 "Finalize selected complete WAV path: {} chunks",
-                files.len()
+                plan.files.len()
             );
-            return concat_and_encode_checkpoints(
+            let measured = concat_and_encode_checkpoints(
                 program,
-                &files,
+                &plan.files,
                 &output,
-                expected_duration_seconds,
+                evidence,
                 budget,
                 "WAV",
             )
-            .await;
+            .await?;
+            return Ok(RecoveredAudio {
+                measured_seconds: measured,
+                total_samples: Some(plan.total_samples),
+                sample_rate: Some(plan.sample_rate),
+            });
         }
         Ok(None) => info!("Complete WAV sequence unavailable; checking complete MP4 fast path"),
         Err(e) => warn!("WAV sequence is incomplete; checking complete MP4 fast path: {e}"),
     }
 
+    if !active_tail_snapshots(&checkpoints_dir)?.is_empty() {
+        return Err(anyhow!(
+            "Active tail continuity cannot be verified without a complete WAV sequence; refusing MP4-only recovery"
+        ));
+    }
     if parts.iter().any(|part| part.mp4.is_none()) {
         return Err(anyhow!(
             "WAV sequence is incomplete and at least one checkpoint has no MP4; refusing partial recovery"
         ));
     }
-    let expected = expected_mp4_durations(&parts, checkpoint_durations)?;
+    let expected = expected_mp4_durations(&parts, checkpoint_durations, manifest.as_ref())?;
     let mut files = Vec::with_capacity(parts.len());
     for (part, expected) in parts.iter().zip(expected) {
         let mp4 = part.mp4.as_ref().expect("checked above");
@@ -988,15 +1610,13 @@ async fn recover_checkpoint_audio(
         "Finalize selected validated MP4 path: {} chunks",
         files.len()
     );
-    concat_and_encode_checkpoints(
-        program,
-        &files,
-        &output,
-        expected_duration_seconds,
-        budget,
-        "MP4",
-    )
-    .await
+    let measured =
+        concat_and_encode_checkpoints(program, &files, &output, evidence, budget, "MP4").await?;
+    Ok(RecoveredAudio {
+        measured_seconds: measured,
+        total_samples: evidence.trusted_samples,
+        sample_rate: evidence.sample_rate,
+    })
 }
 
 fn metadata_expected_duration(meeting_folder: &Path) -> Option<f64> {
@@ -1006,6 +1626,46 @@ fn metadata_expected_duration(meeting_folder: &Path) -> Option<f64> {
         .get("duration_seconds")
         .and_then(|value| value.as_f64())
         .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+/// 仅用于恢复预算估算；实际恢复仍会单独校验连续性和匹配 tail，损坏输入不会因此完成。
+fn checkpoint_wav_duration_seconds(checkpoints_dir: &Path) -> Option<f64> {
+    let parts = scan_checkpoint_parts(checkpoints_dir).ok()?;
+    let mut total = 0.0;
+    for part in parts {
+        if let Some(duration) = part
+            .wav
+            .as_ref()
+            .and_then(|path| wav_duration_seconds(path).ok())
+        {
+            total += duration;
+        }
+    }
+    if let Ok(snapshots) = active_tail_snapshots(checkpoints_dir) {
+        for (_, path) in snapshots {
+            if let Ok(duration) = wav_duration_seconds(&path) {
+                total += duration;
+            }
+        }
+    }
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
+fn recovery_timeout(meeting_folder: &Path, expected_duration_seconds: Option<f64>) -> Duration {
+    let checkpoints_dir = meeting_folder.join(".checkpoints");
+    // Legacy metadata may underestimate the duration (transcript-end
+    // estimate). The budget must fit the largest trustworthy observation:
+    // measured checkpoint WAV samples, not just the stale hint.
+    let duration = [
+        expected_duration_seconds,
+        metadata_expected_duration(meeting_folder),
+        checkpoint_wav_duration_seconds(&checkpoints_dir),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|value| value.is_finite() && *value > 0.0)
+    .reduce(f64::max);
+    finalize_timeout_for_duration(duration.unwrap_or(0.0))
 }
 
 async fn recover_audio_from_checkpoints_with(
@@ -1032,39 +1692,48 @@ async fn recover_audio_from_checkpoints_with_expected(
                 estimated_duration_seconds: 0.0,
                 audio_file_path: None,
                 message: format!("Recovery refused incomplete checkpoints; inputs preserved: {e}"),
+                audio_samples: None,
+                sample_rate: None,
             });
         }
     };
-    if parts.is_empty() {
+    let tail_count = active_tail_snapshot_count(&checkpoints_dir);
+    if parts.is_empty() && tail_count == 0 {
         return Ok(AudioRecoveryStatus {
             status: "none".to_string(),
             chunk_count: 0,
             estimated_duration_seconds: 0.0,
             audio_file_path: None,
             message: "No audio checkpoint files found".to_string(),
+            audio_samples: None,
+            sample_rate: None,
         });
     }
-    let chunk_count = parts.len() as u32;
+    let chunk_count = (parts.len() as u32).saturating_add(tail_count);
     let output = meeting_folder.join("audio.mp4");
-    let expected = expected_override
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .or_else(|| metadata_expected_duration(meeting_folder));
+    // `expected_override` (legacy metadata or last transcript end) and the
+    // metadata `duration_seconds` are lower-bound hints only. Only the
+    // explicit `audio_samples` field is a trusted expectation.
+    let mut evidence = audio_duration_evidence_from_metadata_folder(meeting_folder);
+    evidence.add_lower_bound_hint(expected_override);
     let budget = FinalizeBudget::new(timeout, CancellationToken::new());
     let result = match program {
         Some(program) => {
-            recover_checkpoint_audio(meeting_folder, &program, expected, None, None, &budget).await
+            recover_checkpoint_audio(meeting_folder, &program, &evidence, None, None, &budget).await
         }
         None => Err(anyhow!("FFmpeg not found for checkpoint recovery")),
     };
     match result {
-        Ok(duration) => Ok(AudioRecoveryStatus {
+        Ok(recovered) => Ok(AudioRecoveryStatus {
             status: "success".to_string(),
             chunk_count,
-            estimated_duration_seconds: duration,
+            estimated_duration_seconds: recovered.measured_seconds,
             audio_file_path: Some(output.to_string_lossy().to_string()),
             message: format!(
                 "Recovered and validated all {chunk_count} audio chunks in original order"
             ),
+            audio_samples: recovered.total_samples,
+            sample_rate: recovered.sample_rate,
         }),
         Err(e) => Ok(AudioRecoveryStatus {
             status: "failed".to_string(),
@@ -1074,19 +1743,28 @@ async fn recover_audio_from_checkpoints_with_expected(
             message: format!(
                 "Recovery failed; every input preserved and no partial audio is complete: {e}"
             ),
+            audio_samples: None,
+            sample_rate: None,
         }),
     }
 }
 
-/// 孤儿恢复把 metadata 或 transcripts 推导出的总时长显式传入，不接受“可解码即成功”。
+/// 孤儿恢复传入的时长是下界提示（旧版 metadata 或转写末句），不是上限；
+/// 真正的样本数校验来自连续 WAV / 匹配尾段 / 可信 `audio_samples` 元数据。
 pub(crate) async fn recover_audio_from_checkpoints_expected(
     meeting_folder: &Path,
     expected_duration_seconds: Option<f64>,
 ) -> Result<AudioRecoveryStatus> {
+    let timeout = recovery_timeout(meeting_folder, expected_duration_seconds);
+    info!(
+        "Starting bounded orphan audio recovery: expected_duration={:?} total_budget={:.1}s",
+        expected_duration_seconds,
+        timeout.as_secs_f64()
+    );
     recover_audio_from_checkpoints_with_expected(
         meeting_folder,
         find_existing_ffmpeg_path(),
-        FINALIZE_TIMEOUT,
+        timeout,
         expected_duration_seconds,
     )
     .await
@@ -1097,17 +1775,118 @@ pub async fn recover_audio_from_checkpoints(
     meeting_folder: String,
     _sample_rate: u32,
 ) -> Result<AudioRecoveryStatus, String> {
+    // A recovery started while an app-update session is active (or another
+    // recovery is running) could race the installer and finalize files under
+    // it. Keep the gate alive across the whole await.
+    let _recovery_guard = crate::app_lifecycle::try_begin_recovery().ok_or_else(|| {
+        "Application update or another recovery is already in progress".to_string()
+    })?;
+    let meeting_folder = Path::new(&meeting_folder);
+    let timeout = recovery_timeout(meeting_folder, None);
     info!(
-        "Starting bounded audio recovery for folder: {}",
-        meeting_folder
+        "Starting bounded audio recovery for folder: {} total_budget={:.1}s",
+        meeting_folder.display(),
+        timeout.as_secs_f64()
     );
-    recover_audio_from_checkpoints_with(
-        Path::new(&meeting_folder),
-        find_existing_ffmpeg_path(),
-        FINALIZE_TIMEOUT,
-    )
-    .await
-    .map_err(|e| e.to_string())
+    recover_audio_from_checkpoints_with(meeting_folder, find_existing_ffmpeg_path(), timeout)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Tri-state result of validating the PCM recovery inputs in `.checkpoints`.
+///
+/// `NoInputs` means there is nothing audio-related to validate (legacy
+/// completed dirs, text-only recordings). `Invalid` must never be collapsed
+/// into `NoInputs`: cleanup and orphan recovery both refuse to trust a
+/// standalone `audio.mp4` while invalid recovery inputs remain on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointSampleEvidence {
+    NoInputs,
+    Verified { samples: u64, sample_rate: u32 },
+    Invalid,
+}
+
+/// Exact sample count of a fully validated PCM WAV sequence (including a
+/// matching active tail), without treating validation failure as "no inputs".
+pub(crate) fn verified_checkpoint_sample_evidence(
+    meeting_folder: &Path,
+) -> CheckpointSampleEvidence {
+    let checkpoints_dir = meeting_folder.join(".checkpoints");
+    if !checkpoints_dir.exists() {
+        return CheckpointSampleEvidence::NoInputs;
+    }
+    let parts = match scan_checkpoint_parts(&checkpoints_dir) {
+        Ok(parts) => parts,
+        Err(_) => return CheckpointSampleEvidence::Invalid,
+    };
+    let tails = match active_tail_snapshots(&checkpoints_dir) {
+        Ok(tails) => tails,
+        Err(_) => return CheckpointSampleEvidence::Invalid,
+    };
+    let manifest = match read_recovery_manifest(&checkpoints_dir) {
+        Ok(manifest) => manifest,
+        Err(_) => return CheckpointSampleEvidence::Invalid,
+    };
+    let mut recognized = BTreeSet::new();
+    for part in &parts {
+        if let Some(path) = &part.wav {
+            recognized.insert(path.clone());
+        }
+        if let Some(path) = &part.mp4 {
+            recognized.insert(path.clone());
+        }
+    }
+    for (_, path) in &tails {
+        recognized.insert(path.clone());
+    }
+    let entries = match std::fs::read_dir(&checkpoints_dir) {
+        Ok(entries) => entries,
+        Err(_) => return CheckpointSampleEvidence::Invalid,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => return CheckpointSampleEvidence::Invalid,
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            // An unexpected directory/symlink inside `.checkpoints` may hold
+            // recovery material we cannot validate; never delete it blindly.
+            return CheckpointSampleEvidence::Invalid;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            return CheckpointSampleEvidence::Invalid;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.contains(".tmp.")
+            || lower.starts_with(".concat.")
+            || lower == RECOVERY_MANIFEST_FILE
+        {
+            continue;
+        }
+        // A WAV/MP4 leftover whose name was not indexed by the scanner is
+        // still recovery material. Never delete it based on "no inputs".
+        if (lower.ends_with(".wav") || lower.ends_with(".mp4")) && !recognized.contains(&path) {
+            return CheckpointSampleEvidence::Invalid;
+        }
+    }
+    let manifest_has_records = manifest
+        .as_ref()
+        .is_some_and(|m| !m.chunk_samples.is_empty() || m.active_tail.is_some());
+    if parts.is_empty() && tails.is_empty() {
+        return if manifest_has_records {
+            CheckpointSampleEvidence::Invalid
+        } else {
+            CheckpointSampleEvidence::NoInputs
+        };
+    }
+    match validated_wav_sequence(&checkpoints_dir, &parts) {
+        Ok(Some(plan)) => CheckpointSampleEvidence::Verified {
+            samples: plan.total_samples,
+            sample_rate: plan.sample_rate,
+        },
+        _ => CheckpointSampleEvidence::Invalid,
+    }
 }
 
 /// 只有调用方已经提交完成历史后才可调用；函数再次验证 metadata 与成品。
@@ -1128,11 +1907,66 @@ pub async fn cleanup_checkpoints_after_validated_history(meeting_folder: &Path) 
             "Refusing checkpoint cleanup: metadata is not completed"
         ));
     }
-    let expected = metadata
-        .get("duration_seconds")
-        .and_then(|v| v.as_f64())
-        .filter(|value| *value > 0.0);
-    validate_audio_file(&meeting_folder.join("audio.mp4"), expected).await?;
+    if metadata
+        .get("history_commit_state")
+        .and_then(|v| v.as_str())
+        == Some("pending")
+    {
+        return Err(anyhow!(
+            "Refusing checkpoint cleanup: history commit is still pending"
+        ));
+    }
+    let checkpoint_state = verified_checkpoint_sample_evidence(meeting_folder);
+    let text_only = metadata.get("audio_mode").and_then(|v| v.as_str()) == Some("text_only")
+        || metadata.get("has_audio").and_then(|v| v.as_bool()) == Some(false);
+    if text_only {
+        // Text-only completion never requires or deletes audio artifacts.
+        // Only an empty/temp-only checkpoint directory may be removed.
+        return match checkpoint_state {
+            CheckpointSampleEvidence::NoInputs => {
+                if checkpoints_dir.exists() {
+                    std::fs::remove_dir_all(&checkpoints_dir)?;
+                }
+                Ok(())
+            }
+            _ => Err(anyhow!(
+                "Refusing checkpoint cleanup: text-only metadata has audio recovery inputs"
+            )),
+        };
+    }
+    if matches!(checkpoint_state, CheckpointSampleEvidence::Invalid) {
+        return Err(anyhow!(
+            "Refusing checkpoint cleanup: checkpoint WAV/tail inputs are incomplete, corrupt or conflict with metadata; all inputs preserved"
+        ));
+    }
+    // Legacy `duration_seconds` (including old transcript-end estimates) is a
+    // lower-bound hint only; a longer valid recording must not be rejected.
+    let evidence = audio_duration_evidence_from_metadata_value(&metadata);
+    let measured = validate_audio_file(&meeting_folder.join("audio.mp4"), None).await?;
+    match checkpoint_state {
+        CheckpointSampleEvidence::Verified {
+            samples,
+            sample_rate,
+        } => {
+            // Trusted metadata (when present) must agree with the WAV samples.
+            evidence.validate_wav_samples(samples, sample_rate)?;
+            // The finished audio must ALSO directly match the verified WAV
+            // sample duration. Legacy metadata without audio_samples cannot
+            // skip this cross-check (a 3s MP4 must not delete a 12s WAV).
+            let sample_evidence = AudioDurationEvidence {
+                trusted_samples: Some(samples),
+                sample_rate: Some(sample_rate),
+                lower_bound_seconds: evidence.lower_bound_seconds,
+            };
+            sample_evidence.validate_measured_seconds(measured)?;
+        }
+        CheckpointSampleEvidence::NoInputs => {
+            evidence.validate_measured_seconds(measured)?;
+        }
+        CheckpointSampleEvidence::Invalid => {
+            unreachable!("invalid checkpoints are handled before audio validation")
+        }
+    }
     let checkpoints_dir = meeting_folder.join(".checkpoints");
     if checkpoints_dir.exists() {
         std::fs::remove_dir_all(&checkpoints_dir)?;
@@ -1155,7 +1989,8 @@ pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
 pub async fn has_audio_checkpoints(meeting_folder: String) -> Result<bool, String> {
     let checkpoints_dir = Path::new(&meeting_folder).join(".checkpoints");
     Ok(!recovery_files(&checkpoints_dir, ".mp4").is_empty()
-        || !recovery_files(&checkpoints_dir, ".recovery.wav").is_empty())
+        || !recovery_files(&checkpoints_dir, ".recovery.wav").is_empty()
+        || active_tail_snapshot_count(&checkpoints_dir) > 0)
 }
 
 #[cfg(test)]
@@ -1217,6 +2052,64 @@ mod tests {
             .output()
             .ok()
             .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    }
+
+    #[test]
+    fn production_finalize_uses_duration_budget_and_test_override_stays_short() {
+        let (_temp, production_folder) = folder("production dynamic finalize budget");
+        let mut production = IncrementalAudioSaver::new(production_folder, 48000).unwrap();
+        assert_eq!(production.effective_finalize_timeout(), FINALIZE_TIMEOUT);
+        production.total_samples = (7006.5 * 48000.0) as u64;
+        assert_eq!(
+            production.effective_finalize_timeout(),
+            finalize_timeout_for_duration(7006.5)
+        );
+
+        let (_temp, injected_folder) = folder("injected finalize budget");
+        let injected = IncrementalAudioSaver::new_with_ffmpeg(
+            injected_folder,
+            48000,
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            injected.effective_finalize_timeout(),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn production_recovery_budget_uses_metadata_then_wav_duration_fallback() {
+        let (_temp, folder) = folder("dynamic recovery budget");
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"duration_seconds":7006.5,"status":"recoverable"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            recovery_timeout(&folder, None),
+            finalize_timeout_for_duration(7006.5)
+        );
+        assert_eq!(
+            recovery_timeout(&folder, Some(7200.0)),
+            finalize_timeout_for_duration(7200.0)
+        );
+
+        std::fs::remove_file(folder.join("metadata.json")).unwrap();
+        let wav = folder.join(".checkpoints/audio_chunk_000.recovery.wav");
+        write_wav_recovery(&wav, &vec![0.2; 48000], 48000)
+            .await
+            .unwrap();
+        assert_eq!(
+            checkpoint_wav_duration_seconds(&folder.join(".checkpoints")),
+            Some(1.0)
+        );
+        assert_eq!(
+            recovery_timeout(&folder, None),
+            finalize_timeout_for_duration(1.0)
+        );
     }
 
     #[tokio::test]
@@ -1703,6 +2596,95 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    #[test]
+    fn realtime_encoder_backoff_is_bounded_and_success_resets_circuit() {
+        let (_temp, folder) = folder("realtime circuit state");
+        let mut saver = IncrementalAudioSaver::new_with_ffmpeg(
+            folder,
+            48000,
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        saver.next_chunk_index = 1;
+        saver.record_encode_failure("first injected failure".to_string());
+        assert!(saver.realtime_encode_failed);
+        assert_eq!(saver.realtime_encode_failures, 1);
+        assert_eq!(saver.realtime_encode_retry_after, 3);
+
+        saver.next_chunk_index = 3;
+        saver.record_encode_failure("second injected failure".to_string());
+        assert_eq!(saver.realtime_encode_failures, 2);
+        assert_eq!(saver.realtime_encode_retry_after, 7);
+
+        saver.next_chunk_index = 7;
+        saver.record_encode_failure("third injected failure".to_string());
+        assert_eq!(saver.realtime_encode_failures, 3);
+        assert_eq!(saver.realtime_encode_retry_after, u32::MAX);
+
+        saver.record_encode_result(Ok(Ok(())));
+        assert!(!saver.realtime_encode_failed);
+        assert_eq!(saver.realtime_encode_failures, 0);
+        assert_eq!(saver.realtime_encode_retry_after, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkpoint_encode_retries_after_cooldown_and_finalizes_from_preserved_wav() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let state = tempfile::tempdir().unwrap();
+        let failure_marker = state.path().join("first-encode-failed");
+        let script = fake_ffmpeg(&format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *audio_chunk_000.recovery.wav*)\n    if [ ! -f '{}' ]; then : > '{}'; exit 9; fi ;;\nesac\nexec '{}' \"$@\"\n",
+            failure_marker.display(),
+            failure_marker.display(),
+            program.display()
+        ));
+        let (_temp, folder) = folder("checkpoint half-open retry");
+        let mut saver = IncrementalAudioSaver::new_with_ffmpeg(
+            folder.clone(),
+            48000,
+            Some(script.path().to_path_buf()),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        saver.checkpoint_interval_samples = 4800;
+
+        saver.add_chunk(chunk(0.1, 48000, 0)).await.unwrap();
+        saver.reap_encode_task(true).await;
+        assert!(saver.realtime_encode_failed);
+        assert_eq!(saver.realtime_encode_retry_after, 3);
+        assert!(folder
+            .join(".checkpoints/audio_chunk_000.recovery.wav")
+            .is_file());
+        assert!(!folder.join(".checkpoints/audio_chunk_000.mp4").exists());
+
+        // 只推进一个 durable checkpoint 仍在冷却，不启动第二个并发/紧密重试。
+        saver.add_chunk(chunk(0.1, 48000, 1)).await.unwrap();
+        assert!(saver.encode_task.is_none());
+        assert!(!folder.join(".checkpoints/audio_chunk_001.mp4").exists());
+
+        // 第二个新 WAV 落盘后进入半开；脚本已恢复，本次编码与验证应成功。
+        saver.add_chunk(chunk(0.1, 48000, 2)).await.unwrap();
+        assert!(saver.encode_task.is_some());
+        saver.reap_encode_task(true).await;
+        assert!(!saver.realtime_encode_failed);
+        assert_eq!(saver.realtime_encode_failures, 0);
+        assert!(folder.join(".checkpoints/audio_chunk_002.mp4").is_file());
+
+        let output = saver.finalize().await.unwrap();
+        assert!(output.is_file());
+        assert!(saver.recovery_error.is_none());
+        for index in 0..3 {
+            assert!(folder
+                .join(format!(".checkpoints/audio_chunk_{index:03}.recovery.wav"))
+                .is_file());
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn one_transient_encode_timeout_does_not_stick_or_destroy_final_audio() {
@@ -2005,6 +2987,232 @@ mod tests {
         assert!(wav.is_file());
     }
 
+    #[tokio::test]
+    async fn committed_chunk_and_matching_active_tail_recover_in_original_order() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("committed chunk plus active tail");
+        let checkpoints = folder.join(".checkpoints");
+        let wav = checkpoints.join("audio_chunk_000.recovery.wav");
+        let tail_path = active_tail_path(&checkpoints, 96000);
+        {
+            let mut saver = IncrementalAudioSaver::new_with_ffmpeg(
+                folder.clone(),
+                48000,
+                None,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            saver.checkpoint_interval_samples = 96000;
+            saver.realtime_encode_failed = true;
+            saver.realtime_encode_failures = MAX_CONSECUTIVE_REALTIME_ENCODE_FAILURES;
+            let mut first = chunk(2.0, 48000, 0);
+            first.data.fill(0.1);
+            saver.add_chunk(first).await.unwrap();
+            let mut tail = chunk(1.0, 48000, 1);
+            tail.data.fill(0.65);
+            saver.add_chunk(tail).await.unwrap();
+            assert_eq!(wav_info(&wav).unwrap().samples, 96000);
+            assert_eq!(wav_info(&tail_path).unwrap().samples, 48000);
+            // 不调用 finalize，直接 drop writer，模拟快照落盘后的进程强杀。
+        }
+
+        let status = recover_audio_from_checkpoints_with_expected(
+            &folder,
+            Some(program),
+            Duration::from_secs(10),
+            Some(3.0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.status, "success", "{}", status.message);
+        assert_eq!(status.chunk_count, 2);
+        assert!((status.estimated_duration_seconds - 3.0).abs() < 0.2);
+        let decoded = crate::audio::decoder::decode_audio_file(&folder.join("audio.mp4")).unwrap();
+        assert!(decoded.samples.len() >= 144000);
+        assert!((decoded.samples[12000] - 0.1).abs() < 0.12);
+        assert!((decoded.samples[90000] - 0.1).abs() < 0.12);
+        let late = decoded.samples[decoded.samples.len() - 12000];
+        assert!((late - 0.65).abs() < 0.15, "尾部缺失或顺序错误: {late}");
+        assert!(wav.is_file() && tail_path.is_file(), "恢复后仍须保留输入");
+    }
+
+    #[tokio::test]
+    async fn active_tail_without_committed_chunks_recovers_short_crash() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("active tail only");
+        let tail_path = active_tail_path(&folder.join(".checkpoints"), 0);
+        write_wav_recovery(&tail_path, &vec![0.4f32; 24000], 48000)
+            .await
+            .unwrap();
+
+        let status = recover_audio_from_checkpoints_with_expected(
+            &folder,
+            Some(program),
+            Duration::from_secs(10),
+            Some(0.5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.status, "success", "{}", status.message);
+        assert_eq!(status.chunk_count, 1);
+        assert!((status.estimated_duration_seconds - 0.5).abs() < 0.2);
+        assert!(folder.join("audio.mp4").is_file());
+        assert!(tail_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn stale_active_tail_offset_is_ignored_and_never_duplicated() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("stale active tail");
+        let checkpoints = folder.join(".checkpoints");
+        let wav = checkpoints.join("audio_chunk_000.recovery.wav");
+        let stale_tail = active_tail_path(&checkpoints, 0);
+        write_wav_recovery(&wav, &vec![0.1f32; 48000], 48000)
+            .await
+            .unwrap();
+        write_wav_recovery(&stale_tail, &vec![0.65f32; 48000], 48000)
+            .await
+            .unwrap();
+
+        let mismatch = recover_audio_from_checkpoints_with_expected(
+            &folder,
+            Some(program.clone()),
+            Duration::from_secs(10),
+            Some(10.0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mismatch.status, "failed");
+        assert!(!folder.join("audio.mp4").exists());
+        assert!(wav.is_file() && stale_tail.is_file());
+
+        let status = recover_audio_from_checkpoints_with_expected(
+            &folder,
+            Some(program),
+            Duration::from_secs(10),
+            Some(1.0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.status, "success", "{}", status.message);
+        assert!((status.estimated_duration_seconds - 1.0).abs() < 0.2);
+        let decoded = crate::audio::decoder::decode_audio_file(&folder.join("audio.mp4")).unwrap();
+        let late = decoded.samples[decoded.samples.len() - 12000];
+        assert!((late - 0.1).abs() < 0.12, "旧尾部被重复拼接: {late}");
+    }
+
+    #[tokio::test]
+    async fn normal_finalize_converts_active_tail_to_checkpoint_and_removes_snapshot() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("finalize active tail");
+        let checkpoints = folder.join(".checkpoints");
+        let mut saver = IncrementalAudioSaver::new_with_ffmpeg(
+            folder.clone(),
+            48000,
+            Some(program.clone()),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        saver.checkpoint_interval_samples = 10 * 48000;
+        saver.realtime_encode_failed = true;
+        saver.realtime_encode_failures = MAX_CONSECUTIVE_REALTIME_ENCODE_FAILURES;
+        saver.add_chunk(chunk(1.0, 48000, 0)).await.unwrap();
+        let tail_path = active_tail_path(&checkpoints, 0);
+        assert_eq!(wav_info(&tail_path).unwrap().samples, 48000);
+        saver.add_chunk(chunk(0.5, 48000, 1)).await.unwrap();
+
+        let output = saver.finalize().await.unwrap();
+        assert!(checkpoints.join("audio_chunk_000.recovery.wav").is_file());
+        assert_eq!(active_tail_snapshot_count(&checkpoints), 0);
+        assert!(!tail_path.exists());
+        let measured =
+            validate_audio_file_with(&program, &output, Some(1.5), Duration::from_secs(10))
+                .await
+                .unwrap();
+        assert!((measured - 1.5).abs() < 0.2);
+        let decoded = crate::audio::decoder::decode_audio_file(&output).unwrap();
+        assert!(decoded.samples.len() >= 72000 && decoded.samples.len() < 96000);
+    }
+
+    #[tokio::test]
+    async fn truncated_matching_active_tail_is_recoverable_not_completed() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("truncated active tail");
+        let checkpoints = folder.join(".checkpoints");
+        let wav = checkpoints.join("audio_chunk_000.recovery.wav");
+        let tail_path = active_tail_path(&checkpoints, 48000);
+        write_wav_recovery(&wav, &vec![0.1f32; 48000], 48000)
+            .await
+            .unwrap();
+        write_wav_recovery(&tail_path, &vec![0.65f32; 24000], 48000)
+            .await
+            .unwrap();
+        let mut bytes = std::fs::read(&tail_path).unwrap();
+        bytes.truncate(bytes.len() - 100);
+        std::fs::write(&tail_path, bytes).unwrap();
+        let before = std::fs::read(&tail_path).unwrap();
+
+        let status = recover_audio_from_checkpoints_with_expected(
+            &folder,
+            Some(program),
+            Duration::from_secs(10),
+            Some(1.5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.status, "failed");
+        assert!(
+            status.message.contains("Active tail WAV"),
+            "{}",
+            status.message
+        );
+        assert!(!folder.join("audio.mp4").exists());
+        assert_eq!(std::fs::read(&tail_path).unwrap(), before);
+        assert!(wav.is_file());
+    }
+
+    #[tokio::test]
+    async fn active_tail_cannot_be_ignored_by_mp4_fallback() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("active tail with mp4 fallback");
+        let checkpoints = folder.join(".checkpoints");
+        let wav = checkpoints.join("audio_chunk_000.recovery.wav");
+        let mp4 = checkpoints.join("audio_chunk_000.mp4");
+        let tail_path = active_tail_path(&checkpoints, 48000);
+        write_wav_recovery(&wav, &vec![0.1f32; 48000], 48000)
+            .await
+            .unwrap();
+        encode_wav_checkpoint(
+            &program,
+            &wav,
+            &mp4,
+            Some(1.0),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(wav).unwrap();
+        std::fs::write(&tail_path, b"truncated active tail").unwrap();
+
+        let budget = FinalizeBudget::new(Duration::from_secs(10), CancellationToken::new());
+        let evidence = AudioDurationEvidence {
+            lower_bound_seconds: Some(1.5),
+            ..Default::default()
+        };
+        let error =
+            recover_checkpoint_audio(&folder, &program, &evidence, None, Some(&[1.0]), &budget)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("Active tail continuity"), "{error}");
+        assert!(!folder.join("audio.mp4").exists());
+        assert!(mp4.is_file() && tail_path.is_file());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn permanently_hung_concat_obeys_total_budget_kills_child_and_cleans_temporary_files() {
@@ -2150,6 +3358,7 @@ mod tests {
         saver.checkpoint_interval_samples = 30 * 48000;
         // 夹具生成阶段只写权威 WAV，避免把 120 次实时编码计入测试时长。
         saver.realtime_encode_failed = true;
+        saver.realtime_encode_failures = MAX_CONSECUTIVE_REALTIME_ENCODE_FAILURES;
         for index in 0..120u64 {
             saver.add_chunk(chunk(30.0, 48000, index)).await.unwrap();
         }
@@ -2158,6 +3367,7 @@ mod tests {
 
         // 单独挂一个真实可选 checkpoint encoder，确保正常 finalize 仍经历可选 join。
         saver.realtime_encode_failed = false;
+        saver.realtime_encode_failures = 0;
         saver.add_chunk(chunk(0.2, 48000, 120)).await.unwrap();
         saver.save_checkpoint_inner(true).await.unwrap();
         saver.checkpoint_buffer.clear();
@@ -2230,5 +3440,492 @@ mod tests {
             "one-hour fixture: elapsed={elapsed:?}, output={} bytes",
             folder.join("audio.mp4").metadata().unwrap().len()
         );
+    }
+
+    #[test]
+    fn legacy_duration_is_lower_bound_only_and_trusted_samples_must_match() {
+        let legacy = AudioDurationEvidence::from_metadata_value(&serde_json::json!({
+            "duration_seconds": 10.0,
+            "status": "recoverable"
+        }));
+        // 30s of continuous WAV with a 10s transcript-end estimate is valid.
+        assert!(legacy.validate_wav_samples(30 * 48000, 48000).is_ok());
+        assert!(legacy.validate_measured_seconds(30.0).is_ok());
+        // Clearly shorter than the hint is still rejected (truncated input).
+        assert!(legacy.validate_wav_samples(8 * 48000, 48000).is_err());
+        assert!(legacy.validate_measured_seconds(5.0).is_err());
+
+        let trusted = AudioDurationEvidence::from_metadata_value(&serde_json::json!({
+            "audio_samples": 30 * 48000,
+            "sample_rate": 48000,
+            "duration_seconds": 10.0
+        }));
+        assert!(trusted.validate_wav_samples(30 * 48000, 48000).is_ok());
+        assert!(trusted.validate_wav_samples(29 * 48000, 48000).is_err());
+        assert!(trusted.validate_wav_samples(30 * 48000, 44100).is_err());
+        assert!(trusted.validate_measured_seconds(30.02).is_ok());
+        assert!(trusted.validate_measured_seconds(20.0).is_err());
+        // audio_samples without a sample rate cannot be a trusted expectation.
+        let incomplete = AudioDurationEvidence::from_metadata_value(&serde_json::json!({
+            "audio_samples": 30 * 48000
+        }));
+        assert!(incomplete.trusted_samples.is_none());
+    }
+
+    #[tokio::test]
+    async fn manifest_detects_missing_trailing_and_reordered_checkpoint_samples() {
+        let (_temp, folder) = folder("manifest missing/reordered chunks");
+        let checkpoints = folder.join(".checkpoints");
+        write_wav_recovery(
+            &checkpoints.join("audio_chunk_000.recovery.wav"),
+            &vec![0.1; 48000],
+            48000,
+        )
+        .await
+        .unwrap();
+        write_recovery_manifest(
+            &checkpoints,
+            &RecoveryManifest {
+                version: RECOVERY_MANIFEST_VERSION,
+                sample_rate: 48000,
+                chunk_samples: vec![48000, 48000],
+                active_tail: None,
+            },
+        )
+        .unwrap();
+        let parts = scan_checkpoint_parts(&checkpoints).unwrap();
+        let error = validated_wav_sequence(&checkpoints, &parts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("records 2 checkpoints but only 1"),
+            "{error}"
+        );
+
+        // Now add a valid second chunk, but with a different sample count than
+        // the manifest records: reordered/replaced chunk bytes are detected.
+        write_wav_recovery(
+            &checkpoints.join("audio_chunk_001.recovery.wav"),
+            &vec![0.2; 96000],
+            48000,
+        )
+        .await
+        .unwrap();
+        let parts = scan_checkpoint_parts(&checkpoints).unwrap();
+        let error = validated_wav_sequence(&checkpoints, &parts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "Checkpoint 1 WAV has 96000 samples but the recovery manifest records 48000"
+            ),
+            "{error}"
+        );
+
+        write_recovery_manifest(
+            &checkpoints,
+            &RecoveryManifest {
+                version: RECOVERY_MANIFEST_VERSION,
+                sample_rate: 48000,
+                chunk_samples: vec![48000, 96000],
+                active_tail: None,
+            },
+        )
+        .unwrap();
+        let plan = validated_wav_sequence(&checkpoints, &parts)
+            .unwrap()
+            .expect("matching manifest must validate");
+        assert_eq!(plan.total_samples, 144000);
+        assert_eq!(plan.sample_rate, 48000);
+        assert_eq!(plan.files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn manifest_detects_truncated_or_missing_active_tail() {
+        let (_temp, folder) = folder("manifest truncated tail");
+        let checkpoints = folder.join(".checkpoints");
+        write_wav_recovery(
+            &checkpoints.join("audio_chunk_000.recovery.wav"),
+            &vec![0.1; 48000],
+            48000,
+        )
+        .await
+        .unwrap();
+        let tail = active_tail_path(&checkpoints, 48000);
+        write_wav_recovery(&tail, &vec![0.3; 48000], 48000)
+            .await
+            .unwrap();
+        write_recovery_manifest(
+            &checkpoints,
+            &RecoveryManifest {
+                version: RECOVERY_MANIFEST_VERSION,
+                sample_rate: 48000,
+                chunk_samples: vec![48000],
+                active_tail: Some(ActiveTailRecord {
+                    base_sample: 48000,
+                    samples: 48000,
+                }),
+            },
+        )
+        .unwrap();
+        let parts = scan_checkpoint_parts(&checkpoints).unwrap();
+        let plan = validated_wav_sequence(&checkpoints, &parts)
+            .unwrap()
+            .expect("matching tail must validate");
+        assert_eq!(plan.total_samples, 96000);
+
+        write_wav_recovery(&tail, &vec![0.3; 24000], 48000)
+            .await
+            .unwrap();
+        let error = validated_wav_sequence(&checkpoints, &parts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("shorter than the recovery manifest"),
+            "{error}"
+        );
+
+        std::fs::remove_file(&tail).unwrap();
+        let error = validated_wav_sequence(&checkpoints, &parts)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("snapshot is missing"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn saver_manifest_catches_missing_trailing_checkpoint_without_text_hint() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("writer manifest missing tail");
+        {
+            let mut saver = IncrementalAudioSaver::new_with_ffmpeg(
+                folder.clone(),
+                48000,
+                Some(program.clone()),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            saver.checkpoint_interval_samples = 48000;
+            for id in 0..2 {
+                saver.add_chunk(chunk(1.0, 48000, id)).await.unwrap();
+                saver.reap_encode_task(true).await;
+            }
+            // Drop without finalize: simulates a crash. The manifest records
+            // both 48000-sample checkpoints independently from any transcript.
+        }
+        let checkpoints = folder.join(".checkpoints");
+        let manifest = read_recovery_manifest(&checkpoints)
+            .unwrap()
+            .expect("writer must persist the sample-count manifest");
+        assert_eq!(manifest.chunk_samples, vec![48000, 48000]);
+        std::fs::remove_file(checkpoints.join("audio_chunk_001.recovery.wav")).unwrap();
+        std::fs::remove_file(checkpoints.join("audio_chunk_001.mp4")).unwrap();
+
+        let status = recover_audio_from_checkpoints_with_expected(
+            &folder,
+            Some(program),
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.status, "failed", "{}", status.message);
+        assert!(!folder.join("audio.mp4").exists());
+        assert!(checkpoints.join("audio_chunk_000.recovery.wav").is_file());
+    }
+
+    #[tokio::test]
+    async fn cleanup_accepts_long_audio_with_legacy_low_estimate_and_refuses_pending() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("cleanup legacy low estimate");
+        let source = folder.join("cleanup-source.wav");
+        write_wav_recovery(&source, &vec![0.2; 30 * 48000], 48000)
+            .await
+            .unwrap();
+        let output = folder.join("audio.mp4");
+        encode_wav_audio_with_cancellable(
+            &program,
+            &source,
+            &output,
+            Duration::from_secs(120),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"completed","duration_seconds":10.0,"sample_rate":48000,"history_commit_state":"pending"}"#,
+        )
+        .unwrap();
+
+        let pending = cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pending.contains("history commit is still pending"),
+            "{pending}"
+        );
+        assert!(folder.join(".checkpoints").exists());
+
+        // Legacy metadata: 10s was the old transcript-end estimate; the real
+        // 30s output must not be rejected as "too long".
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"completed","duration_seconds":10.0,"sample_rate":48000}"#,
+        )
+        .unwrap();
+        cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .expect("longer valid audio must satisfy a lower-bound-only legacy duration");
+        assert!(!folder.join(".checkpoints").exists());
+    }
+
+    #[tokio::test]
+    async fn trusted_metadata_sample_count_mismatch_is_rejected_not_tolerated() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("trusted sample mismatch");
+        write_wav_recovery(
+            &folder.join(".checkpoints/audio_chunk_000.recovery.wav"),
+            &vec![0.2; 48000],
+            48000,
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"recoverable","duration_seconds":1.0,"sample_rate":48000,"audio_samples":100000}"#,
+        )
+        .unwrap();
+        let status =
+            recover_audio_from_checkpoints_with(&folder, Some(program), Duration::from_secs(10))
+                .await
+                .unwrap();
+        assert_eq!(status.status, "failed");
+        assert!(
+            status.message.contains("trusted metadata"),
+            "{}",
+            status.message
+        );
+        assert!(!folder.join("audio.mp4").exists());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_sample_evidence_is_tri_state_not_collapsed_to_none() {
+        let (_temp, folder) = folder("tri-state checkpoint evidence");
+        let checkpoints = folder.join(".checkpoints");
+        assert_eq!(
+            verified_checkpoint_sample_evidence(&folder),
+            CheckpointSampleEvidence::NoInputs
+        );
+
+        write_wav_recovery(
+            &checkpoints.join("audio_chunk_000.recovery.wav"),
+            &vec![0.1; 48000],
+            48000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verified_checkpoint_sample_evidence(&folder),
+            CheckpointSampleEvidence::Verified {
+                samples: 48000,
+                sample_rate: 48000
+            }
+        );
+
+        // Missing index 1: must be Invalid, never NoInputs (which would let
+        // cleanup delete the residual WAV).
+        write_wav_recovery(
+            &checkpoints.join("audio_chunk_002.recovery.wav"),
+            &vec![0.2; 48000],
+            48000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verified_checkpoint_sample_evidence(&folder),
+            CheckpointSampleEvidence::Invalid
+        );
+
+        // Closing the gap makes the sequence valid again.
+        write_wav_recovery(
+            &checkpoints.join("audio_chunk_001.recovery.wav"),
+            &vec![0.15; 48000],
+            48000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verified_checkpoint_sample_evidence(&folder),
+            CheckpointSampleEvidence::Verified {
+                samples: 144000,
+                sample_rate: 48000
+            }
+        );
+
+        // A corrupt manifest also yields Invalid rather than falling back to
+        // "no inputs".
+        std::fs::write(
+            checkpoints.join(RECOVERY_MANIFEST_FILE),
+            b"{not valid manifest json",
+        )
+        .unwrap();
+        assert_eq!(
+            verified_checkpoint_sample_evidence(&folder),
+            CheckpointSampleEvidence::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_refuses_invalid_checkpoint_inputs_and_preserves_them() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("cleanup invalid checkpoint inputs");
+        let checkpoints = folder.join(".checkpoints");
+        let wav0 = checkpoints.join("audio_chunk_000.recovery.wav");
+        let wav2 = checkpoints.join("audio_chunk_002.recovery.wav");
+        write_wav_recovery(&wav0, &vec![0.1; 48000], 48000)
+            .await
+            .unwrap();
+        write_wav_recovery(&wav2, &vec![0.2; 48000], 48000)
+            .await
+            .unwrap();
+        let source = folder.join("cleanup-invalid-source.wav");
+        write_wav_recovery(&source, &vec![0.1; 48000], 48000)
+            .await
+            .unwrap();
+        encode_wav_audio_with_cancellable(
+            &program,
+            &source,
+            &folder.join("audio.mp4"),
+            Duration::from_secs(120),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"completed","duration_seconds":1.0,"sample_rate":48000,"audio_samples":48000,"history_commit_state":"committed"}"#,
+        )
+        .unwrap();
+        let before0 = std::fs::read(&wav0).unwrap();
+        let before2 = std::fs::read(&wav2).unwrap();
+
+        let error = cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("incomplete, corrupt or conflict"), "{error}");
+        assert!(checkpoints.exists());
+        assert_eq!(std::fs::read(&wav0).unwrap(), before0);
+        assert_eq!(std::fs::read(&wav2).unwrap(), before2);
+    }
+
+    #[tokio::test]
+    async fn cleanup_text_only_completion_never_requires_audio() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("text-only cleanup");
+        std::fs::create_dir_all(folder.join(".checkpoints")).unwrap();
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"completed","audio_file":"","audio_mode":"text_only","has_audio":false,"history_commit_state":"committed"}"#,
+        )
+        .unwrap();
+        assert!(!folder.join("audio.mp4").exists());
+        cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .expect("text-only completion must not require audio validation");
+        assert!(!folder.join(".checkpoints").exists());
+    }
+
+    #[tokio::test]
+    async fn direct_cleanup_rejects_short_audio_conflicting_with_full_wav() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("cleanup direct duration conflict");
+        let wav = folder.join(".checkpoints/audio_chunk_000.recovery.wav");
+        write_wav_recovery(&wav, &vec![0.1; 12 * 48000], 48000)
+            .await
+            .unwrap();
+        let short_source = folder.join("cleanup-short-source.wav");
+        write_wav_recovery(&short_source, &vec![0.1; 3 * 48000], 48000)
+            .await
+            .unwrap();
+        encode_wav_audio_with_cancellable(
+            &program,
+            &short_source,
+            &folder.join("audio.mp4"),
+            Duration::from_secs(120),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        // Legacy metadata without audio_samples: the direct WAV-vs-audio
+        // sample cross-check must still reject cleanup.
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"completed","sample_rate":48000,"history_commit_state":"committed"}"#,
+        )
+        .unwrap();
+        let before = std::fs::read(&wav).unwrap();
+        let error = cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Audio duration mismatch"), "{error}");
+        assert!(wav.exists());
+        assert_eq!(std::fs::read(&wav).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn direct_cleanup_removes_wav_only_when_audio_matches_verified_samples() {
+        let program = find_existing_ffmpeg_path().expect("测试需要本机 FFmpeg");
+        let (_temp, folder) = folder("cleanup direct consistent");
+        let wav = folder.join(".checkpoints/audio_chunk_000.recovery.wav");
+        write_wav_recovery(&wav, &vec![0.1; 12 * 48000], 48000)
+            .await
+            .unwrap();
+        let source = folder.join("cleanup-consistent-source.wav");
+        write_wav_recovery(&source, &vec![0.1; 12 * 48000], 48000)
+            .await
+            .unwrap();
+        encode_wav_audio_with_cancellable(
+            &program,
+            &source,
+            &folder.join("audio.mp4"),
+            Duration::from_secs(120),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"completed","sample_rate":48000,"history_commit_state":"committed"}"#,
+        )
+        .unwrap();
+        cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .expect("matching long MP4 and WAV may be cleaned");
+        assert!(!wav.exists());
+        assert!(!folder.join(".checkpoints").exists());
+    }
+
+    #[tokio::test]
+    async fn direct_cleanup_retains_wav_when_audio_cannot_be_decoded() {
+        let (_temp, folder) = folder("cleanup direct undecodable audio");
+        let wav = folder.join(".checkpoints/audio_chunk_000.recovery.wav");
+        write_wav_recovery(&wav, &vec![0.1; 48000], 48000)
+            .await
+            .unwrap();
+        std::fs::write(folder.join("audio.mp4"), b"not a decodable mp4").unwrap();
+        std::fs::write(
+            folder.join("metadata.json"),
+            r#"{"status":"completed","sample_rate":48000,"history_commit_state":"committed"}"#,
+        )
+        .unwrap();
+        assert!(cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .is_err());
+        assert!(wav.exists());
+        assert!(folder.join("audio.mp4").exists());
     }
 }

@@ -16,19 +16,6 @@ import { getBuildInfo } from '@/services/ipc'
 // 官网地址已挪到 @/lib/site 共享（欢迎弹窗 P2 也用）；保留再导出兼容旧引用
 export { OFFICIAL_WEBSITE_URL }
 
-/** 简单的 semver 比较：a > b 返回 true（与 UpdateBanner 口径一致）。 */
-function isNewer(a: string, b: string): boolean {
-  const pa = a.split('.').map((n) => parseInt(n, 10) || 0)
-  const pb = b.split('.').map((n) => parseInt(n, 10) || 0)
-  const len = Math.max(pa.length, pb.length)
-  for (let i = 0; i < len; i++) {
-    const x = pa[i] || 0
-    const y = pb[i] || 0
-    if (x !== y) return x > y
-  }
-  return false
-}
-
 /** 设置页「关于我们」：版本号 / 本版本新增功能（占位） / 检查更新 / 访问官网。 */
 export function AboutSection() {
   const t = useMessages()
@@ -137,12 +124,17 @@ export function AboutSection() {
                 </span>
               )}
               {phase.kind === 'installing' && <span className="text-muted-foreground">{t.setUpdInstalling}</span>}
+              {phase.kind === 'blocked' && (
+                <span className="text-amber-700 dark:text-amber-500">
+                  {phase.blockers.includes('owner_lost') ? t.setUpdOwnerLost : t.setUpdBlocked}
+                </span>
+              )}
               {phase.kind === 'error' && (
                 <span className="text-muted-foreground">{t.setAboutCheckFailed}</span>
               )}
             </div>
 
-            {phase.kind === 'available' && (
+            {(phase.kind === 'available' || phase.kind === 'blocked') && (
               <Button size="sm" className="shrink-0 gap-1.5" onClick={() => void updater.installNow()}>
                 <Download className="h-3.5 w-3.5" />
                 {t.setUpdNow}

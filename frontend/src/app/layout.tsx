@@ -7,9 +7,20 @@ import { AppShell } from '@/components/AppShell'
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="zh-CN" suppressHydrationWarning>
+      <head>
+        <link rel="stylesheet" href="/appearance.css" />
+        {/* Load the same local preference as the floating window before first paint. */}
+        <script src="/appearance.js" />
+      </head>
       <body className="h-screen overflow-hidden">
         <AppShell>{children}</AppShell>
-        <Toaster position="bottom-center" richColors closeButton className="pointer-events-none" />
+        <Toaster
+          position="bottom-center"
+          richColors
+          closeButton
+          className="pointer-events-none"
+          toastOptions={{ classNames: { closeButton: 'pointer-events-auto' } }}
+        />
       </body>
     </html>
   )

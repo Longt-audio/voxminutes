@@ -1,9 +1,18 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useRemoteCatalogStore } from '@/stores/remoteCatalogStore'
 import { toast } from 'sonner'
-import { Check, Copy, Sparkles } from 'lucide-react'
-import { apiUpdateSegmentText, getSpeakerNames, setSpeakerName, summaryLoad, getOfflineRecognitionInfo } from '@/services/ipc'
+import { BookOpen, Check, Copy, Sparkles } from 'lucide-react'
+import {
+  apiUpdateSegmentText,
+  getSpeakerNames,
+  setSpeakerName,
+  summaryLoad,
+  getOfflineRecognitionInfo,
+  getRetranscriptionQueue,
+  recoverRetranscriptionOutputsLocally,
+} from '@/services/ipc'
 import type { RecordingDetails, RetranscriptionPartial } from '@/types'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -13,6 +22,13 @@ import { ExportMenu } from './ExportMenu'
 import { SummaryDialog } from './SummaryDialog'
 import { SummaryResultDialog } from './SummaryResultDialog'
 import { formatSegmentTime } from './format'
+import {
+  formatMissingRanges,
+  isPartialOfflineResult,
+  parseMissingRanges,
+  recoveryFailureMessageKey,
+  selectDetailRecoveryJob,
+} from '@/lib/retranscriptionQueue'
 import { RecordingAudioPlayer, type RecordingAudioPlayerHandle } from './RecordingAudioPlayer'
 
 export type ResultTab = 'realtime' | 'offline'
@@ -61,6 +77,9 @@ export function RecordingDetail({
   // 上游告警（内容风控部分拦截 / 档位降级 / 部分分片失败）：持久展示，避免用户
   // 把「结果不完整」当成软件故障（toast 一闪而过，看不到第二次）
   const [offlineWarnings, setOfflineWarnings] = useState<string[]>([])
+  const [partialJobId, setPartialJobId] = useState<string | null>(null)
+  const [recoveringPartial, setRecoveringPartial] = useState(false)
+  const [recoveryRefreshTick, setRecoveryRefreshTick] = useState(0)
   // 「复制文本」按钮的已复制态（1.5s 后复位）
   const [copied, setCopied] = useState(false)
   const [summaryOpen, setSummaryOpen] = useState(false)
@@ -87,6 +106,9 @@ export function RecordingDetail({
   const realtimeSegments = details?.segments.filter((s) => s.source !== 'offline_asr') ?? []
   const offlineSegments = details?.segments.filter((s) => s.source === 'offline_asr') ?? []
   const segments = activeTab === 'realtime' ? realtimeSegments : offlineSegments
+  const offlinePartial = details ? isPartialOfflineResult(details) : false
+  const offlineMissingText =
+    details && offlinePartial ? formatMissingRanges(parseMissingRanges(details.offline_missing_ranges)) : ''
 
   useEffect(() => {
     setActiveSegmentId(null)
@@ -165,6 +187,32 @@ export function RecordingDetail({
     }
   }, [details])
 
+  // P1-4：按该录音所有任务的最新 updated_at/created_at 选出最新任务，仅当它
+  // 仍有未消费的恢复 sidecar 才返回 id（offline_result_job_id 不再作为门槛：
+  // 新任务 B 待补写时，即使官方稿仍属于旧任务 A，也必须让 B 可恢复）。
+  // 若之后的完整稿 B 已成功，旧的 recoverable A 不能覆盖 B，因此返回 null。
+  // Full-result 保存失败时 DB 的 offline_* 可能仍是旧值，所以对所有详情都查队列。
+  useEffect(() => {
+    if (!details) {
+      setPartialJobId(null)
+      return
+    }
+    let cancelled = false
+    setPartialJobId(null)
+    getRetranscriptionQueue()
+      .then((jobs) => {
+        if (!cancelled) {
+          setPartialJobId(selectDetailRecoveryJob(jobs, details.id)?.id ?? null)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPartialJobId(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [details, recoveryRefreshTick])
+
   // 当前 tab 是否已有保存过的会议纪要
   const refreshSavedSummary = useCallback(() => {
     if (!details) return
@@ -177,19 +225,16 @@ export function RecordingDetail({
     refreshSavedSummary()
   }, [refreshSavedSummary])
 
-  // 离线模型 id → 显示名（与网关目录显示名对齐；未知 id 原样显示）
-  const OFFLINE_MODEL_LABELS: Record<string, string> = {
-    'qwen-audio-3.0-asr-flash-filetrans': 'Qwen-ASR',
-    'qwen-audio-3.0-asr-flash': 'Qwen-ASR',
-    'doubao-asr-file-2.0': 'Doubao-ASR',
-    'mimo-v2.5-asr': 'MIMO-ASR',
-    'deepgram-nova-3': 'Deepgram-ASR',
-    'gpt-4o-mini-transcribe': 'GPT-4o mini Transcribe',
+  // 活跃云模型使用当前目录名，已下架历史记录保留原始 ID，避免错标为新型号。
+  const remoteLabel = useRemoteCatalogStore((s) =>
+    s.models.find((m) => m.kind === 'asr' && m.id === retranscribedModel)?.display_name?.trim()
+  )
+  const localLabels: Record<string, string> = {
     'sense-voice': `SenseVoice${t.mdLocalSuffix}`,
     'x-asr-480ms': `X-ASR${t.mdLocalSuffix}`,
   }
   const retranscribedModelLabel = retranscribedModel
-    ? (OFFLINE_MODEL_LABELS[retranscribedModel] ?? retranscribedModel)
+    ? remoteLabel || localLabels[retranscribedModel] || retranscribedModel
     : ''
 
   /** mm:ss（音频时长展示） */
@@ -276,6 +321,26 @@ export function RecordingDetail({
     }
   }
 
+  /** P1-4：只把已产生的部分输出在本地补存完成，不调用云端、不重新计费。 */
+  const handleRecoverPartial = async () => {
+    if (!partialJobId || recoveringPartial) return
+    setRecoveringPartial(true)
+    try {
+      await recoverRetranscriptionOutputsLocally(partialJobId)
+      toast.success(t.histQueueLocalRecoveryDone)
+      setRecoveryRefreshTick((v) => v + 1)
+      onChanged()
+    } catch (e) {
+      // A recovery_conflict keeps the sidecar entry visible (official draft
+      // changed/user edits preserved); stale entries disappear on refresh.
+      toast.error(t[recoveryFailureMessageKey(e)])
+      setRecoveryRefreshTick((v) => v + 1)
+      onChanged()
+    } finally {
+      setRecoveringPartial(false)
+    }
+  }
+
   const switchTab = (tab: ResultTab) => {
     if (onTabChange) onTabChange(tab)
     else setInnerTab(tab)
@@ -296,7 +361,7 @@ export function RecordingDetail({
     )
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col rounded-lg border bg-card shadow-sm p-3">
+    <div className="flex-1 min-h-0 flex flex-col px-2">
       {loading ? (
         <div className="flex-1 flex items-center justify-center text-sm text-muted-foreground">
           {t.comLoading}
@@ -308,8 +373,8 @@ export function RecordingDetail({
       ) : (
         <>
           {/* tab 栏 + 当前 tab 的导出按钮（导出内容与 tab 对应） */}
-          <div className="shrink-0 flex items-end justify-between gap-2 border-b border-border/60 mb-1">
-            <div className="flex gap-4">
+          <div className="shrink-0 flex flex-wrap items-end justify-between gap-x-2 gap-y-1 border-b border-border/60 mb-1">
+            <div className="flex gap-2 lg:gap-4">
               <button className={tabCls('realtime')} onClick={() => switchTab('realtime')}>
                 {t.histTabRealtime}
               </button>
@@ -317,7 +382,47 @@ export function RecordingDetail({
                 {t.histTabOffline}
               </button>
             </div>
-            <div className="pb-1.5">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5 pb-1">
+              <Button
+                size="sm"
+                variant="outline"
+                className="gap-1.5 px-2 text-accent-foreground lg:px-3"
+                disabled={segments.length === 0}
+                title={segments.length === 0 ? t.sumNoTranscript : undefined}
+                onClick={() => setSummaryOpen(true)}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {t.sumButton}
+              </Button>
+              {/* 复制当前 tab 的语音识别结果（与总结按钮并列，实时/离线两个 tab 都有） */}
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5 px-2 lg:px-3"
+                disabled={segments.length === 0}
+                title={t.histCopyTranscriptHint}
+                onClick={handleCopyTranscript}
+              >
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? t.histCopied : t.histCopyTranscript}
+              </Button>
+              {hasSavedSummary && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  title={t.sumViewSaved}
+                  aria-label={t.sumViewSaved}
+                  className="px-2 lg:px-3"
+                  onClick={() => {
+                    setResultGenerate(null)
+                    setResultOpen(true)
+                  }}
+                >
+                  <BookOpen aria-hidden className="size-3.5 lg:hidden" />
+                  <span className="hidden lg:inline">{t.sumViewSaved}</span>
+                </Button>
+              )}
+
               <ExportMenu
                 key={activeTab}
                 recordingId={details.id}
@@ -327,23 +432,25 @@ export function RecordingDetail({
             </div>
           </div>
 
-          {/* 两个结果 tab 共用同一播放器；放在条件内容外，切 tab 不暂停、不丢进度。 */}
-          <div className="mb-1 shrink-0">
-            <RecordingAudioPlayer
-              ref={playerRef}
-              recordingId={details.id}
-              audioPath={details.audio_path}
-              recordingStatus={details.status}
-              segments={segments}
-              onActiveSegmentChange={handleActiveSegmentChange}
-              followPlayback={followPlayback}
-              onFollowPlaybackChange={setFollowPlayback}
-            />
-          </div>
+          {/* 两个结果 tab 共用同一播放器；放在条件内容外，切 tab 不暂停、不丢进度。仅后台保存期间隐藏。 */}
+          {details.status !== 'saving_audio' && (
+            <div className="mb-1 shrink-0">
+              <RecordingAudioPlayer
+                ref={playerRef}
+                recordingId={details.id}
+                audioPath={details.audio_path}
+                recordingStatus={details.status}
+                segments={segments}
+                onActiveSegmentChange={handleActiveSegmentChange}
+                followPlayback={followPlayback}
+                onFollowPlaybackChange={setFollowPlayback}
+              />
+            </div>
+          )}
 
           {/* 离线 tab：显示实际用于离线识别的模型 + 音频时长 + 识别耗时（metadata.json 记录） */}
           {activeTab === 'offline' && (retranscribedModelLabel || offlineDurationSec > 0) && (
-            <p className="shrink-0 px-1 pb-1 text-[11px] text-muted-foreground">
+            <p className="shrink-0 px-1 pb-1 text-xs text-muted-foreground">
               {retranscribedModelLabel
                 ? `${t.histOfflineAsrModelLabel}：${retranscribedModelLabel}`
                 : ''}
@@ -354,58 +461,79 @@ export function RecordingDetail({
             </p>
           )}
 
+          {/* P1-4：部分离线结果不是完整完成，显示缺失区间并提供仅本地恢复入口 */}
+          {activeTab === 'offline' && details && offlinePartial && (
+            <div
+              role="alert"
+              className="shrink-0 mx-1 mb-1 rounded-md border border-amber-300/70 bg-amber-50 px-3 py-2"
+            >
+              <p className="text-xs font-medium text-amber-900">⚠️ {t.histOfflinePartialTitle}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-amber-900/90">{t.histOfflinePartialBody}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-amber-900/90">
+                {offlineMissingText
+                  ? t.histQueuePartialMissing.replace('{ranges}', offlineMissingText)
+                  : t.histQueuePartialNoRanges}
+              </p>
+              {(details.has_preserved_complete_draft === true ||
+                details.offline_result_status === 'partial_preserved') && (
+                <p className="mt-0.5 text-xs leading-relaxed text-amber-900/90">
+                  {t.histOfflinePartialOldPreserved}
+                </p>
+              )}
+              {partialJobId && (
+                <div className="mt-1">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-xs"
+                    disabled={recoveringPartial}
+                    onClick={() => void handleRecoverPartial()}
+                  >
+                    {recoveringPartial ? t.comLoading : t.histQueueRecoverLocally}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* P1-4 follow-up：完整结果保存失败但本地恢复了 sidecar/checkpoint；只允许本地恢复，不提供云端重试 */}
+          {activeTab === 'offline' && details && !offlinePartial && partialJobId && (
+            <div
+              role="alert"
+              className="shrink-0 mx-1 mb-1 rounded-md border border-amber-300/70 bg-amber-50 px-3 py-2"
+            >
+              <p className="text-xs font-medium text-amber-900">⚠️ {t.histOfflineRecoveryTitle}</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-amber-900/90">
+                {t.histOfflineRecoveryBody}
+              </p>
+              <div className="mt-1">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-xs"
+                  disabled={recoveringPartial}
+                  onClick={() => void handleRecoverPartial()}
+                >
+                  {recoveringPartial ? t.comLoading : t.histQueueRecoverLocally}
+                </Button>
+              </div>
+            </div>
+          )}
+
           {/* 离线 tab：上游告警（内容风控部分拦截 / 档位降级 / 部分分片失败）。
               明确写「不是软件故障」并给出建议，避免用户误会。 */}
           {activeTab === 'offline' && offlineWarnings.length > 0 && (
             <div className="shrink-0 mx-1 mb-1 rounded-md border border-amber-300/70 bg-amber-50 px-3 py-2">
-              <p className="text-[11px] font-medium text-amber-900">⚠️ {t.histOfflineWarningsTitle}</p>
+              <p className="text-xs font-medium text-amber-900">⚠️ {t.histOfflineWarningsTitle}</p>
               <ul className="mt-0.5 list-disc pl-4 space-y-0.5">
                 {offlineWarnings.map((w, i) => (
-                  <li key={i} className="text-[11px] leading-relaxed text-amber-900/90">
+                  <li key={i} className="text-xs leading-relaxed text-amber-900/90">
                     {w}
                   </li>
                 ))}
               </ul>
             </div>
           )}
-
-          {/* 会议总结行：生成入口 + 查看已保存（模板选择在总结弹窗内进行） */}
-          <div className="shrink-0 flex items-center gap-2 py-2">
-            <Button
-              size="sm"
-              className="gap-1.5"
-              disabled={segments.length === 0}
-              title={segments.length === 0 ? t.sumNoTranscript : undefined}
-              onClick={() => setSummaryOpen(true)}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              {t.sumButton}
-            </Button>
-            {/* 复制当前 tab 的语音识别结果（与总结按钮并列，实时/离线两个 tab 都有） */}
-            <Button
-              variant="outline"
-              size="sm"
-              className="gap-1.5"
-              disabled={segments.length === 0}
-              title={t.histCopyTranscriptHint}
-              onClick={handleCopyTranscript}
-            >
-              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? t.histCopied : t.histCopyTranscript}
-            </Button>
-            {hasSavedSummary && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setResultGenerate(null)
-                  setResultOpen(true)
-                }}
-              >
-                {t.sumViewSaved}
-              </Button>
-            )}
-          </div>
 
           <div
             ref={transcriptListRef}
@@ -445,6 +573,7 @@ export function RecordingDetail({
                       <input
                         autoFocus
                         className="w-20 bg-transparent text-xs outline-none"
+                        aria-label={t.histSpeakerRename}
                         value={speakerDraft}
                         onChange={(e) => setSpeakerDraft(e.target.value)}
                         onBlur={() => handleSpeakerRename(id)}
@@ -459,7 +588,7 @@ export function RecordingDetail({
                       key={id}
                       type="button"
                       title={t.histSpeakerRename}
-                      className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/50 px-2 py-0.5 text-xs text-foreground/80 hover:border-primary/40 hover:bg-primary/5 transition-colors"
+                      className="inline-flex items-center gap-1 rounded-full bg-accent px-2.5 py-1 text-xs text-accent-foreground hover:bg-primary/10 transition-colors"
                       onClick={() => {
                         setRenamingSpeakerId(id)
                         setSpeakerDraft(speakerNames[id] ?? '')
@@ -469,6 +598,7 @@ export function RecordingDetail({
                     </button>
                   )
                 )}
+                <span className="text-xs text-muted-foreground">{t.histSpeakerRename}</span>
               </div>
             )}
             {segments.length === 0 ? (
@@ -481,10 +611,10 @@ export function RecordingDetail({
                   </div>
                   {liveSegments.map((seg) => (
                     <div key={seg.chunk_index} className="flex items-start gap-3 px-2 py-1.5 rounded-md">
-                      <span className="min-w-[50px] shrink-0 mt-0.5 text-right text-xs tabular-nums text-muted-foreground/60">
+                      <span className="min-w-[50px] shrink-0 mt-0.5 text-right text-xs tabular-nums text-muted-foreground">
                         {formatSegmentTime(seg.start_ms)}
                       </span>
-                      <p className="flex-1 min-w-0 text-sm leading-relaxed text-muted-foreground/70">{seg.text}</p>
+                      <p className="flex-1 min-w-0 text-sm leading-relaxed text-muted-foreground">{seg.text}</p>
                     </div>
                   ))}
                 </div>
@@ -492,7 +622,7 @@ export function RecordingDetail({
                 // 识别进行中但还没有任何 chunk 落定（远程批量模型把整段音频合成
                 // 1 个 chunk，中途不会有增量结果）：显示等待态 + 已等待秒数，
                 // 而不是误导性的「暂无离线识别结果」
-                <div className="mt-1 rounded-md border border-primary/20 bg-primary/5 px-4 py-3">
+                <div className="mt-1 rounded-lg bg-accent px-4 py-3">
                   <div className="flex items-center gap-2 text-sm font-medium">
                     <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-primary/30 border-t-primary" />
                     {t.histRetranscribing}
@@ -502,14 +632,14 @@ export function RecordingDetail({
                   </div>
                 </div>
               ) : activeTab === 'offline' ? (
-                <div className="mt-1 rounded-md border border-primary/20 bg-primary/5 px-4 py-3">
+                <div className="mt-1 rounded-lg bg-accent px-4 py-3">
                   <div className="text-sm font-medium">{t.histOfflineEmptyTitle}</div>
                   <div className="mt-0.5 text-sm text-muted-foreground">
                     {t.histOfflineEmptyHint}
                   </div>
                 </div>
               ) : details.status === 'pending' ? (
-                <div className="mt-1 rounded-md border border-primary/20 bg-primary/5 px-4 py-3">
+                <div className="mt-1 rounded-lg bg-accent px-4 py-3">
                   <div className="text-sm font-medium">{t.histPendingTitle}</div>
                   <div className="mt-0.5 text-sm text-muted-foreground">
                     {t.histPendingHint}
@@ -548,8 +678,8 @@ export function RecordingDetail({
                       else segmentRefs.current.delete(seg.id)
                     }}
                     className={cn(
-                      'flex items-start gap-3 rounded-md border border-transparent px-2 py-1.5 hover:bg-muted/60',
-                      activeSegmentId === seg.id && 'border-primary/20 bg-primary/10 hover:bg-primary/10',
+                      'flex items-start gap-3 rounded-md px-2 py-2 hover:bg-muted/60',
+                      activeSegmentId === seg.id && 'bg-accent/60 hover:bg-accent',
                     )}
                     aria-current={activeSegmentId === seg.id ? 'true' : undefined}
                     title={`${t.histAudioSeekSegment} · ${t.histDoubleClickEdit}`}
@@ -580,7 +710,7 @@ export function RecordingDetail({
                     <button
                       type="button"
                       className={cn(
-                        'mt-0.5 min-w-[50px] shrink-0 text-right text-xs tabular-nums text-muted-foreground/60 hover:text-primary hover:underline',
+                        'mt-0.5 min-w-[50px] shrink-0 text-right text-xs tabular-nums text-muted-foreground hover:text-primary hover:underline',
                         activeSegmentId === seg.id && 'font-medium text-primary',
                       )}
                       title={t.histAudioSeekSegment}
@@ -592,7 +722,7 @@ export function RecordingDetail({
                     <div className="flex-1 min-w-0">
                       {/* 说话人变化时显示名字徽标 */}
                       {seg.speaker && (index === 0 || segments[index - 1]?.speaker !== seg.speaker) && (
-                        <span className="mb-0.5 inline-block rounded bg-primary/10 px-1.5 py-px text-[11px] font-medium text-primary">
+                        <span className="mb-0.5 inline-block text-[11px] font-medium text-muted-foreground">
                           {speakerDisplay(seg.speaker)}
                         </span>
                       )}

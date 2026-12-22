@@ -15,6 +15,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core'
+import { sanitizeLogArgs } from '@/lib/logSanitize'
 
 let isTauri = false
 try {
@@ -44,24 +45,6 @@ const queue: QueuedMessage[] = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
 let fallbackToNative = !isTauri
 
-function safeSerialize(args: unknown[]): string {
-  try {
-    return args
-      .map((arg) => {
-        if (typeof arg === 'string') return arg
-        if (arg instanceof Error) return `${arg.name}: ${arg.message}\n${arg.stack || ''}`
-        try {
-          return JSON.stringify(arg)
-        } catch {
-          return String(arg)
-        }
-      })
-      .join(' ')
-  } catch {
-    return String(args)
-  }
-}
-
 function captureLocation(): { file?: string; line?: number } {
   try {
     const stack = new Error().stack
@@ -86,7 +69,9 @@ function captureLocation(): { file?: string; line?: number } {
 function enqueue(level: LogLevel, args: unknown[]) {
   if (fallbackToNative) return
 
-  const text = safeSerialize(args)
+  // Native console keeps the original args; only the Rust log copy is
+  // redacted (credentials, transcript/translation fields, error prose labels).
+  const text = sanitizeLogArgs(args)
   const { file, line } = captureLocation()
   const message: QueuedMessage = {
     level,

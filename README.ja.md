@@ -28,7 +28,7 @@
 
 [GitHub Releases（予備）](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS 版（近日公開）](#macos-版近日公開) · [ソースを見る](https://github.com/Longt-audio/voxminutes)
 
-<sub>**無料 · ローカル利用はアカウント登録不要 · 約 65 MB · AGPL-3.0 オープンソース** &nbsp;|&nbsp; 🪟 Windows 10 / 11（正式サポート）· 🍎 macOS 近日公開 · 🐧 Linux 計画中 — [Issues で投票](https://github.com/Longt-audio/voxminutes/issues)して優先順位づけにご協力ください</sub>
+<sub>**無料 · ローカル利用はアカウント登録不要 · 約 66 MB · AGPL-3.0 オープンソース** &nbsp;|&nbsp; 🪟 Windows 10 / 11（正式サポート）· 🍎 macOS 近日公開 · 🐧 Linux 計画中 — [Issues で投票](https://github.com/Longt-audio/voxminutes/issues)して優先順位づけにご協力ください</sub>
 
 <img src="docs/assets/readme/jp.png" alt="VoxMinutes リアルタイム文字起こしと翻訳のデモ" width="860" />
 
@@ -38,7 +38,9 @@
 
 ---
 
-> ## 🚀 v0.2.2 リリース · Now Available
+> ## 🚀 v0.2.3 リリース · Now Available
+>
+> 音声をバックグラウンドで保存しながら、文字起こしを確認できます。5 種類のテーマと新しい Qwen クラウドモデルを追加しました。ポイントは引き継がれます。
 >
 > 0.2.0 からのコア機能：**クラウドの優良モデルをアプリに統合し、字幕をデスクトップに浮かべ、無料と有料をはっきり分けました。**
 >
@@ -96,11 +98,11 @@ VoxMinutes は**ローカルファースト**のデスクトップ会議アシ�
 <a id="macos-版近日公開"></a>
 
 > **macOS 版について**：現在ダウンロードできるのは **Windows 版のみ**です。macOS 版は開発中で、**インストーラーはまだ提供していません**。
-> 公式サイトや Releases で macOS と表示されているものでも、正式リリース前は利用可能なダウンロードとして扱わないでください。リリース後は本 README、[公式サイト](https://voxmin.top/ja/)、[Releases](https://github.com/Longt-audio/voxminutes-releases/releases) を同時に更新します。
+> 公式サイトや Releases で macOS と表示されているものでも、正式リリース前は利用可能なダウンロードとして扱わないでください。リリース後は本 README、[公式サイト](https://voxmin.top/ja/)、[Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest) を同時に更新します。
 
 **インストールと初回起動：**
 
-1. **公式サイト**から Windows インストーラー（約 65 MB）をダウンロードしてダブルクリックでインストールします。[Releases](https://github.com/Longt-audio/voxminutes-releases/releases) からもダウンロードできます
+1. **公式サイト**から Windows インストーラー（約 66 MB）をダウンロードしてダブルクリックでインストールします。[Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest) からもダウンロードできます
 2. 起動すると**初回起動ウィザード**が自動的に表示され、ASR モデル（必須）と翻訳・要約モデル（任意）のダウンロードまたはインポートを案内します。クラウドモデルを選べばダウンロードを省略できます
 3. マイクとシステム音声を選んで録音を開始 —— 文字がリアルタイムで表示され、翻訳・デスクトップ字幕はいつでも有効にできます
 4. 終了後にワンクリックで AI 議事録を生成。履歴から全文検索・編集・再認識ができ、TXT / SRT / Markdown / PDF に書き出せます
@@ -256,7 +258,7 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 | バージョン | 目標 |
 |------|------|
 | v0.1.0 | リアルタイム/オフライン文字起こし、デュアルエンジン翻訳、ローカル議事録、履歴と書き出し、モデルのダウンロード/インポート、初回起動ガイド |
-| **v0.2.2（最新）** | **クラウド優良モデル（任意）、デスクトップ字幕、読み上げ、音声インポート / 録音の結合、クレジット体系と初回起動ガイドの刷新** |
+| **v0.2.3（最新）** | 音声をバックグラウンドで保存しながら、文字起こしを確認できます。5 種類のテーマと新しい Qwen クラウドモデルを追加しました。ポイントは引き継がれます。 |
 | v0.3.0 | 選択テキストの翻訳、プッシュトゥトーク同時通訳、リアルタイム要約、ローカル話者分離 |
 | 将来 | macOS / Linux 版、チームコラボレーション |
 

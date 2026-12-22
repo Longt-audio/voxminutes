@@ -9,6 +9,7 @@ import {
   setModelsDirectoryCustom,
   getRemoteConfig,
   getRemoteEnabled,
+  getRemoteLicenseStorageStatus,
   setRemoteConfig,
   setRemoteEnabled,
   fetchNoticeDocuments,
@@ -21,6 +22,13 @@ import {
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { toast } from 'sonner'
 import { dispatchRemoteConfigChanged, onRemoteConfigChanged } from '@/lib/remoteConfigSync'
+import {
+  classifyRemoteLicenseError,
+  normalizeRemoteLicenseStorageStatus,
+  remoteLicenseErrorMessageKey,
+} from '@/lib/remoteLicenseStatus'
+import type { RemoteLicenseStorageStatus } from '@/types'
+import { RemoteLicenseStorageWarning } from '@/components/remote/RemoteLicenseStorageWarning'
 import { ClaimCreditsButton } from '@/components/remote/ClaimCreditsButton'
 import { RemoteServerStatus } from '@/components/remote/RemoteServerStatus'
 import { RemoteServiceSwitch } from '@/components/remote/RemoteServiceSwitch'
@@ -95,6 +103,7 @@ export function WelcomeDialog() {
   const [remoteKey, setRemoteKey] = useState('')
   const [remoteEnable, setRemoteEnable] = useState(false)
   const [remoteToggleSaving, setRemoteToggleSaving] = useState(false)
+  const [licenseStorage, setLicenseStorage] = useState<RemoteLicenseStorageStatus | null>(null)
   // 远程配置是否已加载（未加载时不渲染领取按钮，防闪现）
   const [remoteCfgLoaded, setRemoteCfgLoaded] = useState(false)
   // 「我已有授权码」折叠入口
@@ -123,9 +132,16 @@ export function WelcomeDialog() {
   /** 本次构建的标识（exe mtime），finish 时写入设置 */
   const seenBuildRef = useRef('')
 
+  const refreshLicenseStorage = useCallback(() => {
+    getRemoteLicenseStorageStatus()
+      .then((status) => setLicenseStorage(normalizeRemoteLicenseStorageStatus(status)))
+      .catch(() => setLicenseStorage(null))
+  }, [])
+
   // 加载远程配置（自动保存基线）。挂载时 + 每次打开弹窗时 + 收到他处保存事件时都要刷新，
   // 否则会出现「在用户中心填了授权码，欢迎弹窗里还是空的」。
   const loadRemoteConfig = useCallback(() => {
+    void refreshLicenseStorage()
     Promise.all([
       getRemoteConfig().catch(() => null),
       getRemoteEnabled().catch(() => false),
@@ -147,7 +163,7 @@ export function WelcomeDialog() {
       setRemoteCfgLoaded(true)
       setJustClaimed(false)
     })
-  }, [])
+  }, [refreshLicenseStorage])
 
   // 启动：未禁用则打开 P1；同时加载远程配置 / 欢迎词 / 公告 / 模型目录。
   // 另外监听设置页「再次打开欢迎弹窗」派发的窗口事件（忽略禁用开关）。
@@ -212,6 +228,7 @@ export function WelcomeDialog() {
         initialKeyRef.current = d.license
       }
       if (typeof d.enabled === 'boolean') setRemoteEnable(d.enabled)
+      void refreshLicenseStorage()
     })
 
     return () => {
@@ -219,7 +236,7 @@ export function WelcomeDialog() {
       window.removeEventListener(OPEN_WELCOME_EVENT, onReopen)
       offSync()
     }
-  }, [loadRemoteConfig])
+  }, [loadRemoteConfig, refreshLicenseStorage])
 
   // 欢迎词 / 公告文档按界面语言拉取（网关 ?lang=；语言切换后重新拉取）。
   // 欢迎词失败回退内置 i18n 默认词（welcome 保持 null）；公告本地缓存优先，离线可读。
@@ -262,8 +279,15 @@ export function WelcomeDialog() {
         await setRemoteConfig('', key)
         initialKeyRef.current = key
         dispatchRemoteConfigChanged({ license: key })
+        void refreshLicenseStorage()
       } catch (e) {
-        toast.error(t.onbRemoteSaveFailed.replace('{error}', String(e)))
+        // Do not show raw backend error text (could carry a detail suffix):
+        // map the stable code to a friendly localized message.
+        toast.error(t[remoteLicenseErrorMessageKey(classifyRemoteLicenseError(e))])
+        void refreshLicenseStorage()
+        // Success or failure, other remote-config views must refresh the
+        // credential storage status banner.
+        dispatchRemoteConfigChanged({})
       }
     }, 800)
     return () => {
@@ -501,7 +525,7 @@ export function WelcomeDialog() {
                 勾选的瞬间就把时间写入设置（legal.consent_accepted_at）留痕，便于应用商店审核
                 与监管问询时举证。两个条款走系统浏览器打开官网页面。
                 想放宽成「继续即同意」：把 Button 的 disabled 去掉、并让 onOpenChange 不拦即可。 */}
-            <label className="flex cursor-pointer items-start justify-center gap-1.5 text-center text-[11px] leading-relaxed text-muted-foreground">
+            <label className="flex cursor-pointer items-start justify-center gap-1.5 text-center text-xs leading-relaxed text-muted-foreground">
               <input
                 type="checkbox"
                 className="mt-[3px] h-3 w-3 shrink-0 accent-primary"
@@ -535,7 +559,7 @@ export function WelcomeDialog() {
             </label>
 
             <div className="flex items-center justify-between">
-              <span className="text-xs text-muted-foreground/70">{stepIndicator}</span>
+              <span className="text-xs text-muted-foreground">{stepIndicator}</span>
               <Button disabled={!consentChecked} onClick={handleAcceptAndContinue}>
                 {t.onbNext}
               </Button>
@@ -614,6 +638,9 @@ export function WelcomeDialog() {
             <div className="rounded-md border border-border/60 px-4 py-3">
               <div className="text-sm font-medium">{t.onbRemoteTitle}</div>
               <p className="mt-0.5 text-xs text-muted-foreground">{t.onbRemoteDesc}</p>
+              <div className="mt-2">
+                <RemoteLicenseStorageWarning status={licenseStorage} />
+              </div>
               <div className="mt-3 flex flex-col gap-2.5">
                 <div>
                   <RemoteServiceSwitch
@@ -689,7 +716,7 @@ export function WelcomeDialog() {
                 <Button variant="ghost" onClick={() => setStep(0)}>
                   {t.onbBack}
                 </Button>
-                <span className="text-xs text-muted-foreground/70">{stepIndicator}</span>
+                <span className="text-xs text-muted-foreground">{stepIndicator}</span>
                 <Button onClick={() => setStep(2)}>{t.onbNext}</Button>
               </div>
             </div>
@@ -733,7 +760,7 @@ export function WelcomeDialog() {
                 {t.onbBack}
               </Button>
               <div className="flex items-center gap-3">
-                <span className="text-xs text-muted-foreground/70">{stepIndicator}</span>
+                <span className="text-xs text-muted-foreground">{stepIndicator}</span>
                 <Button onClick={finish}>{t.onbFinish}</Button>
               </div>
             </div>

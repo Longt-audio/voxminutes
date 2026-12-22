@@ -2,6 +2,8 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<link rel="stylesheet" href="/appearance.css">
+<script src="/appearance.js"></script>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body {
@@ -16,7 +18,7 @@
   #ball {
     width: 56px; height: 56px;
     border-radius: 50%;
-    background: #FF4B4B;
+    background: hsl(var(--brand));
     box-shadow: 0 2px 8px rgba(0,0,0,.25);
     position: absolute; top: 0; left: 0;
     cursor: grab;
@@ -97,7 +99,7 @@
   #ball .mute-indicator svg {
     width: 7px;
     height: 7px;
-    color: #FF4B4B;
+    color: hsl(var(--brand));
   }
   #ball.muted .mute-indicator {
     display: flex;

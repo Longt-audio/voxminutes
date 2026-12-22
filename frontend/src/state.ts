@@ -3,6 +3,7 @@ import type { TranscriptSegment, ModelInfo, DefaultDevicesInfo, TranslateTargetL
 
 interface AppState {
   isRecording: boolean
+  recorderCollapsed: boolean
   isPaused: boolean
   isProcessing: boolean
   shutdownProgress: number | null
@@ -10,6 +11,8 @@ interface AppState {
   transcripts: TranscriptSegment[]
   models: ModelInfo[]
   selectedModel: string
+  // The remote id sent for this recording, independent of subsequent catalogue refreshes.
+  recordingRemoteAsrId: string
   defaultDevices: DefaultDevicesInfo
   meetingName: string | null
   meetingFolderPath: string | null
@@ -19,6 +22,8 @@ interface AppState {
   recordingDuration: number
   isMicMuted: boolean
   latestRecordingId: string | null
+  savingAudioId: string | null
+  audioResult: { id: string; status: string } | null
   audioSpectrum: number[]
   audioActive: boolean
   audioLevels: { mic: number; system: number }
@@ -85,6 +90,7 @@ interface AppState {
 
 const initialState = {
   isRecording: false,
+  recorderCollapsed: false,
   isPaused: false,
   isProcessing: false,
   shutdownProgress: null,
@@ -92,6 +98,7 @@ const initialState = {
   transcripts: [] as TranscriptSegment[],
   models: [] as ModelInfo[],
   selectedModel: '',
+  recordingRemoteAsrId: '',
   defaultDevices: { microphone: null, speaker: null } as DefaultDevicesInfo,
   meetingName: null as string | null,
   meetingFolderPath: null as string | null,
@@ -100,6 +107,8 @@ const initialState = {
   recordingDuration: 0,
   isMicMuted: false,
   latestRecordingId: null as string | null,
+  savingAudioId: null,
+  audioResult: null,
   audioSpectrum: [] as number[],
   audioActive: false,
   audioLevels: { mic: 0, system: 0 },
@@ -117,7 +126,9 @@ const initialState = {
 export const useAppStore = create<AppState>()((set) => ({
   ...initialState,
 
-  setRecording: (v) => set({ isRecording: v }),
+  setRecording: (v) => set(v
+    ? { isRecording: true }
+    : { isRecording: false, recordingRemoteAsrId: '', recorderCollapsed: false }),
   // 开始/停止录音时复位识别状态：新一场录音不该背着上一场的「识别已停止」
   setAsrStopReason: (r) => set({ asrStopReason: r }),
   setPaused: (v) => set({ isPaused: v }),

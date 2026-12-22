@@ -5,6 +5,7 @@ import { CheckCircle2, Copy, Check, Loader2, Globe } from 'lucide-react'
 import { registerDevice, getRemoteUsage, openExternalUrl } from '@/services/ipc'
 import { dispatchRemoteConfigChanged } from '@/lib/remoteConfigSync'
 import { OFFICIAL_WEBSITE_URL, OFFICIAL_WEBSITE_LABEL } from '@/lib/site'
+import { classifyRemoteLicenseError, remoteLicenseErrorMessageKey } from '@/lib/remoteLicenseStatus'
 import { Button } from '@/components/ui/button'
 import { useMessages } from '@/i18n/useMessages'
 
@@ -50,7 +51,10 @@ export function ClaimCreditsButton({
         .then((u) => setBalance(u.credits))
         .catch(() => {})
     } catch (e) {
-      setError(String(e))
+      const kind = classifyRemoteLicenseError(e)
+      setError(kind === 'unknown' ? String(e) : t[remoteLicenseErrorMessageKey(kind)])
+      // Credential storage may have changed even on failure; refresh the banner.
+      dispatchRemoteConfigChanged({})
       setState('error')
     }
   }

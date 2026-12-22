@@ -1,6 +1,6 @@
 [package]
 name = "voxminutes"
-version = "0.2.2"
+version = "0.2.3"
 description = "A local-first AI transcription and meeting notes app"
 authors = ["VoxMinutes Contributors"]
 license = "AGPL-3.0"
@@ -86,7 +86,9 @@ dashmap = "6.1.0"
 dirs = "5.0.1"
 
 # OS keychain (Windows Credential Manager / macOS Keychain / Linux Secret Service)
-keyring = "3"
+# keyring 3 没有默认平台后端；未启用 windows-native 时 Windows 会静默回退到
+# 不跨 Entry、不跨进程持久化的 mock，表现为写入成功但重启后仍 NoEntry。
+keyring = { version = "3", features = ["windows-native"] }
 
 # Additional dependencies for notification system
 url = "2.5.0"
@@ -155,6 +157,7 @@ futures-channel = "0.3.31"
 # 与 cpal 0.15 使用同一版本（0.54），只用来读各播放设备的峰值表（检测声音实际在哪台设备上播放）。
 windows = { version = "0.54.0", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",

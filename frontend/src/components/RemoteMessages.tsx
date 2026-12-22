@@ -19,7 +19,7 @@ interface FooterItem {
 function typeColor(type: string): string {
   if (type === 'announcement') return 'text-emerald-600'
   if (type === 'update') return 'text-amber-600'
-  return 'text-blue-600' // tip
+  return 'text-primary' // tip
 }
 
 function typeLabel(type: string, t: ReturnType<typeof useMessages>): string {

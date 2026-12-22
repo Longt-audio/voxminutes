@@ -130,15 +130,45 @@ fn apply_auth(req: reqwest::RequestBuilder, config: &SummaryApiConfig) -> reqwes
     }
 }
 
-/// Truncate an HTTP error body for inclusion in an error message.
+/// Safe summary of an HTTP error body for returned errors/logs.
+///
+/// 上游错误响应体可能回显 prompt/会议内容；这里只保留机器可读的错误 code/type
+/// 与字符数，绝不把响应正文写进错误消息（错误消息会被 UI 显示并写日志）。
 fn snippet(body: &str) -> String {
-    const MAX_CHARS: usize = 300;
-    let trimmed = body.trim();
-    if trimmed.chars().count() > MAX_CHARS {
-        format!("{}…", trimmed.chars().take(MAX_CHARS).collect::<String>())
-    } else {
-        trimmed.to_string()
+    let mut code = String::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        match v.get("error") {
+            Some(serde_json::Value::String(s)) => code = s.clone(),
+            Some(serde_json::Value::Object(obj)) => {
+                if let Some(s) = obj.get("code").and_then(|c| c.as_str()) {
+                    code = s.to_string();
+                } else if let Some(s) = obj.get("type").and_then(|c| c.as_str()) {
+                    code = s.to_string();
+                }
+            }
+            _ => {}
+        }
+        if code.is_empty() {
+            if let Some(s) = v.get("code").and_then(|c| c.as_str()) {
+                code = s.to_string();
+            }
+        }
     }
+    let safe_code = if !code.is_empty()
+        && code.len() <= 64
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        code
+    } else {
+        "none".to_string()
+    };
+    format!(
+        "upstream error code={}, response body {} chars (omitted)",
+        safe_code,
+        body.chars().count()
+    )
 }
 
 /// GET the provider's model list; both protocols answer with `data[].id`.
@@ -156,7 +186,7 @@ async fn fetch_models(config: &SummaryApiConfig) -> Result<Vec<String>, String> 
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status.as_u16(), snippet(&body)));
+        return Err(format!("HTTP {} {}", status.as_u16(), snippet(&body)));
     }
     let body: serde_json::Value = response
         .json()
@@ -294,12 +324,8 @@ async fn stream_completion_gateway<F: FnMut(String), G: FnMut(String)>(
     mut on_thinking: Option<G>,
 ) -> Result<StreamOutput, String> {
     use futures_util::StreamExt;
-    let api_base = crate::audio::transcription::remote_api_base()
-        .ok_or_else(|| "远程服务未配置（缺少服务器地址）".to_string())?;
-    let license = crate::audio::transcription::get_remote_license();
-    if license.is_empty() {
-        return Err("远程服务未配置（缺少授权码）".to_string());
-    }
+    let config_snapshot = crate::audio::transcription::engine::enabled_request_config()?;
+    let (api_base, license) = (&config_snapshot.api_base, &config_snapshot.license);
 
     let body = serde_json::json!({
         "model": config.model,
@@ -314,7 +340,7 @@ async fn stream_completion_gateway<F: FnMut(String), G: FnMut(String)>(
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{}/chat/completions", api_base))
-        .bearer_auth(&license)
+        .bearer_auth(license)
         // 任务会话（2026-09-22）：一次总结 = 网关侧一个独立任务，
         // 这样用户中心能把「会议总结」和逐句翻译分开显示。见 src/task_session.rs。
         .header("x-vox-session", crate::task_session::current_session())
@@ -477,7 +503,7 @@ pub(crate) async fn stream_completion<F: FnMut(String), G: FnMut(String)>(
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status.as_u16(), snippet(&body)));
+        return Err(format!("HTTP {} {}", status.as_u16(), snippet(&body)));
     }
 
     let mut on_token = on_token;
@@ -768,5 +794,19 @@ mod tests {
         };
         let j = serde_json::to_value(&done).unwrap();
         assert!(j.get("code").is_none(), "非 error 事件不应出现 code 字段");
+    }
+
+    #[test]
+    fn http_error_summary_omits_upstream_text_and_keeps_safe_code() {
+        let body = r#"{"error":{"message":"SYNTHETIC_SUMMARY_ECHO","type":"invalid_request"}}"#;
+        let out = snippet(body);
+        assert!(!out.contains("SYNTHETIC_SUMMARY_ECHO"), "{out}");
+        assert!(out.contains("invalid_request"), "{out}");
+        assert!(out.contains("omitted"), "{out}");
+
+        let plain = "SYNTHETIC_SUMMARY_ECHO_NOT_JSON";
+        let out = snippet(plain);
+        assert!(!out.contains("SYNTHETIC_SUMMARY_ECHO_NOT_JSON"), "{out}");
+        assert!(out.contains("omitted"), "{out}");
     }
 }

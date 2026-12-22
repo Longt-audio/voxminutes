@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { check, type Update } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
 import { LATEST_DOWNLOAD_URL, OFFICIAL_WEBSITE_URL } from '@/lib/site'
+import type { AppUpdateBlocker } from '@/lib/appUpdateGuard'
+import { appUpdateGuard } from '@/services/appUpdateSession'
 import { openExternalUrl } from '@/services/ipc'
 
 /**
@@ -14,7 +16,10 @@ import { openExternalUrl } from '@/services/ipc'
  *     出问题，用户都能退回到「下载完整安装包」和「去官网」——
  *     这条链路跨了 VPS、网络、签名校验、NSIS 安装器四个环节，
  *     任何一个环节在用户机器上翻车都不该让用户卡死。
- *   · 进度用 `downloadAndInstall` 的回调事件算，Started 给总长度、Progress 给增量。
+ *   · 下载与安装拆开（`download()` -> 后端状态复查 -> `install()` -> `relaunch()`），
+ *     进度用 `download` 的回调事件算，Started 给总长度、Progress 给增量。
+ *   · 下载前与安装前都经 appUpdateGuard 检查录音/保存/恢复/付费任务；后端
+ *     update session 同时阻止下载期间新开始录音。
  *   · 安装完成后 `relaunch()`；Windows 上 NSIS 会先结束进程，relaunch 可能不执行，
  *     所以调用处要容忍「进程直接消失」。
  */
@@ -25,6 +30,7 @@ export type UpdatePhase =
   | { kind: 'available'; version: string; notes?: string }
   | { kind: 'downloading'; version: string; received: number; total?: number }
   | { kind: 'installing'; version: string }
+  | { kind: 'blocked'; version: string; blockers: AppUpdateBlocker[] }
   | { kind: 'error'; stage: 'check' | 'update'; message: string }
 
 export interface AppUpdater {
@@ -45,6 +51,8 @@ export function useAppUpdater(options?: { autoCheck?: boolean }): AppUpdater {
   const [phase, setPhase] = useState<UpdatePhase>({ kind: 'idle' })
   // check() 返回的 Update 是 Tauri 资源，必须持有并在替换/安装后释放
   const updateRef = useRef<Update | null>(null)
+  // Guard against concurrent install clicks in this hook instance.
+  const installInFlightRef = useRef(false)
 
   const releaseUpdate = useCallback(async () => {
     const u = updateRef.current
@@ -82,31 +90,61 @@ export function useAppUpdater(options?: { autoCheck?: boolean }): AppUpdater {
       setPhase({ kind: 'error', stage: 'update', message: 'no pending update' })
       return
     }
+    if (installInFlightRef.current) return
+    installInFlightRef.current = true
     const version = u.version
     let received = 0
     let total: number | undefined
-    setPhase({ kind: 'downloading', version, received: 0 })
     try {
+      // Atomic check + lock right before the download starts. The backend
+      // rejects when recording/saving/recovery/paid work is active, or when
+      // another update session already holds the lock.
+      const begun = await appUpdateGuard.begin()
+      if (!begun.ok) {
+        setPhase(
+          begun.blockers.length > 0 || !begun.message
+            ? { kind: 'blocked', version, blockers: begun.blockers }
+            : { kind: 'error', stage: 'update', message: begun.message }
+        )
+        return
+      }
+      setPhase({ kind: 'downloading', version, received: 0 })
       // ⚠️ 这里**不能**传 { restartAfterInstall } —— 该选项在本项目锁定的
       // 2.10.x（与 Rust crate tauri-plugin-updater 2.10.1 对齐的那版）里不存在，
-      // 只在更高版本的 DownloadOptions 里才有。显式重启统一交给下面的 relaunch()。
-      await u.downloadAndInstall((ev) => {
+      // 只在更高版本的 DownloadOptions 里才有。下载与安装拆开：两次之间要
+      // 重查后端状态，安装成功后才显式 relaunch()。
+      await u.download((ev) => {
         if (ev.event === 'Started') {
           total = ev.data.contentLength
           setPhase({ kind: 'downloading', version, received: 0, total })
         } else if (ev.event === 'Progress') {
           received += ev.data.chunkLength
           setPhase({ kind: 'downloading', version, received, total })
-        } else if (ev.event === 'Finished') {
-          // 下载完成 → 进入安装（NSIS 静默安装，随后应用会重启）
-          setPhase({ kind: 'installing', version })
         }
       })
+      // Recheck right before installation. Our session owns the lock, so the
+      // backend status still reports update_in_progress; only real work blocks.
+      const recheck = await appUpdateGuard.recheck()
+      if (!recheck.ok) {
+        await appUpdateGuard.end()
+        setPhase(
+          recheck.blockers.length > 0
+            ? { kind: 'blocked', version, blockers: recheck.blockers }
+            : { kind: 'error', stage: 'update', message: recheck.message ?? 'update blocked' }
+        )
+        return
+      }
+      setPhase({ kind: 'installing', version })
+      await u.install()
       // Windows 上 NSIS 安装器通常已经把进程结束了；能走到这里说明还活着，
       // 主动重启一次，保证用户看到的是新版本。
       await relaunch()
     } catch (e) {
+      // Errors/cancel: release the lock so recording and queues can resume.
+      await appUpdateGuard.end()
       setPhase({ kind: 'error', stage: 'update', message: String(e) })
+    } finally {
+      installInFlightRef.current = false
     }
   }, [])
 

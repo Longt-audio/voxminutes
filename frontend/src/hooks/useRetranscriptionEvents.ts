@@ -9,14 +9,19 @@
 import { useEffect } from 'react'
 import { toast } from 'sonner'
 import {
+  onRetranscriptionAttemptStarted,
   onRetranscriptionCancelled,
   onRetranscriptionComplete,
   onRetranscriptionError,
   onRetranscriptionPartial,
+  onRetranscriptionPartialComplete,
   onRetranscriptionProgress,
+  onRetranscriptionQueueCancelled,
+  onRetranscriptionRecordingPaused,
 } from '@/services/ipc'
 import { useRetranscriptionStore } from '@/stores/retranscriptionStore'
 import { useMessages } from '@/i18n/useMessages'
+import { countFailedChunks, formatMissingRanges } from '@/lib/retranscriptionQueue'
 
 export function useRetranscriptionEvents() {
   const t = useMessages()
@@ -26,6 +31,10 @@ export function useRetranscriptionEvents() {
     let unlistens: Array<() => void> = []
 
     Promise.all([
+      onRetranscriptionAttemptStarted((e) => useRetranscriptionStore.getState().resetAttempt(e.meeting_id)),
+      onRetranscriptionRecordingPaused((e) => {
+        useRetranscriptionStore.getState().setRecordingPaused(e.meeting_id, true)
+      }),
       onRetranscriptionProgress((p) => useRetranscriptionStore.getState().setProgress(p)),
       onRetranscriptionPartial((p) => useRetranscriptionStore.getState().setPartial(p)),
       onRetranscriptionComplete((r) => {
@@ -42,14 +51,39 @@ export function useRetranscriptionEvents() {
           toast.success(t.histRetranscribeDone.replace('{count}', String(r.segments_count)))
         }
       }),
+      // P0-2: terminal partial result — some chunks failed but usable text was
+      // kept. Reset the attempt and warn; do NOT take the full-completion path.
+      onRetranscriptionPartialComplete((r) => {
+        useRetranscriptionStore.getState().partialComplete(r)
+        const details: string[] = []
+        const ranges = formatMissingRanges(r.missing_ranges)
+        details.push(
+          ranges
+            ? t.histQueuePartialMissing.replace('{ranges}', ranges)
+            : t.histQueuePartialNoRanges
+        )
+        const failedChunks = countFailedChunks(r.failed_chunks)
+        if (failedChunks > 0) {
+          details.push(t.histQueuePartialFailedChunks.replace('{n}', String(failedChunks)))
+        }
+        if (r.warnings?.length) details.push(...r.warnings)
+        toast.warning(t.histRetranscribePartialDone.replace('{count}', String(r.segments_count)), {
+          description: details.join('\n'),
+          duration: 15000,
+        })
+      }),
       onRetranscriptionError((e) => {
-        useRetranscriptionStore.getState().conclude()
+        useRetranscriptionStore.getState().conclude(e.meeting_id)
         toast.error(t.histRetranscribeFailed.replace('{error}', e.error))
       }),
-      // 用户主动「停止识别」：后端已中断在途请求（不是故障）
-      onRetranscriptionCancelled(() => {
-        useRetranscriptionStore.getState().conclude()
+      // 用户主动「停止识别」：只复位匹配任务，其他任务保留 toast 与当前进度。
+      onRetranscriptionCancelled((e) => {
+        useRetranscriptionStore.getState().conclude(e.meeting_id)
         toast.success(t.histRetranscribeStopped)
+      }),
+      onRetranscriptionQueueCancelled((e) => {
+        useRetranscriptionStore.getState().concludeMany(e.meeting_ids)
+        toast.success(t.histQueueCancelled)
       }),
     ]).then((fns) => {
       if (disposed) fns.forEach((f) => f())

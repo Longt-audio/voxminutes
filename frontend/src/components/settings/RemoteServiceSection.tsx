@@ -1,11 +1,12 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Loader2, Pencil } from 'lucide-react'
 import {
   getRemoteConfig,
   getRemoteEnabled,
+  getRemoteLicenseStorageStatus,
   setRemoteEndpoint,
   listRemoteModels,
   type RemoteModelItem,
@@ -18,6 +19,9 @@ import { RemoteServerStatus } from '@/components/remote/RemoteServerStatus'
 import { useMessages } from '@/i18n/useMessages'
 import { formatModelPrice, remoteModelDisplayName, modelUsageAllows, type ModelUsageWant } from '@/lib/remoteModelChoice'
 import { dispatchRemoteConfigChanged, onRemoteConfigChanged } from '@/lib/remoteConfigSync'
+import { normalizeRemoteLicenseStorageStatus } from '@/lib/remoteLicenseStatus'
+import type { RemoteLicenseStorageStatus } from '@/types'
+import { RemoteLicenseStorageWarning } from '@/components/remote/RemoteLicenseStorageWarning'
 
 /** 用户中心「远程服务」卡片：
  *  - 服务器状态行（默认只读）+ 编辑按钮：点开可改自定义地址（留空保存 = 恢复内置默认）
@@ -39,8 +43,16 @@ export function RemoteServiceSection({ refreshKey = 0 }: { refreshKey?: number }
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
+  const [licenseStorage, setLicenseStorage] = useState<RemoteLicenseStorageStatus | null>(null)
+
+  const refreshLicenseStorage = useCallback(() => {
+    getRemoteLicenseStorageStatus()
+      .then((status) => setLicenseStorage(normalizeRemoteLicenseStorageStatus(status)))
+      .catch(() => setLicenseStorage(null))
+  }, [])
 
   useEffect(() => {
+    void refreshLicenseStorage()
     Promise.all([
       getRemoteConfig().catch(() => null),
       getRemoteEnabled().catch(() => false),
@@ -57,8 +69,10 @@ export function RemoteServiceSection({ refreshKey = 0 }: { refreshKey?: number }
       if (typeof d.serverUrl === 'string') setServerUrl(d.serverUrl)
       if (typeof d.isDefault === 'boolean') setIsDefault(d.isDefault)
       if (typeof d.enabled === 'boolean') setEnabled(d.enabled)
+      // Any remote-config change (success OR failure) may alter credential status.
+      void refreshLicenseStorage()
     })
-  }, [refreshKey])
+  }, [refreshKey, refreshLicenseStorage])
 
   useEffect(() => {
     if (enabled) {
@@ -82,8 +96,10 @@ export function RemoteServiceSection({ refreshKey = 0 }: { refreshKey?: number }
       }
       setEditing(false)
       setHealth(null)
+      void refreshLicenseStorage()
       toast.success(t.setEndpointSaved)
     } catch (e) {
+      void refreshLicenseStorage()
       toast.error(t.accRemoteSaveFailed.replace('{error}', String(e)))
     } finally {
       setSaving(false)
@@ -103,8 +119,9 @@ export function RemoteServiceSection({ refreshKey = 0 }: { refreshKey?: number }
   return (
     <SettingsSection title={t.accRemoteTitle} description={t.accRemoteAutoSaved}>
       <div className="flex flex-col gap-3">
+        <RemoteLicenseStorageWarning status={licenseStorage} />
         <div className="flex flex-wrap items-center gap-2">
-          <p className="text-[11px] text-muted-foreground">{t.accRemoteToggleHint}</p>
+          <p className="text-xs text-muted-foreground">{t.accRemoteToggleHint}</p>
           {enabled && health === true && <Badge variant="success">{t.accRemoteOnline}</Badge>}
         </div>
 
@@ -143,7 +160,7 @@ export function RemoteServiceSection({ refreshKey = 0 }: { refreshKey?: number }
                   </Button>
                 )}
               </div>
-              <p className="text-[11px] text-muted-foreground/70">{t.accEndpointEmptyHint}</p>
+              <p className="text-xs text-muted-foreground">{t.accEndpointEmptyHint}</p>
             </div>
           ) : (
             <div className="flex items-center gap-1">
@@ -186,14 +203,14 @@ export function RemoteServiceSection({ refreshKey = 0 }: { refreshKey?: number }
                         {m.mode === 'streaming' && (
                           <span className="shrink-0 text-primary/80">· {t.accModeStreaming}</span>
                         )}
-                        <span className="shrink-0 text-muted-foreground/60">{formatModelPrice(m, t)}</span>
+                        <span className="shrink-0 text-muted-foreground">{formatModelPrice(m, t)}</span>
                       </div>
                     ))}
                   </div>
                 </div>
               )
             })}
-            <p className="text-[11px] text-muted-foreground/70">{t.accModelsHint}</p>
+            <p className="text-xs text-muted-foreground">{t.accModelsHint}</p>
           </div>
         )}
       </div>

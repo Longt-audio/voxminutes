@@ -36,6 +36,21 @@ pub use super::transcription::TranscriptUpdate;
 // Simple recording state tracking
 static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 
+const SAVE_BACKSTOP_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const SAVE_BACKSTOP_CLEANUP_RESERVE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Bounded allowance for the non-save stages of a stop (transcript/translation
+/// drain, config read) and post-save cleanup.  The close/quit wait budget is
+/// the duration-scaled save backstop plus this allowance (P0-4).
+pub const STOP_NON_SAVE_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// 外层必须晚于内部动态 finalize 预算，并留下 writer/FFmpeg 的有界清理时间。
+/// 关窗/托盘退出也必须使用同一个动态预算（经 `app_lifecycle::stop_wait_budget_for_duration`）。
+pub fn save_backstop_timeout(duration_seconds: f64) -> std::time::Duration {
+    let finalize = super::encode::finalize_timeout_for_duration(duration_seconds);
+    SAVE_BACKSTOP_MIN_TIMEOUT.max(finalize.saturating_add(SAVE_BACKSTOP_CLEANUP_RESERVE))
+}
+
 // Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
 static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -62,6 +77,63 @@ pub struct TranscriptionStatus {
     pub chunks_in_queue: usize,
     pub is_processing: bool,
     pub last_activity_ms: u64,
+}
+
+/// 仅把带有效正时长的 partial 写入 transcripts.json / 历史快照；零时长 partial
+/// 只用于实时 UI，等音频时钟推进并更新后再落盘，避免强杀恢复后留下零时长尾段。
+fn transcript_segment_from_update(
+    update: &TranscriptUpdate,
+) -> Option<crate::audio::recording_saver::TranscriptSegment> {
+    let duration_valid = update.duration.is_finite()
+        && update.duration > 0.0
+        && update.audio_start_time.is_finite()
+        && update.audio_end_time.is_finite()
+        && update.audio_end_time > update.audio_start_time;
+    if update.is_partial && !duration_valid {
+        return None;
+    }
+    Some(crate::audio::recording_saver::TranscriptSegment {
+        id: format!("seg_{}", update.sequence_id),
+        text: update.text.clone(),
+        audio_start_time: update.audio_start_time,
+        audio_end_time: update.audio_end_time,
+        duration: update.duration,
+        // 录音内相对时间，避免把 UTC 墙钟写进 transcripts.json
+        display_time: crate::audio::recording_saver::format_audio_display_time(
+            update.audio_start_time,
+        ),
+        confidence: update.confidence,
+        sequence_id: update.sequence_id,
+        translation: String::new(), // 译文在最终写盘时回填
+    })
+}
+
+fn listen_to_session<R: Runtime>(
+    app: &AppHandle<R>,
+    sink: super::recording_saver::TranscriptSink,
+) -> tauri::EventId {
+    use tauri::Listener;
+    app.listen("transcript-update", move |event: tauri::Event| {
+        if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
+            let Some(segment) = transcript_segment_from_update(&update) else {
+                return;
+            };
+            sink(segment);
+        }
+    })
+}
+
+fn register_transcript_update_listener<R: Runtime>(
+    app: &AppHandle<R>,
+    sink: super::recording_saver::TranscriptSink,
+) {
+    use tauri::Listener;
+    let listener_id = listen_to_session(app, sink);
+    let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
+    if let Some(previous) = global_listener.replace(listener_id) {
+        app.unlisten(previous);
+    }
+    info!("✅ Transcript-update event listener registered for history persistence");
 }
 
 // ============================================================================
@@ -589,6 +661,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Keep a handle to the state for the default-device follower before moving
     // the manager into the global static.
     let state_for_follower = manager.get_state().clone();
+    register_transcript_update_listener(&app, manager.transcript_sink());
 
     // Store the manager globally to keep it alive
     {
@@ -614,39 +687,6 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         *global_task = Some(task_handle);
     }
 
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                    translation: String::new(), // 译文在最终写盘时回填
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
 
     // Emit success event
     app.emit(
@@ -913,6 +953,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Keep a handle to the state for the default-device follower before moving
     // the manager into the global static.
     let state_for_follower = manager.get_state().clone();
+    register_transcript_update_listener(&app, manager.transcript_sink());
 
     // Store the manager globally to keep it alive
     {
@@ -938,39 +979,6 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         *global_task = Some(task_handle);
     }
 
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                    translation: String::new(), // 译文在最终写盘时回填
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
 
     // Emit success event — 先 clone 设备名，后续监测还需要用到
     let mic_name_for_emit = mic_device_name.clone();
@@ -1018,6 +1026,68 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 static STOP_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// 关窗 180s 到期时向当前停止会话发协作取消；句柄仍由停止任务持有并可 join。
 static STOP_AUDIO_CANCELLATION: Mutex<Option<tokio_util::sync::CancellationToken>> = Mutex::new(None);
+/// True while `stop_recording_inner` is executing (the save/finalize phase).
+/// Used by the update-install guard so it never treats a stop in progress as
+/// idle.  Cleared by a drop guard on every return path.
+static SAVE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct SavePhaseGuard;
+
+impl Drop for SavePhaseGuard {
+    fn drop(&mut self) {
+        SAVE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether a stop/save/finalize currently holds the recording manager.
+pub fn is_save_in_progress() -> bool {
+    SAVE_IN_PROGRESS.load(Ordering::SeqCst)
+}
+
+/// Synchronous recording flag for lifecycle/status readers (same value as
+/// `is_recording()` without needing an async context).
+pub fn is_recording_now() -> bool {
+    IS_RECORDING.load(Ordering::SeqCst)
+}
+
+/// Duration snapshot used by the close/quit wait budget.  Returns None once
+/// the stop flow has taken the manager (the stop session captures its own
+/// budget at creation, so later joiners never re-read a 0 duration).
+pub fn recording_duration_for_save() -> Option<f64> {
+    let guard = RECORDING_MANAGER.lock().ok()?;
+    guard.as_ref()?.get_duration_for_save()
+}
+
+/// Emergency, idempotent cleanup after the owned stop task has finished
+/// (normal return, error or bounded abort).  Never leaves IS_RECORDING true
+/// or STOP_STATE stuck in "running".  In the abnormal cases it releases any
+/// manager still held so the microphone is not left open.
+pub fn force_finish_recording_state() {
+    let was_recording = IS_RECORDING.swap(false, Ordering::SeqCst);
+    let previous = STOP_STATE.load(Ordering::SeqCst);
+    let abnormal_running = previous == STOP_RUNNING || previous == STOP_PAUSED;
+    if abnormal_running || (was_recording && previous == STOP_IDLE) {
+        warn!(
+            "force_finish_recording_state: clearing leftover recording state (was_recording={}, stop_state={})",
+            was_recording, previous
+        );
+        STOP_STATE.store(
+            if previous == STOP_PAUSED || previous == STOP_FINISHED_PAUSED {
+                STOP_FINISHED_PAUSED
+            } else {
+                STOP_FINISHED_RUNNING
+            },
+            Ordering::SeqCst,
+        );
+        if let Ok(mut token) = STOP_AUDIO_CANCELLATION.lock() {
+            token.take();
+        }
+        if let Ok(mut manager) = RECORDING_MANAGER.lock() {
+            let _ = manager.take();
+        }
+    }
+}
+
 const STOP_IDLE: u8 = 0;
 const STOP_RUNNING: u8 = 1;
 const STOP_PAUSED: u8 = 2;
@@ -1031,6 +1101,27 @@ fn decode_stop_state(state: u8) -> (bool, bool) {
         STOP_FINISHED_PAUSED => (false, true),
         _ => (false, false),
     }
+}
+
+/// Compose the truthful final result of a stop.  `Ok` is returned only when the
+/// audio save actually completed without error AND history was committed.
+/// Recoverable/error save outcomes and DB history failures keep the existing
+/// terminal progress + `recording-stopped` events (emitted by the caller) but
+/// must also be surfaced as an Err to the command/tray/exit callers so they can
+/// suppress a false "recording stopped successfully" notification.
+fn stop_result_from_parts(
+    save_status: &str,
+    save_error: Option<&str>,
+    history_committed: bool,
+) -> Result<(), String> {
+    if save_status == "completed" && save_error.is_none() && history_committed {
+        return Ok(());
+    }
+    let reason = save_error.unwrap_or("no error detail").chars().take(500).collect::<String>();
+    Err(format!(
+        "Recording stop did not complete: status={}; history_committed={}; {}",
+        save_status, history_committed, reason
+    ))
 }
 
 /// 单次读取停止快照：(stop_in_progress, stop_was_paused)。
@@ -1113,6 +1204,8 @@ async fn stop_recording_inner<R: Runtime>(
         info!("Recording was not active");
         return Ok(());
     }
+    SAVE_IN_PROGRESS.store(true, Ordering::SeqCst);
+    let _save_phase_guard = SavePhaseGuard;
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -1153,7 +1246,15 @@ async fn stop_recording_inner<R: Runtime>(
             info!("✅ Audio streams stopped successfully - no more chunks will be created");
         }
         Err(e) => {
+            use tauri::Listener;
+            if let Some(listener_id) = TRANSCRIPT_LISTENER_ID.lock().unwrap().take() {
+                app.unlisten(listener_id);
+            }
             error!("❌ Failed to stop audio streams: {}", e);
+            // The manager was taken and is dropped on this error path; make
+            // sure IS_RECORDING is not left true so a later stop/start is not
+            // skipped as "already recording".  Checkpoints stay for recovery.
+            IS_RECORDING.store(false, Ordering::SeqCst);
             return Err(format!("Failed to stop audio streams: {}", e));
         }
     }
@@ -1256,11 +1357,59 @@ async fn stop_recording_inner<R: Runtime>(
         }
     }
 
+    // Once the last ASR listener has drained, publish text before waiting
+    // for remote translation retries, AAC encoding or playback validation.
+    let mut manager_for_cleanup = manager_for_cleanup;
+    let mut staged = None;
+    let text_start = std::time::Instant::now();
+    if let Some(manager) = manager_for_cleanup.as_mut() {
+        if manager.saves_audio() {
+            // Overlap the existing encoder with DB staging and translation
+            // retries. Its original JoinHandle stays with the stop coordinator.
+            manager.begin_audio_finalize();
+            let meeting_folder = manager.get_meeting_folder();
+            let meeting_name = manager.get_meeting_name();
+            let duration_snapshot = manager.get_duration_for_save().unwrap_or(0.0);
+            let transcript_error = manager.prepare_transcript();
+            let segments_snapshot = manager.get_transcript_segments();
+            if transcript_error.is_none() && !segments_snapshot.is_empty() {
+                if let (Some(path), Some(title)) = (&meeting_folder, &meeting_name) {
+                    let id = format!("recording-{}", uuid::Uuid::new_v4());
+                    let folder = path.to_string_lossy();
+                    let duration = (duration_snapshot > 0.0)
+                        .then(|| (duration_snapshot * 1000.0).round() as i64);
+                    // Claim before publishing. Failed staging leaves the original
+                    // single-phase path intact, including its history fallback.
+                    if let Ok(claim) = crate::audio::retranscription_queue::try_claim_recordings_for_archive(
+                        std::slice::from_ref(&id),
+                    ) {
+                        let state = app.state::<crate::state::AppState>();
+                        let publication = crate::audio::early_history::Publication::start(&id);
+                        match crate::audio::early_history::stage(
+                            state.db_manager.pool(), &id, &folder, title, duration, &segments_snapshot,
+                        ).await {
+                            Ok(()) => {
+                                info!("History text committed after ASR drain: segments={} elapsed_ms={}",
+                                    segments_snapshot.len(), text_start.elapsed().as_millis());
+                                let _ = app.emit("recording-history-ready", serde_json::json!({
+                                    "recording_id": id,
+                                }));
+                                staged = Some((id, claim, publication));
+                            }
+                            Err(e) => warn!("Early history unavailable, using final save: {}", e),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Step 2.6: 排空翻译队列（2026-09-24）。尾部几个单元的定稿译文是在转写收尾
     // （Step 2 的 flow.finish()）时才入队的，翻译 worker 异步消费——不等它跑完，
     // 下面的写库 / 写 transcripts.json / emit recording-stopped 都拿不到尾部译文，
     // 历史记录里末尾几段会永久缺译文（前端收到 recording-stopped 时 store 里也没有）。
-    if crate::translation::TRANSLATION_ENABLED.load(Ordering::SeqCst) {
+    let drain_translations = crate::translation::TRANSLATION_ENABLED.load(Ordering::SeqCst);
+    if drain_translations {
         let _ = app.emit(
             "recording-shutdown-progress",
             serde_json::json!({
@@ -1373,43 +1522,8 @@ async fn stop_recording_inner<R: Runtime>(
         }
     }
 
-    // Step 3: Now safely unload Whisper model after ALL chunks are processed
-    let _ = app.emit(
-        "recording-shutdown-progress",
-        serde_json::json!({
-            "stage": "unloading_model",
-            "message": "Unloading speech recognition model...",
-            "progress": 70
-        }),
-    );
-
-    info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
-
-    // Determine which provider was used and unload the appropriate model (with timeout)
-    let config = match tokio::time::timeout(
-        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None),
-    )
-    .await
-    {
-        Ok(Ok(Some(config))) => Some(config.provider),
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            warn!("⚠️ Failed to get transcript config: {:?}", e);
-            None
-        }
-        Err(_) => {
-            warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
-            None
-        }
-    };
-
-    // Sherpa-ONNX engine stays loaded in memory for performance.
-    // No explicit unload needed - it's lightweight and reused across recordings.
-    info!("✅ Sherpa-ONNX engine stays loaded for next recording");
-
-    // Step 3.5: Analytics module removed — skip tracking
-
+    // The reusable ASR engine stays loaded. No provider lookup or unload
+    // is needed on the critical path to the audio history commit.
     // Step 4: Finalize recording state and cleanup resources safely
     let _ = app.emit(
         "recording-shutdown-progress",
@@ -1422,6 +1536,9 @@ async fn stop_recording_inner<R: Runtime>(
 
     // Perform final cleanup with the manager if available
     let mut save_outcome: Option<crate::audio::recording_saver::RecordingSaveOutcome> = None;
+    // The StopCoordinator still owns the writer, exit/update guards and
+    // cancellation until audio is validated. Only the UI can finish early.
+    let mut fallback_id = None;
     let (meeting_folder, meeting_name, raw_segments, recording_seconds) =
         if let Some(mut manager) = manager_for_cleanup {
             info!("🧹 Performing final cleanup and saving recording data");
@@ -1430,12 +1547,25 @@ async fn stop_recording_inner<R: Runtime>(
             let meeting_folder = manager.get_meeting_folder();
             let meeting_name = manager.get_meeting_name();
             // 段落与时长也要在保存**之前**取：保存流程可能会重置内部状态
+            let transcript_error = if staged.is_some() && !drain_translations {
+                None // the first snapshot is already final
+            } else {
+                manager.prepare_transcript()
+            };
             let segments_snapshot = manager.get_transcript_segments();
             let duration_snapshot = manager.get_duration_for_save().unwrap_or(0.0);
 
+            let backstop_timeout = save_backstop_timeout(duration_snapshot);
+            info!(
+                "Saving recording with duration-scaled backstop: duration={:.3}s backstop={:.1}s (finalize budget + up to {:.0}s cleanup reserve, minimum {:.0}s)",
+                duration_snapshot,
+                backstop_timeout.as_secs_f64(),
+                SAVE_BACKSTOP_CLEANUP_RESERVE.as_secs_f64(),
+                SAVE_BACKSTOP_MIN_TIMEOUT.as_secs_f64()
+            );
             match tokio::time::timeout(
-                tokio::time::Duration::from_secs(300), // 5 minutes max for file I/O
-                manager.save_recording_only(&app),
+                backstop_timeout,
+                manager.save_recording_only(&app, transcript_error),
             )
             .await
             {
@@ -1462,7 +1592,10 @@ async fn stop_recording_inner<R: Runtime>(
                     });
                 }
                 Err(_) => {
-                    warn!("⏱️ File I/O backstop timeout reached during save; cancelling and joining writer before recoverable status");
+                    warn!(
+                        "⏱️ File I/O backstop timeout reached during save after {:.1}s; cancelling and joining writer before recoverable status",
+                        backstop_timeout.as_secs_f64()
+                    );
                     let cleanup = manager.abort_audio_writer_after_timeout().await;
                     if let Err(e) = &cleanup {
                         error!("Audio writer cleanup after backstop timed out/failed: {}", e);
@@ -1471,8 +1604,8 @@ async fn stop_recording_inner<R: Runtime>(
                         audio_path: None,
                         status: "recoverable".to_string(),
                         error: Some(match cleanup {
-                            Ok(()) => "Save backstop timeout; writer joined and checkpoints preserved".to_string(),
-                            Err(e) => format!("Save backstop timeout; writer cleanup error: {e}; checkpoints preserved"),
+                            Ok(()) => format!("Save backstop timeout after {:.1}s; writer joined and checkpoints preserved", backstop_timeout.as_secs_f64()),
+                            Err(e) => format!("Save backstop timeout after {:.1}s; writer cleanup error: {e}; checkpoints preserved", backstop_timeout.as_secs_f64()),
                         }),
                     });
                 }
@@ -1492,9 +1625,7 @@ async fn stop_recording_inner<R: Runtime>(
     // 停止音频电平监控
     let _ = crate::audio::simple_level_monitor::stop_monitoring().await;
 
-    // Step 4.5: Prepare metadata for frontend (NO database save)
-    // NOTE: We do NOT save to database here. The frontend will save after all transcripts are displayed.
-    // This ensures the user sees all transcripts streaming in before the database save happens.
+    // Step 4.5: Prepare metadata for the final history commit.
     let (folder_path_str, meeting_name_str) = match (&meeting_folder, &meeting_name) {
         (Some(path), Some(name)) => (Some(path.to_string_lossy().to_string()), Some(name.clone())),
         _ => (None, None),
@@ -1504,13 +1635,9 @@ async fn stop_recording_inner<R: Runtime>(
     info!("   folder_path: {:?}", folder_path_str);
     info!("   meeting_name: {:?}", meeting_name_str);
 
-    // 历史记录兜底写库（2026-09-24）：
-    // 原来这里**完全不写库**，只靠前端收到 recording-stopped 之后保存 →
-    // 「不在录音页/主窗口不在跑时从托盘停止录音」会没有任何历史记录
-    // （audio.mp4 与 transcripts.json 都在磁盘上，库里却没有行，用户在历史里找不到）。
-    // 现在 Rust 先写一份**原始段落**（幂等，见 replace_segments），前端随后用
-    // 「按段落合并」的版本整体替换同一行 —— 两个写入方都不再是唯一依赖。
-    let (mut save_status, audio_path, mut save_error) = save_outcome
+    // A staged row already owns the transcript. Only the fallback creates
+    // a full history row here. Never report available audio before commit.
+    let (mut save_status, mut audio_path, mut save_error) = save_outcome
         .map(|outcome| (outcome.status, outcome.audio_path, outcome.error))
         .unwrap_or_else(|| {
             (
@@ -1535,19 +1662,42 @@ async fn stop_recording_inner<R: Runtime>(
         } else {
             None
         };
-        match persist_recording_to_history_db(
-            &app,
-            folder,
-            name,
-            duration_ms,
-            &raw_segments,
-            &save_status,
-            audio_path.as_deref(),
-        )
-        .await
-        {
+        let history = if let Some((id, _, _)) = &staged {
+            let state = app.state::<crate::state::AppState>();
+            let pool = state.db_manager.pool();
+            if save_status != "completed" {
+                audio_path = None;
+            }
+            crate::audio::early_history::commit_audio(
+                pool, id, folder, &save_status, audio_path.as_deref(), duration_ms,
+                if drain_translations { &raw_segments } else { &[] },
+            ).await.map(|committed_requested_status| {
+                if !committed_requested_status {
+                    save_status = "recoverable".into();
+                    save_error = Some("Audio history commit deferred to recovery".into());
+                    audio_path = None;
+                }
+            })
+        } else {
+            persist_recording_to_history_db(
+                &app, folder, name, duration_ms, &raw_segments, &save_status, audio_path.as_deref(),
+            ).await.map(|id| fallback_id = Some(id))
+        };
+        match history {
             Ok(()) if save_status == "completed" => {
                 history_committed = true;
+                // P0-3 (rust-recovery): persist the "history committed" marker
+                // only after the DB row succeeded, before checkpoint cleanup.
+                // A marker write failure is non-fatal: the DB is authoritative
+                // and startup recovery will replay idempotently.
+                if let Err(e) = crate::audio::orphan_recovery::mark_history_committed(
+                    std::path::Path::new(folder),
+                ) {
+                    warn!(
+                        "Completed history committed but metadata history_commit_state marker failed: {}",
+                        e
+                    );
+                }
                 if let Err(e) = crate::audio::incremental_saver::cleanup_checkpoints_after_validated_history(
                     std::path::Path::new(folder),
                 )
@@ -1567,8 +1717,21 @@ async fn stop_recording_inner<R: Runtime>(
             }
         }
     }
-    let stop_succeeded = save_status == "completed" && save_error.is_none() && history_committed;
+    // Single source of truth for success: the same value drives the terminal
+    // event stage ("complete" vs error status), the final returned Result and
+    // (via the outer lifecycle) the stopped-success notification decision.
+    let final_stop_result =
+        stop_result_from_parts(&save_status, save_error.as_deref(), history_committed);
+    let stop_succeeded = final_stop_result.is_ok();
 
+    // Release the archive/queue claim before advertising available audio.
+    let staged_id = staged.map(|(id, claim, publication)| {
+        info!("Audio history outcome after ASR drain: status={} elapsed_ms={}",
+            save_status, text_start.elapsed().as_millis());
+        drop(claim);
+        drop(publication);
+        id
+    });
     // Step 5: Complete shutdown
     let _ = app.emit(
         "recording-shutdown-progress",
@@ -1585,15 +1748,17 @@ async fn stop_recording_inner<R: Runtime>(
         }),
     );
 
-    // Emit final stop event with folder_path and meeting_name for frontend to save
+    // Frontend writes only if the backend could not persist a history row.
     app.emit(
         "recording-stopped",
         serde_json::json!({
-            "message": "Recording stopped - frontend will save after all transcripts received",
+            "message": "Recording stopped",
+            "recording_id": staged_id,
+            "committed_id": fallback_id,
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
             "status": save_status.clone(),
-            "audio_path": audio_path,
+            "audio_path": if history_committed { audio_path } else { None },
             "error": save_error.clone(),
         }),
     )
@@ -1610,22 +1775,14 @@ async fn stop_recording_inner<R: Runtime>(
             save_status, save_error
         );
     }
-    Ok(())
+    // P0-4 rework: truthful result.  Recoverable/error save status or a history
+    // write failure used to return Ok here, which made the outer lifecycle
+    // show a success notification.  Events/tray state above are already emitted.
+    final_stop_result
 }
 
-/// 停止录音时把这条录音写进历史库（页面无关的兜底，2026-09-24）。
-///
-/// 为什么需要：历史库的行原来只由**前端**在收到 `recording-stopped` 之后创建
-/// （`api_save_transcript`）。只要那一刻前端不在跑（用户在别的页面 / webview 被节流 /
-/// 从托盘停止），这条录音就**完全不会出现在历史里** —— 文件都在，只是库里没有行。
-///
-/// 语义：
-/// * 按 `folder_path` 复用已有行（前端随后写合并版本时也走同一行，不会出现两条）；
-/// * 段落用 `replace_segments` **整体替换**（幂等，重复调用不会撞主键）；
-/// * 任何失败只记日志：绝不因为写库失败影响停止录音。
-///
-/// 2026-10-16：`pub(crate)` 化，孤儿录音恢复（orphan_recovery.rs）复用同一条写库路径；
-/// 段落译文优先取 segment 自带的（transcripts.json 回读场景），否则查 FINAL_TRANSLATIONS。
+/// Single-phase fallback for text-only recordings and unavailable early history.
+/// Return the committed id so the WebView does not replace the same text again.
 pub(crate) async fn persist_recording_to_history_db<R: Runtime>(
     app: &AppHandle<R>,
     folder_path: &str,
@@ -1634,7 +1791,7 @@ pub(crate) async fn persist_recording_to_history_db<R: Runtime>(
     segments: &[crate::audio::recording_saver::TranscriptSegment],
     status: &str,
     audio_path: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use crate::database::models::{DateTimeUtc, TranscriptSegment as DbSegment};
     use crate::database::repositories::recording::RecordingsRepository;
     use crate::database::repositories::transcript_segment::TranscriptSegmentsRepository;
@@ -1710,7 +1867,7 @@ pub(crate) async fn persist_recording_to_history_db<R: Runtime>(
         status,
         db_segments.len()
     );
-    Ok(())
+    Ok(recording_id)
 }
 
 /// Check if recording is active
@@ -2148,9 +2305,31 @@ pub async fn attempt_device_reconnect(
 #[cfg(test)]
 mod tests {
     use super::{
-        audio_level_monitoring_allowed, decode_stop_state, Ordering, STOP_FINISHED_PAUSED,
+        audio_level_monitoring_allowed, decode_stop_state, save_backstop_timeout, Ordering,
+        SAVE_BACKSTOP_CLEANUP_RESERVE, SAVE_BACKSTOP_MIN_TIMEOUT, STOP_FINISHED_PAUSED,
         STOP_FINISHED_RUNNING, STOP_PAUSED, STOP_RUNNING, STOP_STATE,
     };
+    use crate::audio::encode::finalize_timeout_for_duration;
+
+    #[test]
+    fn save_backstop_scales_after_finalize_and_reserves_cleanup_time() {
+        for short_or_invalid in [0.0, -1.0, f64::NAN, 30.0] {
+            assert_eq!(
+                save_backstop_timeout(short_or_invalid),
+                SAVE_BACKSTOP_MIN_TIMEOUT
+            );
+        }
+        for duration in [32.0 * 60.0, 7006.5, 24.0 * 60.0 * 60.0] {
+            let finalize = finalize_timeout_for_duration(duration);
+            let backstop = save_backstop_timeout(duration);
+            assert_eq!(backstop, finalize + SAVE_BACKSTOP_CLEANUP_RESERVE);
+            assert!(backstop > finalize);
+        }
+        assert_eq!(
+            save_backstop_timeout(7006.5),
+            std::time::Duration::from_secs_f64(1290.975)
+        );
+    }
 
     #[test]
     fn finished_stop_states_preserve_pause_origin() {
@@ -2168,5 +2347,86 @@ mod tests {
         STOP_STATE.store(STOP_FINISHED_RUNNING, Ordering::SeqCst);
         assert!(audio_level_monitoring_allowed());
         STOP_STATE.store(previous, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn session_sink_collects_late_final_after_manager_is_taken() {
+        use tauri::{Emitter, Listener};
+        let app = tauri::test::mock_app();
+        let mut slot = Some(super::super::recording_saver::RecordingSaver::new());
+        let sink = slot.as_ref().unwrap().transcript_sink();
+        let listener = super::listen_to_session(app.handle(), sink);
+        app.emit("transcript-update", transcript_update(true, 1.0, 2.0)).unwrap();
+        let stopping = slot.take().unwrap();
+        let mut last = transcript_update(false, 1.0, 2.2);
+        last.text = "final words".to_string();
+        app.emit("transcript-update", last).unwrap();
+        app.unlisten(listener);
+        let saved = stopping.get_transcript_segments();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].text, "final words");
+        assert_eq!(saved[0].audio_end_time, 2.2);
+    }
+
+    fn transcript_update(is_partial: bool, start: f64, end: f64) -> super::TranscriptUpdate {
+        super::TranscriptUpdate {
+            text: "测试".to_string(),
+            timestamp: "00:00:00".to_string(),
+            source: "Audio".to_string(),
+            sequence_id: 7,
+            chunk_start_time: start,
+            is_partial,
+            confidence: 0.9,
+            audio_start_time: start,
+            audio_end_time: end,
+            duration: end - start,
+            paragraph_id: Some(1),
+        }
+    }
+
+    #[test]
+    fn zero_duration_partial_is_not_persisted_to_history_snapshot() {
+        let update = transcript_update(true, 9.919, 9.919);
+        assert!(super::transcript_segment_from_update(&update).is_none());
+        let negative = transcript_update(true, 9.919, 9.500);
+        assert!(super::transcript_segment_from_update(&negative).is_none());
+    }
+
+    #[test]
+    fn positive_partial_and_final_updates_are_persisted() {
+        let partial = transcript_update(true, 5.0, 5.6);
+        let seg = super::transcript_segment_from_update(&partial).expect("positive partial persisted");
+        assert_eq!(seg.id, "seg_7");
+        assert!((seg.duration - 0.6).abs() < 1e-6);
+        let final_update = transcript_update(false, 9.919, 9.919);
+        assert!(
+            super::transcript_segment_from_update(&final_update).is_some(),
+            "final tail text must not be silently dropped"
+        );
+    }
+
+    #[test]
+    fn stop_result_is_err_for_recoverable_save_error_and_uncommitted_history() {
+        // Only a completed, error-free save with committed history is success.
+        assert!(super::stop_result_from_parts("completed", None, true).is_ok());
+
+        let recoverable =
+            super::stop_result_from_parts("recoverable", Some("writer joined; checkpoints kept"), true)
+                .expect_err("recoverable save must not return Ok");
+        assert!(recoverable.contains("status=recoverable"));
+        assert!(recoverable.contains("history_committed=true"));
+
+        let save_error = super::stop_result_from_parts("error", Some("disk full"), true)
+            .expect_err("error save must not return Ok");
+        assert!(save_error.contains("status=error"));
+        assert!(save_error.contains("disk full"));
+
+        // Save completed but the history DB write failed -> still an error.
+        let history_failed = super::stop_result_from_parts("completed", None, false)
+            .expect_err("missing history commit must not return Ok");
+        assert!(history_failed.contains("history_committed=false"));
+
+        // Completed status with a residual error string is not success either.
+        assert!(super::stop_result_from_parts("completed", Some("history write failed"), true).is_err());
     }
 }

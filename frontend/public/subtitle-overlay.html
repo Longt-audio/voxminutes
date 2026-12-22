@@ -215,6 +215,7 @@
     overflow-x: hidden;
     /* 滚到底时继续往上滚不会带动外层（悬浮窗内容之外没有可滚动区域） */
     overscroll-behavior: contain;
+    overflow-anchor: none;
   }
 
   /* 上滑看历史时出现的「回到最新」（默认隐藏；吸附在内容区右下角） */
@@ -222,6 +223,7 @@
     position: absolute;
     right: 12px;
     bottom: 10px;
+    border: 0;
     display: none;
     padding: 2px 8px;
     border-radius: 999px;
@@ -306,7 +308,7 @@
         <div class="empty">等待识别结果…</div>
       </div>
       <!-- 回到最新：上滑翻看历史后出现（此时不再自动滚底，否则根本读不了旧内容） -->
-      <div id="jump-latest" title="回到最新字幕">↓ 最新</div>
+      <button type="button" id="jump-latest" title="回到最新字幕">↓ 最新</button>
       <!-- 字幕设置面板：字号 / 字体 / 显示行数 / 背景不透明度 -->
       <div id="settings-panel">
         <div class="row">
@@ -354,6 +356,7 @@
       // 是否贴着底部（跟随最新）。用户往上滚 = false → 停止自动滚底，并显示「最新」按钮。
       // 2026-09-29：此前无条件 scrollTop=scrollHeight，滚上去读旧内容会被立刻拽回底部。
       var stickToBottom = true;
+      var readingPosition = null;
       var jumpLatestBtn = document.getElementById('jump-latest');
       // 已应用过的窗口高度（去重，避免每次渲染都调一次 IPC）
       var lastAppliedHeight = 0;
@@ -368,45 +371,62 @@
       }
 
       function render(segments) {
-        // 整块重建会丢失滚动位置（innerHTML='' 后 scrollTop 归零）。
-        // 用「距底部的距离」记住当前阅读位置：往底部追加新段不会影响这个量，
-        // 缓冲裁剪掉最旧的段时也能保持正在读的那一行不动。
-        var fromBottom = content.scrollHeight - content.scrollTop;
-        content.innerHTML = '';
+        // Anchor the first visible segment by its stable sequence id. A distance
+        // from the bottom drifts as new sentences arrive or translations wrap.
+        var top = content.getBoundingClientRect().top;
+        var rows = Array.from(content.querySelectorAll('.segment'));
+        var anchor = !stickToBottom && rows.find(function(row) {
+          return row.getBoundingClientRect().bottom > top;
+        });
+        var offset = anchor ? anchor.getBoundingClientRect().top - top : 0;
+        // scrollTop may round to device pixels. Retain the original offset
+        // rather than accumulating that rounding error on every eviction.
+        if (anchor && readingPosition && readingPosition.row === anchor &&
+            readingPosition.scrollTop === content.scrollTop) {
+          offset = readingPosition.offset;
+        }
+        readingPosition = null;
+        var existing = new Map(rows.map(function(row) { return [row.dataset.seq, row]; }));
         if (!segments || segments.length === 0) {
+          stickToBottom = true;
           var empty = document.createElement('div');
           empty.className = 'empty';
           empty.textContent = isRecording ? '等待识别结果…' : '录音未开始';
-          content.appendChild(empty);
+          content.replaceChildren(empty);
           statusDot.classList.toggle('idle', !isRecording);
+          updateJumpLatest();
           return;
         }
 
         statusDot.classList.remove('idle');
-        segments.forEach(function(seg) {
-          var segEl = document.createElement('div');
-          segEl.className = 'segment';
-
-          var origEl = document.createElement('div');
-          origEl.className = 'original' + (seg.is_partial ? ' partial' : '');
-          origEl.textContent = seg.text || '';
-          segEl.appendChild(origEl);
-
+        var wanted = new Set(segments.map(function(seg) { return String(seg.sequence_id); }));
+        Array.from(content.children).forEach(function(row) {
+          if (!wanted.has(row.dataset.seq)) row.remove();
+        });
+        segments.forEach(function(seg, index) {
+          var key = String(seg.sequence_id);
+          var row = existing.get(key) || document.createElement('div');
+          row.dataset.seq = key;
+          row.className = 'segment';
+          var original = row.firstElementChild || row.appendChild(document.createElement('div'));
+          original.className = 'original' + (seg.is_partial ? ' partial' : '');
+          if (original.textContent !== seg.text) original.textContent = seg.text || '';
+          var translation = original.nextElementSibling;
           if (seg.translation) {
-            var transEl = document.createElement('div');
-            transEl.className = 'translation';
-            transEl.textContent = seg.translation;
-            segEl.appendChild(transEl);
-          }
-
-          content.appendChild(segEl);
+            if (!translation) translation = row.appendChild(document.createElement('div'));
+            translation.className = 'translation';
+            if (translation.textContent !== seg.translation) translation.textContent = seg.translation;
+          } else if (translation) translation.remove();
+          if (content.children[index] !== row) content.insertBefore(row, content.children[index] || null);
         });
 
-        // 只在「贴在底部」时跟随最新；用户上滑翻看历史时保持原阅读位置
-        if (stickToBottom) {
-          content.scrollTop = content.scrollHeight;
+        if (stickToBottom) content.scrollTop = content.scrollHeight;
+        else if (anchor && anchor.isConnected) {
+          content.scrollTop += anchor.getBoundingClientRect().top - top - offset;
+          readingPosition = { row: anchor, offset: offset, scrollTop: content.scrollTop };
         } else {
-          content.scrollTop = Math.max(0, content.scrollHeight - fromBottom);
+          // The 50-segment buffer evicted the row being read.
+          content.scrollTop = 0;
         }
         // 译文出现/消失会改变行高（以及「正好 N 行」的窗口高度）
         syncWindowHeight();
@@ -422,12 +442,14 @@
       content.addEventListener('scroll', function() {
         var atBottom = content.scrollHeight - content.scrollTop - content.clientHeight < 24;
         stickToBottom = atBottom;
+        if (readingPosition && readingPosition.scrollTop !== content.scrollTop) readingPosition = null;
         updateJumpLatest();
       });
 
       jumpLatestBtn.addEventListener('click', function(e) {
         e.stopPropagation();
         stickToBottom = true;
+        readingPosition = null;
         content.scrollTop = content.scrollHeight;
         updateJumpLatest();
       });

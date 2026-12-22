@@ -429,6 +429,44 @@ struct DraftTask {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftEngineKind {
+    Remote,
+    CustomApi,
+    Hymt2,
+    Opus,
+}
+
+fn draft_engine_kind(engine: &str) -> Option<DraftEngineKind> {
+    match engine {
+        "remote" => Some(DraftEngineKind::Remote),
+        "custom-api" => Some(DraftEngineKind::CustomApi),
+        "hymt2" => Some(DraftEngineKind::Hymt2),
+        "opus" => Some(DraftEngineKind::Opus),
+        _ => None,
+    }
+}
+
+fn draft_result_is_stale(task_generation: u64, current_generation: u64) -> bool {
+    task_generation != current_generation
+}
+
+fn should_skip_opus_draft(final_queue_nonempty: bool, final_worker_running: bool) -> bool {
+    final_queue_nonempty || final_worker_running
+}
+
+fn opus_draft_should_yield() -> bool {
+    // 锁异常时保守让路：草稿可等下一次尾部更新，不能影响定稿。
+    let queue_nonempty = TRANSLATE_QUEUE
+        .lock()
+        .map(|queue| !queue.is_empty())
+        .unwrap_or(true);
+    should_skip_opus_draft(
+        queue_nonempty,
+        FINAL_WORKER_RUNNING.load(Ordering::SeqCst),
+    )
+}
+
 static DRAFT_LATEST: LazyLock<Mutex<Option<DraftTask>>> = LazyLock::new(|| Mutex::new(None));
 static DRAFT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DRAFT_WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -521,7 +559,12 @@ async fn process_draft<R: Runtime>(app: AppHandle<R>, task: DraftTask) {
         return;
     };
     let generation = task.generation;
-    let is_stale = move || DRAFT_GENERATION.load(Ordering::SeqCst) != generation;
+    let is_stale = move || {
+        draft_result_is_stale(
+            generation,
+            DRAFT_GENERATION.load(Ordering::SeqCst),
+        )
+    };
 
     let seq = task.sequence_id;
     let original = task.text.clone();
@@ -532,8 +575,8 @@ async fn process_draft<R: Runtime>(app: AppHandle<R>, task: DraftTask) {
     let mut tokens_since_emit = 0usize;
     let mut last_emit = std::time::Instant::now();
 
-    match engine_kind.as_str() {
-        "remote" => {
+    match draft_engine_kind(&engine_kind) {
+        Some(DraftEngineKind::Remote) => {
             let app_stream = app.clone();
             let original = original.clone();
             let src_lang = source_lang.clone();
@@ -572,7 +615,7 @@ async fn process_draft<R: Runtime>(app: AppHandle<R>, task: DraftTask) {
             )
             .await;
         }
-        "custom-api" => {
+        Some(DraftEngineKind::CustomApi) => {
             if let Some(config) = crate::summary::config::custom_api_config() {
                 let app_stream = app.clone();
                 let original = original.clone();
@@ -611,7 +654,7 @@ async fn process_draft<R: Runtime>(app: AppHandle<R>, task: DraftTask) {
                 .await;
             }
         }
-        "hymt2" => {
+        Some(DraftEngineKind::Hymt2) => {
             let app_stream = app.clone();
             let original = original.clone();
             let src_lang = source_lang.clone();
@@ -652,7 +695,61 @@ async fn process_draft<R: Runtime>(app: AppHandle<R>, task: DraftTask) {
             })
             .await;
         }
-        _ => {}
+        Some(DraftEngineKind::Opus) => {
+            if is_stale() {
+                return;
+            }
+            if opus_draft_should_yield() {
+                log::debug!("翻译草稿让给定稿 seq={} 引擎=opus", seq);
+                return;
+            }
+            let text_b = task.text.clone();
+            let direction_b = direction.clone();
+            let started = std::time::Instant::now();
+            let result = tokio::task::spawn_blocking(move || {
+                get_engine(&direction_b).and_then(|engine| {
+                    engine
+                        .translate_greedy(&text_b)
+                        .map_err(|error| error.to_string())
+                })
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("OPUS-MT 草稿任务失败: {error}")));
+
+            // 推理可能跨过新草稿或定稿边界；旧代结果绝不能覆盖更新的事件。
+            if is_stale() {
+                return;
+            }
+            match result {
+                Ok(translated) if !translated.trim().is_empty() => {
+                    log::info!(
+                        "✅ 翻译草稿完成 seq={} 引擎=opus {} 字 → {} 字 耗时={}ms",
+                        seq,
+                        task.text.chars().count(),
+                        translated.chars().count(),
+                        started.elapsed().as_millis()
+                    );
+                    let update = TranslateUpdate {
+                        sequence_id: seq,
+                        original_text: original,
+                        translated_text: translated,
+                        source_lang,
+                        target_lang: effective_target,
+                        is_partial: true,
+                    };
+                    if let Err(error) = app.emit("translate-update", &update) {
+                        log::warn!("translate-update (OPUS draft) emit failed: {error}");
+                    }
+                }
+                Ok(_) => {
+                    log::debug!("翻译草稿返回空结果 seq={} 引擎=opus", seq);
+                }
+                Err(error) => {
+                    log::debug!("翻译草稿失败 seq={} 引擎=opus: {}", seq, error);
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -743,11 +840,11 @@ pub async fn process_pending_translations<R: Runtime>(app: AppHandle<R>) {
             // 以前这里是静默 continue：用户「没有译文」时日志里完全看不出是「方向解析为
             // 同语种/不支持」还是「引擎失败」。补一行 INFO 让排查有据（2026-09-22）。
             log::info!(
-                "翻译跳过 seq={}（目标 {} / 引擎 {} 判定无需翻译或目标语言不支持）: {}",
+                "翻译跳过 seq={}（目标 {} / 引擎 {} 判定无需翻译或目标语言不支持，输入 {} 字）",
                 task.sequence_id,
                 target,
                 current_engine(),
-                task.text.chars().take(30).collect::<String>()
+                task.text.chars().count()
             );
             continue;
         };
@@ -1010,6 +1107,33 @@ pub async fn process_pending_translations<R: Runtime>(app: AppHandle<R>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opus_is_an_explicit_draft_engine() {
+        assert_eq!(draft_engine_kind("opus"), Some(DraftEngineKind::Opus));
+        assert_eq!(draft_engine_kind("remote"), Some(DraftEngineKind::Remote));
+        assert_eq!(
+            draft_engine_kind("custom-api"),
+            Some(DraftEngineKind::CustomApi)
+        );
+        assert_eq!(draft_engine_kind("hymt2"), Some(DraftEngineKind::Hymt2));
+        assert_eq!(draft_engine_kind("unknown"), None);
+    }
+
+    #[test]
+    fn stale_draft_results_are_discarded() {
+        assert!(!draft_result_is_stale(7, 7));
+        assert!(draft_result_is_stale(6, 7));
+        assert!(draft_result_is_stale(8, 7));
+    }
+
+    #[test]
+    fn opus_draft_yields_to_queued_or_running_final_work() {
+        assert!(!should_skip_opus_draft(false, false));
+        assert!(should_skip_opus_draft(true, false));
+        assert!(should_skip_opus_draft(false, true));
+        assert!(should_skip_opus_draft(true, true));
+    }
 
     #[test]
     fn detect_source_lang_hangul_is_ko() {

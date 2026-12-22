@@ -1,0 +1,32 @@
+/* Shared by the webview, the floating recorder and the colour swatches.
+   Keep the bright original logo red separate from high-contrast text. */
+:root, [data-palette="garnet"] {
+  --brand: 358.56 49.41% 49.61%; /* #bd4043 */
+  --primary: var(--brand);
+  --accent: 358 81% 97%;
+  --accent-foreground: 358 55% 40%;
+}
+[data-palette="coral"] {
+  --brand: 0 100% 64.71%; /* #ff4b4b */
+  --primary: 0 74% 47%;
+  --accent: 6 100% 96%;
+  --accent-foreground: 0 75% 39%;
+}
+[data-palette="blue"] {
+  --brand: 220 81% 49%;
+  --primary: var(--brand);
+  --accent: 217 94% 96%;
+  --accent-foreground: 221 76% 42%;
+}
+[data-palette="teal"] {
+  --brand: 172 81% 28%;
+  --primary: var(--brand);
+  --accent: 170 55% 95%;
+  --accent-foreground: 172 85% 22%;
+}
+[data-palette="iris"] {
+  --brand: 252 59% 54%;
+  --primary: var(--brand);
+  --accent: 252 85% 97%;
+  --accent-foreground: 252 58% 43%;
+}

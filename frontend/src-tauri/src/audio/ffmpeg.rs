@@ -6,7 +6,7 @@ use ffmpeg_sidecar::{
 };
 use log::{debug, error};
 use once_cell::sync::Lazy;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use which::which;
 
 #[cfg(not(windows))]
@@ -16,8 +16,7 @@ const EXECUTABLE_NAME: &str = "ffmpeg";
 const EXECUTABLE_NAME: &str = "ffmpeg.exe";
 
 static FFMPEG_PATH: Lazy<Option<PathBuf>> = Lazy::new(|| find_ffmpeg_path_internal(true));
-static EXISTING_FFMPEG_PATH: Lazy<Option<PathBuf>> =
-    Lazy::new(|| find_ffmpeg_path_internal(false));
+static EXISTING_FFMPEG_PATH: Lazy<Option<PathBuf>> = Lazy::new(resolve_existing_ffmpeg_path);
 
 pub fn find_ffmpeg_path() -> Option<PathBuf> {
     FFMPEG_PATH
@@ -30,6 +29,142 @@ pub fn find_existing_ffmpeg_path() -> Option<PathBuf> {
     EXISTING_FFMPEG_PATH
         .as_ref()
         .map(|p| crate::win_short_path::to_short_path(p))
+}
+
+/// Windows 上先对自带 FFmpeg 做一次短编码自检；失败则回退到 PATH 里的系统
+/// FFmpeg。背景：2026-11 的 9.1 构建在客户机器上 AAC 编码跌到 0.066x，
+/// 45 秒超时后只留下 44 字节 MP4。自检在首次使用时跑一次（Lazy 缓存），
+/// 正常构建耗时远低于 1 秒，不会拖慢日常保存。
+fn resolve_existing_ffmpeg_path() -> Option<PathBuf> {
+    let bundled = find_ffmpeg_path_internal(false)?;
+
+    #[cfg(windows)]
+    {
+        if ffmpeg_self_test(&bundled) {
+            log::info!("FFmpeg self-test passed: {}", bundled.display());
+            return Some(bundled);
+        }
+
+        log::error!(
+            "Bundled FFmpeg self-test failed (slow/broken encode): {}",
+            bundled.display()
+        );
+        if let Some(system) = system_ffmpeg_excluding(&bundled) {
+            if ffmpeg_self_test(&system) {
+                log::warn!(
+                    "Falling back to system FFmpeg after bundled self-test failure: {}",
+                    system.display()
+                );
+                return Some(system);
+            }
+            log::error!("System FFmpeg also failed self-test: {}", system.display());
+        }
+        // 没有可用回退时仍返回自带路径：用户至少能看到原始错误，而不是
+        // “FFmpeg not found”。
+        log::error!("No FFmpeg passed self-test; keeping bundled path for diagnostics");
+    }
+
+    Some(bundled)
+}
+
+#[cfg(windows)]
+fn system_ffmpeg_excluding(bundled: &Path) -> Option<PathBuf> {
+    let candidate = which(EXECUTABLE_NAME).ok()?;
+    let same = match (candidate.canonicalize(), bundled.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => candidate == bundled,
+    };
+    if same {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// 用 0.5 秒正弦波做一次 AAC/MP4 编码，要求 4 秒内完成且输出非空。
+/// 0.066x 的故障构建需要约 7.5 秒，会被这里拦住；正常构建通常 <0.3 秒。
+#[cfg(windows)]
+fn ffmpeg_self_test(program: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "voxminutes-ffmpeg-selftest-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let output = dir.join("selftest.mp4");
+    let _ = std::fs::remove_file(&output);
+
+    let mut command = Command::new(program);
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:duration=0.5",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            "-y",
+        ])
+        .arg(&output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // 与控制台程序一致：自检也不能在用户桌面闪黑窗。
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            log::error!("FFmpeg self-test spawn failed: {}", e);
+            let _ = std::fs::remove_dir_all(&dir);
+            return false;
+        }
+    };
+    crate::win_job_object::assign_child_to_job(&child);
+
+    let started = Instant::now();
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                break status.success() && size > 1024;
+            }
+            Ok(None) => {
+                if started.elapsed() > Duration::from_secs(4) {
+                    log::error!(
+                        "FFmpeg self-test timed out after {:.1}s",
+                        started.elapsed().as_secs_f64()
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                log::error!("FFmpeg self-test wait failed: {}", e);
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
 }
 
 fn find_ffmpeg_path_internal(allow_install: bool) -> Option<PathBuf> {

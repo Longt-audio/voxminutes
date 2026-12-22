@@ -30,6 +30,7 @@ pub mod post_processor;
 pub mod recording_commands;
 pub mod recording_manager;
 pub mod recording_preferences;
+pub(crate) mod early_history;
 pub mod recording_saver;
 pub mod recording_state;
 pub mod simple_level_monitor;
@@ -48,9 +49,13 @@ pub mod constants;
 
 // Retranscription module (re-process stored audio with different settings)
 pub mod retranscription;
+pub mod retranscription_queue;
 
 // Merge module (combine multiple recordings into one)
 pub mod merge;
+
+// Shared safe archive/delete helpers for recordings (P1-2 / P1-3)
+pub mod recording_archive;
 
 // Import module (import external audio files as new meetings)
 pub mod import;

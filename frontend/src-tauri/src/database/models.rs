@@ -26,6 +26,23 @@ pub struct Recording {
     pub asr_engine: Option<String>,
     pub language: Option<String>,
     pub status: Option<String>,
+    /// P1-4 additive offline-result state: "complete" | "partial" |
+    /// "partial_preserved" | NULL (legacy old-complete baseline).
+    #[sqlx(default)]
+    pub offline_result_status: Option<String>,
+    /// JSON array `[{start_ms,end_ms}]` for the latest partial result.
+    #[sqlx(default)]
+    pub offline_missing_ranges: Option<String>,
+    /// Path of a separately preserved partial draft (or recovery sidecar).
+    #[sqlx(default)]
+    pub offline_partial_path: Option<String>,
+    /// Owner job id of the current official offline result state. NULL = legacy
+    /// baseline; used by recovery sidecar validation.
+    #[sqlx(default)]
+    pub offline_result_job_id: Option<String>,
+    /// Monotonic official offline-result revision (optimistic CAS + edit fence).
+    #[sqlx(default)]
+    pub offline_result_revision: i64,
 }
 
 /// A single transcription segment belonging to a recording.

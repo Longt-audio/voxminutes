@@ -190,7 +190,7 @@ export function ModelDownloadCard() {
             {t.setModelDirChange}
           </Button>
         </div>
-        <span className="text-xs text-muted-foreground/70">{t.setModelDirHint}</span>
+        <span className="text-xs text-muted-foreground">{t.setModelDirHint}</span>
       </div>
 
       {/* 一键清除模型内存 */}
@@ -211,13 +211,13 @@ export function ModelDownloadCard() {
           groups.map((g) => (
             <div key={g.key} className="mb-4 last:mb-0">
               <h3 className="text-xs font-semibold text-muted-foreground mb-1">{g.title}</h3>
-              <div className="divide-y divide-border/60">{g.items.map(renderModel)}</div>
+              <div className="space-y-1">{g.items.map(renderModel)}</div>
             </div>
           ))
         )}
       </div>
 
-      <div className="mt-4 rounded-md border border-primary/20 bg-primary/5 px-4 py-3 text-sm text-muted-foreground">
+      <div className="mt-4 rounded-lg bg-accent px-4 py-3 text-sm text-muted-foreground">
         {t.setModelNote1}
         <br />
         {t.setModelNote2}

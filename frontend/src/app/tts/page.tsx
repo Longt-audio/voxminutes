@@ -310,10 +310,10 @@ export default function TtsPage() {
   )
 
   return (
-    <div className="h-full flex flex-col bg-background px-5 pt-6 pb-5 gap-4 overflow-y-auto custom-scrollbar">
+    <div className="h-full flex flex-col bg-background px-5 pt-5 pb-5 gap-4 overflow-y-auto custom-scrollbar">
       {/* 页头 */}
       <header className="shrink-0 flex items-baseline gap-2 flex-wrap">
-        <h1 className="text-xl font-semibold">{t.ttsTitle}</h1>
+        <h1 className="text-lg font-semibold">{t.ttsTitle}</h1>
         <p className="text-xs text-muted-foreground">{t.ttsSubtitle}</p>
       </header>
 
@@ -325,14 +325,16 @@ export default function TtsPage() {
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {/* MiMo */}
-          <div className="rounded-lg border bg-card px-4 py-3 flex flex-col gap-1.5">
+          <div className="px-2 py-2 flex flex-col gap-1.5">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-primary shrink-0" />
               <span className="text-sm font-semibold">{t.ttsModelMimoName}</span>
               {mimoModel?.recommended ? (
                 <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">★ {t.recRecommended}</span>
               ) : null}
-              {!mimoModel && <span className="text-[10px] text-amber-600">({t.ttsNoModelsHint})</span>}
+              {!loading && models.length > 0 && !mimoModel && (
+                <span className="text-xs text-amber-700">{t.ttsModelInactive}</span>
+              )}
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">{t.ttsModelMimoDesc}</p>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -352,20 +354,22 @@ export default function TtsPage() {
           </div>
 
           {/* Supertonic */}
-          <div className="rounded-lg border bg-card px-4 py-3 flex flex-col gap-1.5">
+          <div className="px-2 py-2 flex flex-col gap-1.5">
             <div className="flex items-center gap-2">
               <Volume2 className="h-4 w-4 text-emerald-600 shrink-0" />
               <span className="text-sm font-semibold">{t.ttsModelSuperName}</span>
-              {!superModel && <span className="text-[10px] text-amber-600">({t.ttsNoModelsHint})</span>}
+              {!loading && models.length > 0 && !superModel && (
+                <span className="text-xs text-amber-700">{t.ttsModelInactive}</span>
+              )}
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">{t.ttsModelSuperDesc}</p>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-              <span className="text-foreground/85">
-                {(superModel?.languages ? pickLangSegment(superModel.languages, language).split('·')[0]?.trim() : '') || '31 languages'}
-              </span>
+              {superModel?.languages && (
+                <span className="text-foreground/85">{pickLangSegment(superModel.languages, language).split('·')[0]?.trim()}</span>
+              )}
               <span className="text-foreground/70">{pricePerK(superModel, t.ttsPricePerK, t.ttsNoPrice)}</span>
             </div>
-            <p className="text-[11px] text-muted-foreground/80">{t.ttsSuperNoInstructions}</p>
+            <p className="text-xs text-muted-foreground/80">{t.ttsSuperNoInstructions}</p>
           </div>
         </div>
       </section>
@@ -417,7 +421,7 @@ export default function TtsPage() {
 
           {/* ── Tab 1：MiMo ── */}
           {tab === 'mimo' && (
-            <section className="rounded-lg border bg-card p-4 flex flex-col gap-3">
+            <section className="px-2 py-3 flex flex-col gap-3">
               {!mimoModel ? (
                 <p className="text-sm text-muted-foreground">{t.ttsNoModelsHint}</p>
               ) : (
@@ -425,7 +429,7 @@ export default function TtsPage() {
                   <LangPicker value={mimoLang} onChange={setMimoLang} options={langOptions.filter(canUseMimo)} label={t.ttsSpokenLangLabel} />
 
                   <div>
-                    <p className="text-[11px] text-muted-foreground mb-1.5">{t.ttsVoiceGalleryHint}</p>
+                    <p className="text-xs text-muted-foreground mb-1.5">{t.ttsVoiceGalleryHint}</p>
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                       {MIMO_TTS_VOICES.map((v) => {
                         const active = voice === v.id
@@ -445,12 +449,12 @@ export default function TtsPage() {
                               <span className="text-sm font-medium">{v.id === 'mimo_default' ? t.ttsProviderDefault : v.id}</span>
                               {isDefaultForLang && <Star className="h-3 w-3 text-primary shrink-0" />}
                             </div>
-                            <div className="mt-0.5 text-[11px] text-muted-foreground">
+                            <div className="mt-0.5 text-xs text-muted-foreground">
                               {v.lang === 'zh' ? t.ttsVoiceLangZh : t.ttsVoiceLangEn}
                               {' · '}
                               {v.gender === 'female' ? t.ttsGenderFemale : t.ttsGenderMale}
                             </div>
-                            <div className="text-[11px] text-muted-foreground/80">
+                            <div className="text-xs text-muted-foreground/80">
                               {language === 'zh' ? v.styleZh : v.styleEn}
                             </div>
                           </button>
@@ -460,7 +464,7 @@ export default function TtsPage() {
                   </div>
 
                   <div className="flex items-center gap-2 -mt-1">
-                    <span className="text-[11px] text-muted-foreground flex-1 truncate">
+                    <span className="text-xs text-muted-foreground flex-1 truncate">
                       {t.ttsCurrentDefaultFor.replace('{lang}', getLangName(mimoLang))}
                       {' '}
                       {(() => {
@@ -496,7 +500,7 @@ export default function TtsPage() {
                       placeholder={t.ttsStylePlaceholder}
                       disabled={generating !== null}
                     />
-                    <span className="text-[11px] text-muted-foreground/80">{t.ttsStyleHint}</span>
+                    <span className="text-xs text-muted-foreground/80">{t.ttsStyleHint}</span>
                   </div>
 
                   <div className="flex flex-col gap-1">
@@ -534,7 +538,7 @@ export default function TtsPage() {
                       <p className="text-xs text-muted-foreground">{t.ttsDesignUnavailable}</p>
                     ) : (
                       <>
-                        <p className="text-[11px] text-muted-foreground">{t.ttsDesignHint}</p>
+                        <p className="text-xs text-muted-foreground">{t.ttsDesignHint}</p>
                         <input
                           className="h-8 rounded-md border border-input bg-background px-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
                           value={designDesc}
@@ -572,7 +576,7 @@ export default function TtsPage() {
 
           {/* ── Tab 2：Supertonic 3 ── */}
           {tab === 'supertonic' && (
-            <section className="rounded-lg border bg-card p-4 flex flex-col gap-3">
+            <section className="px-2 py-3 flex flex-col gap-3">
               {!superModel ? (
                 <p className="text-sm text-muted-foreground">{t.ttsNoModelsHint}</p>
               ) : (
@@ -594,11 +598,11 @@ export default function TtsPage() {
                           </option>
                         ))}
                     </select>
-                    <span className="text-[11px] text-muted-foreground">{t.ttsSuperNoInstructions}</span>
+                    <span className="text-xs text-muted-foreground">{t.ttsSuperNoInstructions}</span>
                   </div>
 
                   <div>
-                    <p className="text-[11px] text-muted-foreground mb-1.5">{t.ttsVoiceIdLabel}</p>
+                    <p className="text-xs text-muted-foreground mb-1.5">{t.ttsVoiceIdLabel}</p>
                     <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                       {superVoices.map((v) => {
                         const active = stVoice === v.id
@@ -618,7 +622,7 @@ export default function TtsPage() {
                               <span className="text-sm font-medium">{v.id}</span>
                               {isDefaultForLang && <Star className="h-3 w-3 text-primary shrink-0" />}
                             </div>
-                            <div className="text-[11px] text-muted-foreground">
+                            <div className="text-xs text-muted-foreground">
                               {v.gender === 'male' ? t.ttsVoiceMale : v.gender === 'female' ? t.ttsVoiceFemale : ''}
                             </div>
                           </button>
@@ -628,7 +632,7 @@ export default function TtsPage() {
                   </div>
 
                   <div className="flex items-center gap-2 -mt-1">
-                    <span className="text-[11px] text-muted-foreground flex-1 truncate">
+                    <span className="text-xs text-muted-foreground flex-1 truncate">
                       {t.ttsCurrentDefaultFor.replace('{lang}', getLangName(stLang))}
                       {' '}
                       {(() => {
@@ -683,9 +687,9 @@ export default function TtsPage() {
 
           {/* ── Tab 3：默认音色管理 ── */}
           {tab === 'defaults' && (
-            <section className="rounded-lg border bg-card p-4 flex flex-col gap-3">
+            <section className="px-2 py-3 flex flex-col gap-3">
               <div className="flex items-start gap-3">
-                <p className="text-[11px] text-muted-foreground flex-1 leading-relaxed">{t.ttsDefaultsTabHint}</p>
+                <p className="text-xs text-muted-foreground flex-1 leading-relaxed">{t.ttsDefaultsTabHint}</p>
                 <Button variant="outline" size="sm" className="h-7 px-2 text-xs shrink-0" onClick={() => { clearAll(); toast.success(t.ttsClearAllDone) }}>
                   <RotateCcw className="h-3 w-3 mr-1" />
                   {t.ttsClearAllDefaults}
@@ -727,7 +731,7 @@ export default function TtsPage() {
                           {custom && (
                             <button
                               type="button"
-                              className="text-[11px] text-muted-foreground hover:text-foreground underline-offset-2 hover:underline"
+                              className="text-xs text-muted-foreground hover:text-foreground underline-offset-2 hover:underline"
                               onClick={() => clearLang(lang)}
                             >
                               {t.ttsRestoreDefault}
@@ -746,7 +750,7 @@ export default function TtsPage() {
 
       {/* 播放器：合成完成后显示，可播放 / 下载保存音频 */}
       {ttsAudio && (
-        <div className="shrink-0 rounded-md border bg-card p-3 flex items-center gap-3">
+        <div className="shrink-0 px-3 py-2 flex items-center gap-3">
           <span className="text-xs font-medium text-muted-foreground shrink-0 max-w-[220px] truncate">{ttsAudio.label}</span>
           <audio ref={audioRef} controls src={ttsAudio.url} className="flex-1 min-w-0 h-9" />
           <Button variant="outline" size="sm" className="gap-1.5 shrink-0" onClick={handleDownload} disabled={savingAudio}>

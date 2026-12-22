@@ -28,7 +28,7 @@
 
 [GitHub Releases (backup source)](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS version (coming soon)](#macos-version-coming-soon) · [View source](https://github.com/Longt-audio/voxminutes)
 
-<sub>**Free · No account needed for local use · ~65 MB · AGPL-3.0** &nbsp;|&nbsp; 🪟 Windows 10 / 11 (available) · 🍎 macOS coming soon · 🐧 Linux planned — [vote on Issues](https://github.com/Longt-audio/voxminutes/issues) to move it up</sub>
+<sub>**Free · No account needed for local use · ~66 MB · AGPL-3.0** &nbsp;|&nbsp; 🪟 Windows 10 / 11 (available) · 🍎 macOS coming soon · 🐧 Linux planned — [vote on Issues](https://github.com/Longt-audio/voxminutes/issues) to move it up</sub>
 
 <img src="docs/assets/readme/english.gif" alt="VoxMinutes live transcription and translation demo" width="860" />
 
@@ -38,7 +38,9 @@
 
 ---
 
-> ## 🚀 v0.2.2 is out · Now Available
+> ## 🚀 v0.2.3 is out · Now Available
+>
+> Review your transcript while audio saves in the background. Five themes and new Qwen cloud models are available. Your credits carry over.
 >
 > Core capabilities since 0.2.0: **brings cloud models into the app, floats subtitles onto your desktop, and cleanly separates free from paid.**
 >
@@ -95,11 +97,11 @@ On first launch the built-in wizard helps you download or import the models you 
 
 <a id="macos-version-coming-soon"></a>
 
-> **About macOS:** only the **Windows build is downloadable today**. The macOS version is still in development and **no installer exists yet** — anything labelled macOS on the site or in Releases should not be treated as an available download until it ships. When it does, this README, [the site](https://voxmin.top/en/) and [Releases](https://github.com/Longt-audio/voxminutes-releases/releases) will all be updated together.
+> **About macOS:** only the **Windows build is downloadable today**. The macOS version is still in development and **no installer exists yet** — anything labelled macOS on the site or in Releases should not be treated as an available download until it ships. When it does, this README, [the site](https://voxmin.top/en/) and [Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest) will all be updated together.
 
 **Setup and first run:**
 
-1. Download the Windows installer (~65 MB) from the **official site**, or from [Releases](https://github.com/Longt-audio/voxminutes-releases/releases)
+1. Download the Windows installer (~66 MB) from the **official site**, or from [Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)
 2. On launch the **first-run wizard** downloads or imports the ASR model (required) plus translation / summary models (optional) — or pick a cloud model and skip downloading
 3. Choose your microphone and system audio, then hit record. Text appears live; turn on translation and desktop subtitles whenever you like
 4. Generate AI notes in one click. From history you can search, edit and re-recognise, then export TXT / SRT / Markdown / PDF
@@ -255,7 +257,7 @@ More commands in [docs/DEV_COMMANDS.md](docs/DEV_COMMANDS.md).
 | Version | Goals |
 |------|------|
 | v0.1.0 | Live/offline transcription, two translation engines, local meeting notes, history & export, model download/import, first-run wizard |
-| **v0.2.2 (current)** | **Cloud models (optional), floating desktop subtitles, read aloud, audio import / recording merge, credits system and a redesigned onboarding wizard** |
+| **v0.2.3 (current)** | Review your transcript while audio saves in the background. Five themes and new Qwen cloud models are available. Your credits carry over. |
 | v0.3.0 | Select-to-translate, push-to-talk interpretation, live summaries, on-device speaker diarisation |
 | Later | macOS / Linux builds, team collaboration |
 

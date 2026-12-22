@@ -26,7 +26,8 @@ const initialDraft = {
   feedback: '',
   screenshot: null,
   contact: '',
-  attachLog: true,
+  // Privacy: diagnostic logs are opt-in. A fresh draft never attaches logs.
+  attachLog: false,
   logRange: '5' as FeedbackLogRange,
   manualLogPaths: [] as string[],
 }
@@ -37,7 +38,11 @@ export const useFeedbackDraftStore = create<FeedbackDraftState>()((set) => ({
   setFeedback: (feedback) => set({ feedback }),
   setScreenshot: (screenshot) => set({ screenshot }),
   setContact: (contact) => set({ contact }),
-  setAttachLog: (attachLog) => set({ attachLog }),
+  // Turning logs off also drops manually picked paths so re-enabling later
+  // cannot silently upload files chosen before the opt-out.
+  setAttachLog: (attachLog) => set(
+    attachLog ? { attachLog: true } : { attachLog: false, manualLogPaths: [] }
+  ),
   setLogRange: (logRange) => set({ logRange }),
   addManualLogPaths: (paths) => set((state) => ({
     manualLogPaths: [...new Set([...state.manualLogPaths, ...paths])],

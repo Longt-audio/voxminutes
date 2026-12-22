@@ -34,15 +34,14 @@ export function FloatingBallToggle() {
       variant="ghost"
       size="sm"
       className="h-8 px-2 gap-1.5 text-xs shrink-0"
+      aria-pressed={!!on}
       onClick={toggle}
       title={on ? t.floatingBallHide : t.floatingBallShow}
     >
-      <span
-        className={`inline-block w-2.5 h-2.5 rounded-full transition-colors ${
-          on ? 'bg-primary' : 'border border-muted-foreground/50'
-        }`}
-      />
       {t.floatingBall}
+      <span aria-hidden className={`relative h-4 w-7 rounded-full transition-colors ${on ? 'bg-primary' : 'bg-foreground/30'}`}>
+        <span className={`absolute left-0.5 top-0.5 size-3 rounded-full bg-white shadow-sm transition-transform ${on ? 'translate-x-3' : ''}`} />
+      </span>
     </Button>
   )
 }

@@ -25,7 +25,7 @@ import {
 import { useMessages } from '@/i18n/useMessages'
 import { useRemoteModelChoiceStore } from '@/stores/remoteModelChoiceStore'
 import { recordDiagEvent } from '@/lib/frontendDiag'
-import { markRecordingStart, markRecordingStop } from '@/lib/lastRecordingWindow'
+import { isAppUpdateInProgress } from '@/services/appUpdateSession'
 import { toast } from 'sonner'
 
 export const DEFAULT_ASR_MODEL = 'x-asr-480ms'
@@ -85,7 +85,6 @@ export function useRecorder() {
     setProcessing,
     clearTranscripts,
     setMeetingName,
-    setMeetingFolderPath,
     setAsrModelStatus,
     setAsrLanguage,
     setMicMuted,
@@ -121,8 +120,6 @@ export function useRecorder() {
       const u1 = await onRecordingStarted((payload) => {
         recordingStartRef.current = Date.now()
         setAsrLanguage(payload.language || 'auto')
-        markRecordingStart()
-        recordDiagEvent('recording_started')
         setRecording(true)
         setProcessing(false)
         // set_mic_mute 需要活动录音：录音管理器已就绪后，把开始前的静音选择
@@ -133,13 +130,21 @@ export function useRecorder() {
 
       const u2 = await onRecordingStopped(async (payload) => {
         clearStopFallback()
-        markRecordingStop()
-        recordDiagEvent('recording_stopped')
         setShutdownProgress(null)
         setRecording(false)
         setPaused(false)
         setProcessing(false)
-        if (payload.folder_path) setMeetingFolderPath(payload.folder_path)
+
+        // Staged records are owned by Rust. A second save would replace edits
+        // and a late redirect would pull the user away from another page.
+        if (payload.recording_id) return
+        if (payload.committed_id) {
+          setLatestRecordingId(payload.committed_id)
+          if (payload.status === 'completed') toast.success(tRef.current.recSavedToHistory)
+          else toast.warning(tRef.current.recAudioRecoverable, { duration: 10000 })
+          router.push('/history')
+          return
+        }
 
         // 自动保存转录结果到历史记录
         const state = useAppStore.getState()
@@ -282,7 +287,7 @@ export function useRecorder() {
       // 与后端同步状态（防止组件重挂载后丢失事件）
       try {
         const state = await getRecordingState()
-        setRecording(!!state.is_recording)
+        setRecording(!!state.is_recording && !useAppStore.getState().savingAudioId)
         setPaused(!!state.is_paused)
         if (state.is_stopping) setProcessing(true)
         else if (!state.is_recording && !state.is_active) setProcessing(false)
@@ -310,6 +315,13 @@ export function useRecorder() {
   const startRecording = useCallback(
     async (options: StartOptions) => {
       if (startingRef.current) return
+      // A download/install session is in progress: do not start capturing new
+      // audio mid-update. The backend lock is authoritative; this early check
+      // avoids a pointless model-load attempt and gives an explicit message.
+      if (isAppUpdateInProgress()) {
+        toast.error(tRef.current.recUpdateInProgress)
+        return
+      }
       startingRef.current = true
       setProcessing(true)
       setAsrModelStatus('loading')
@@ -345,7 +357,7 @@ export function useRecorder() {
         )
         setAsrModelStatus('loaded')
         // 回写实际使用的模型名，保持左侧栏信息框显示与当前引擎一致
-        useAppStore.getState().setSelectedModel(modelToUse)
+        useAppStore.setState({ selectedModel: modelToUse, recordingRemoteAsrId: remoteAsrModel ?? '' })
 
         const title = generateRecordingTitle(tRef.current.recDefaultTitle)
         setMeetingName(title)

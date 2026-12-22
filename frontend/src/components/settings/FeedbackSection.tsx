@@ -14,6 +14,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { useMessages } from '@/i18n/useMessages'
 import { buildFrontendDiagSnapshot } from '@/lib/frontendDiag'
+import { planFeedbackAttachments } from '@/lib/feedbackAttachments'
 import { getLastRecordingWindow, hasRecentRecordingWindow } from '@/lib/lastRecordingWindow'
 import { useFeedbackDraftStore, type FeedbackLogRange } from '@/stores/feedbackDraftStore'
 
@@ -36,12 +37,12 @@ function baseName(p: string): string {
 /**
  * 意见反馈（用户中心右侧栏卡片）：内容 + 截图 + 联系方式 + 诊断日志 + 提交。
  *
- * 诊断日志（2026-09-25 起默认自动附带；2026-09-28 可选范围 + 支持手动附加日志文件）：
+ * 诊断日志（默认不附带，必须由用户主动勾选；可选范围 + 支持手动附加日志文件）：
  * 软件发布后我们拿不到用户机器上的日志文件，用户口述的「识别不了了」又不带关键信息
- * （关闭码、重连次数、看门狗判定）。所以组件挂载时就由 Rust 侧收集最近日志尾部并脱敏，
- * 默认勾选「已自动附加」；用户不想传可以取消勾选，也可以用下拉框改附加范围
- * （最近 1/2/5 次运行、最近一天），或通过「附加日志文件…」手动挑文件（对话框默认
- * 定位到应用日志目录，多选 .log，同样脱敏后并入上传）。
+ * （关闭码、重连次数、看门狗判定）。勾选后才会由 Rust 侧收集最近日志尾部（仅元数据，
+ * 不含转写/翻译正文），也可以用下拉框改附加范围（最近 1/2/5 次运行、最近一天），
+ * 或通过「附加日志文件…」手动挑文件（对话框默认定位到应用日志目录，多选 .log，
+ * 同样脱敏后并入上传）。
  */
 export function FeedbackSection() {
   const t = useMessages()
@@ -62,14 +63,24 @@ export function FeedbackSection() {
   // diagLog 可重建、submitting 是瞬时状态，继续留在组件内。
   const [diagLog, setDiagLog] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  // The recording window is stored locally and is unavailable in exported HTML.
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => setMounted(true), [])
 
   useEffect(() => {
     let cancelled = false
+    if (!attachLog) {
+      setDiagLog(null)
+      return () => { cancelled = true }
+    }
+    // A range change invalidates the previously collected text; never submit
+    // a wider window than the one currently selected while the new one loads.
+    setDiagLog(null)
     collectDiagLogRange(toDiagRange(logRange))
       .then((value) => { if (!cancelled) setDiagLog(value) })
       .catch(() => { if (!cancelled) setDiagLog(null) })
     return () => { cancelled = true }
-  }, [logRange])
+  }, [attachLog, logRange])
 
   const handleScreenshot = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -77,6 +88,7 @@ export function FeedbackSection() {
     const reader = new FileReader()
     reader.onload = () => setScreenshot(reader.result as string)
     reader.readAsDataURL(file)
+    e.target.value = ''
   }
 
   /** 「附加日志文件…」：文件对话框默认定位到应用日志目录（Rust 侧定位，macOS/Windows/dev 通用），多选 .log。 */
@@ -106,23 +118,26 @@ export function FeedbackSection() {
     }
     setSubmitting(true)
     try {
+      const attachments = planFeedbackAttachments({ attachLog, manualLogPaths, screenshot })
       // 自动日志：优先用预收集的；还没收集好（或失败）且用户勾选了，就现场再试一次，
       // 仍拿不到就当没勾选（收集函数本身也只在极端情况下抛）
       const parts: string[] = []
-      if (attachLog) {
+      if (attachments.collectAutoLog) {
         const auto = diagLog ?? (await collectDiagLogRange(toDiagRange(logRange)).catch(() => null))
         if (auto) parts.push(auto)
+      }
+      if (attachments.collectFrontendSnapshot) {
         // 前端状态快照（2026-10-16，C4）：诊断包此前只有 Rust 日志，
         // 「点停止没反应」这类争议全在前端 —— 附带快照让后端日志与前端状态对齐。
         parts.push(buildFrontendDiagSnapshot())
       }
       // 手动附加的日志文件：Rust 侧读取 + 脱敏，头部标注「用户手动附加」
-      if (manualLogPaths.length) {
-        const manual = await collectManualLogs(manualLogPaths).catch(() => null)
+      if (attachments.manualLogPaths.length) {
+        const manual = await collectManualLogs(attachments.manualLogPaths).catch(() => null)
         if (manual) parts.push(manual)
       }
       const log = parts.length ? parts.join('\n') : null
-      await submitFeedback(feedback.trim(), screenshot, contact.trim() || null, log)
+      await submitFeedback(feedback.trim(), attachments.screenshot, contact.trim() || null, log)
       toast.success(t.accFeedbackSent)
       clearAfterSuccessfulSubmit()
     } catch (e) {
@@ -133,7 +148,7 @@ export function FeedbackSection() {
   }
 
   return (
-    <div className="rounded-md border border-border/60 p-4">
+    <div className="rounded-xl border border-input/75 p-4">
       <div className="text-sm font-medium">{t.accFeedback}</div>
       <textarea
         className="mt-2 h-24 w-full rounded-md border border-input bg-background p-2 text-sm"
@@ -142,15 +157,36 @@ export function FeedbackSection() {
         placeholder={t.accFeedbackPlaceholder}
       />
       {/* 截图附件：标注清楚是「附加截图」，避免与下方的日志文件混淆 */}
-      <div className="mt-2 flex items-center gap-2 text-xs">
-        <span className="shrink-0 text-muted-foreground">{t.accScreenshotAttach}:</span>
-        <input type="file" accept="image/*" onChange={handleScreenshot} />
-        {screenshot && <span className="text-muted-foreground">{t.accScreenshotAttached}</span>}
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+        <label className="relative cursor-pointer rounded-md bg-muted/70 px-2.5 py-1.5 hover:bg-accent focus-within:ring-2 focus-within:ring-ring">
+          {t.accScreenshotAttach}
+          <input type="file" className="sr-only" accept="image/*" onChange={handleScreenshot} />
+        </label>
+        {screenshot && (
+          <>
+            <span className="text-muted-foreground">{t.accScreenshotAttached}</span>
+            <button
+              type="button"
+              className="shrink-0 px-1 text-muted-foreground/70 hover:text-foreground"
+              title={t.comClose}
+              aria-label={t.comClose}
+              onClick={() => setScreenshot(null)}
+            >
+              ×
+            </button>
+          </>
+        )}
       </div>
       {/* 手动附加日志文件：对话框默认定位到应用日志目录，多选 .log，可逐个移除 */}
       <div className="mt-2 flex flex-col gap-1">
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" className="h-7 w-fit px-2 text-xs" onClick={handlePickLogs}>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 w-fit px-2 text-xs"
+            disabled={!attachLog}
+            onClick={handlePickLogs}
+          >
             {t.accAttachLogs}
           </Button>
           {/* 一键打开日志文件夹：用户报障时不用自己去找 %LOCALAPPDATA%\VoxMinutes\logs */}
@@ -198,8 +234,8 @@ export function FeedbackSection() {
           ② 问题被采纳额外送 20 积分（积分由管理员通过邮箱发放） */}
       <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{t.accContactHint}</p>
       {/* 自动附加日志 + 范围下拉（最近 1/2/5 次运行、最近一天） */}
-      <div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
-        <label className="flex min-w-0 items-center gap-2">
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <label className="flex min-w-[130px] flex-1 items-center gap-2">
           <input type="checkbox" checked={attachLog} onChange={(e) => setAttachLog(e.target.checked)} />
           <span className="min-w-0">{t.accDiagAttach}</span>
         </label>
@@ -213,7 +249,7 @@ export function FeedbackSection() {
           <option value="2">{t.accDiagRange2}</option>
           <option value="5">{t.accDiagRange5}</option>
           <option value="day">{t.accDiagRangeDay}</option>
-          {hasRecentRecordingWindow() && (
+          {mounted && hasRecentRecordingWindow() && (
             <option value="recording">{t.accDiagRangeRecording}</option>
           )}
         </select>

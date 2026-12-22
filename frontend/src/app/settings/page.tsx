@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { ModelDownloadCard } from '@/components/settings/ModelDownloadCard'
+import { AppearanceSection } from '@/components/settings/AppearanceSection'
 import { AudioSection } from '@/components/settings/AudioSection'
 import { ExportSection } from '@/components/settings/ExportSection'
 import { WelcomeDialogControl } from '@/components/settings/WelcomeDialogControl'
@@ -13,9 +14,9 @@ import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { cn } from '@/lib/utils'
 import { useMessages } from '@/i18n/useMessages'
 
-type SettingsTab = 'models' | 'audio' | 'customApi' | 'about'
+type SettingsTab = 'models' | 'audio' | 'appearance' | 'customApi' | 'about'
 
-const TAB_KEYS: readonly SettingsTab[] = ['models', 'audio', 'customApi', 'about']
+const TAB_KEYS: readonly SettingsTab[] = ['models', 'audio', 'appearance', 'customApi', 'about']
 
 function SettingsPageInner() {
   const t = useMessages()
@@ -31,6 +32,7 @@ function SettingsPageInner() {
   const tabs: { key: SettingsTab; label: string }[] = [
     { key: 'models', label: t.setTabModels },
     { key: 'audio', label: t.setTabAudioExport },
+    { key: 'appearance', label: t.setTabAppearance },
     { key: 'customApi', label: t.setTabCustomApi },
     { key: 'about', label: t.setTabAbout },
   ]
@@ -39,10 +41,7 @@ function SettingsPageInner() {
     <div className="h-full flex flex-col gap-3 p-5 overflow-hidden">
       {/* 页头：标题 + 欢迎弹窗入口 + 界面语言（右上同一行） */}
       <header className="shrink-0 flex items-start justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight">{t.navSettings}</h1>
-          <p className="mt-0.5 text-xs text-muted-foreground">{t.setPageSubtitle}</p>
-        </div>
+        <h1 className="text-lg font-semibold tracking-tight">{t.navSettings}</h1>
         <div className="flex items-center gap-3 shrink-0">
           {/* 欢迎弹窗：「以后不再打开」勾选框 + 再次打开 */}
           <WelcomeDialogControl />
@@ -54,7 +53,7 @@ function SettingsPageInner() {
       </header>
 
       {/* tab 栏（下划线风格，与总结对话框一致；与内容同宽，铺满可用宽度） */}
-      <div className="shrink-0 flex gap-4 border-b border-border/60">
+      <div className="shrink-0 flex gap-5">
         {tabs.map((item) => (
           <button
             key={item.key}
@@ -64,6 +63,7 @@ function SettingsPageInner() {
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
             )}
+            aria-pressed={tab === item.key}
             onClick={() => setTab(item.key)}
           >
             {item.label}
@@ -73,8 +73,9 @@ function SettingsPageInner() {
 
       {/* 内容区（可滚动，铺满可用宽度） */}
       <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
-        <div className="flex flex-col gap-6 pt-4 pb-6">
+        <div className="flex flex-col gap-5 pt-3 pb-6 [&>section]:border-0 [&>section]:px-1">
           {tab === 'models' && <ModelDownloadCard />}
+          {tab === 'appearance' && <AppearanceSection />}
           {tab === 'audio' && (
             <>
               <AudioSection />

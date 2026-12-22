@@ -430,10 +430,22 @@ impl RecordingManager {
         Ok(())
     }
 
-    /// Save recording after transcription is complete
-    pub async fn save_recording_only<R: tauri::Runtime>(
+    pub(crate) fn begin_audio_finalize(&mut self) {
+        self.recording_saver.begin_audio_finalize();
+    }
+
+    pub(crate) fn saves_audio(&self) -> bool {
+        self.recording_saver.saves_audio()
+    }
+
+    pub(crate) fn prepare_transcript(&mut self) -> Option<String> {
+        self.recording_saver.prepare_transcript()
+    }
+
+    pub(crate) async fn save_recording_only<R: tauri::Runtime>(
         &mut self,
         app: &tauri::AppHandle<R>,
+        transcript_error: Option<String>,
     ) -> Result<RecordingSaveOutcome> {
         debug!("Saving recording with transcript chunks");
         let recording_duration = self
@@ -447,7 +459,7 @@ impl RecordingManager {
 
         let outcome = self
             .recording_saver
-            .stop_and_save(app, recording_duration)
+            .finish_audio(app, recording_duration, transcript_error)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
         match outcome.status.as_str() {
@@ -724,6 +736,10 @@ impl RecordingManager {
     }
 
     /// Add a structured transcript segment to be saved later
+    pub(crate) fn transcript_sink(&self) -> super::recording_saver::TranscriptSink {
+        self.recording_saver.transcript_sink()
+    }
+
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
     }

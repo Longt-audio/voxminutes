@@ -17,13 +17,34 @@ use tokio_util::sync::CancellationToken;
 pub const CHECKPOINT_ENCODE_TIMEOUT: Duration = Duration::from_secs(45);
 /// 单个 checkpoint MP4 的全流验证上限；与 finalize 总预算解耦，避免可选任务吃掉停止预算。
 pub const CHECKPOINT_VALIDATE_TIMEOUT: Duration = Duration::from_secs(20);
-/// 整段 finalize/recovery 的总预算，不是每个分片各自的超时。
+/// 整段 finalize/recovery 的最短总预算，也可作为测试的显式故障注入值。
 pub const FINALIZE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 即使 metadata 损坏，整段 finalize/recovery 也不会无界等待。
+pub const MAX_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// 单声道语音 AAC：相对 192k 减半输出写盘量，保留 +faststart 兼容性语义。
+pub const VOICE_AAC_BITRATE: &str = "96k";
 pub const VALIDATE_TIMEOUT: Duration = Duration::from_secs(45);
+const FINALIZE_SECONDS_PER_AUDIO_SECOND: f64 = 0.15;
 const IO_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_TAIL_LIMIT: usize = 64 * 1024;
 const FFMPEG_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const STDIN_WRITE_CHUNK: usize = 64 * 1024;
+
+/// 整段合成预算 = 120s + 录音秒数 × 0.15，最长 30 分钟。
+/// 同机 32 分钟合成约 41s，116.8 分钟按比例至少约 145s；0.15 的斜率再为
+/// 慢盘、全流解码验证和临时文件原子提交保留余量。非法时长回退最短预算。
+pub fn finalize_timeout_for_duration(duration_seconds: f64) -> Duration {
+    if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
+        return FINALIZE_TIMEOUT;
+    }
+    let seconds = (FINALIZE_TIMEOUT.as_secs_f64()
+        + duration_seconds * FINALIZE_SECONDS_PER_AUDIO_SECOND)
+        .clamp(
+            FINALIZE_TIMEOUT.as_secs_f64(),
+            MAX_FINALIZE_TIMEOUT.as_secs_f64(),
+        );
+    Duration::from_secs_f64(seconds)
+}
 
 pub struct AudioInput {
     pub data: Arc<Vec<f32>>,
@@ -333,6 +354,16 @@ async fn run_ffmpeg_bounded_inner(
         error!("FFmpeg spawn failed: operation={} error={}", operation, e);
         FfmpegRunError::Spawn(e)
     })?;
+    // OS-level last resort: if the Tauri parent exits (including force-kill
+    // or crash), Windows closes the job handle and kills FFmpeg with it.
+    // `kill_on_drop` and the explicit timeout/kill path still handle normal
+    // operation; this only covers exit paths that bypass Rust cleanup.
+    #[cfg(windows)]
+    if let Some(handle) = child.raw_handle() {
+        crate::win_job_object::assign_raw_handle_to_job(
+            handle as crate::win_job_object::HANDLE,
+        );
+    }
     let child_id = child.id().unwrap_or(0);
     info!("FFmpeg spawned: operation={} pid={}", operation, child_id);
 
@@ -549,7 +580,7 @@ pub async fn encode_single_audio_with(
         OsStr::new("-c:a"),
         OsStr::new("aac"),
         OsStr::new("-b:a"),
-        OsStr::new("192k"),
+        OsStr::new(VOICE_AAC_BITRATE),
         OsStr::new("-profile:a"),
         OsStr::new("aac_low"),
         OsStr::new("-movflags"),
@@ -618,7 +649,7 @@ async fn encode_wav_audio_with_inner(
         OsStr::new("-c:a"),
         OsStr::new("aac"),
         OsStr::new("-b:a"),
-        OsStr::new("192k"),
+        OsStr::new(VOICE_AAC_BITRATE),
         OsStr::new("-profile:a"),
         OsStr::new("aac_low"),
         OsStr::new("-movflags"),
@@ -895,6 +926,29 @@ pub async fn write_wav_recovery(
 mod tests {
     use super::*;
 
+    #[test]
+    fn finalize_timeout_scales_with_duration_and_stays_bounded() {
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(finalize_timeout_for_duration(invalid), FINALIZE_TIMEOUT);
+        }
+        assert_eq!(finalize_timeout_for_duration(30.0), Duration::from_secs_f64(124.5));
+        assert_eq!(
+            finalize_timeout_for_duration(32.0 * 60.0),
+            Duration::from_secs(408)
+        );
+        let two_hours = finalize_timeout_for_duration(2.0 * 60.0 * 60.0);
+        assert_eq!(two_hours, Duration::from_secs(1200));
+        assert!(two_hours >= Duration::from_secs(600));
+        assert!(two_hours <= MAX_FINALIZE_TIMEOUT);
+        assert_eq!(
+            finalize_timeout_for_duration(7006.5),
+            Duration::from_secs_f64(1170.975)
+        );
+        for huge in [24.0 * 60.0 * 60.0, 1.0e100, f64::MAX] {
+            assert_eq!(finalize_timeout_for_duration(huge), MAX_FINALIZE_TIMEOUT);
+        }
+    }
+
     #[tokio::test]
     async fn spawn_failure_is_structured_and_bounded() {
         let missing = std::env::temp_dir().join(format!(
@@ -995,7 +1049,14 @@ mod tests {
             script.path(),
             &[],
             None,
-            Duration::from_millis(500),
+            // The child must first be scheduled and write its PID before the
+            // forced-kill path is exercised. 500 ms was too tight for `/bin/sh`
+            // startup under load (and on some macOS hosts), leaving the file
+            // empty even though the never-exiting child was killed and reaped.
+            // Keep the assertion identical; give only the instrumentation a
+            // realistic scheduling window. Production timeout paths are covered
+            // separately with short injected limits.
+            Duration::from_secs(5),
             "never exit injection",
         )
         .await;

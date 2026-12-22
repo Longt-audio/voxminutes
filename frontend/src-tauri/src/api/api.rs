@@ -25,7 +25,7 @@ pub struct ApiResponse<T> {
 /// Legacy transcript segment shape used for the transcripts.json file contract
 /// (audio import / offline retranscription flows) and by `audio::common`.
 /// Database persistence uses `database::models::TranscriptSegment` instead.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptSegment {
     pub id: String,
     pub text: String,
@@ -52,14 +52,38 @@ pub struct TranscriptSegment {
     pub translation: Option<String>,
 }
 
+/// Parse the additive DB JSON `offline_missing_ranges` column for API output.
+fn offline_missing_ranges_for_api(
+    raw: &Option<String>,
+) -> Vec<crate::audio::retranscription::MissingRange> {
+    raw.as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RecordingListItem {
+    #[serde(default)]
+    pub status: Option<String>,
     pub id: String,
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_path: Option<String>,
+    /// 是否已有离线转写结果（Issue #12 批量转写筛选）
+    #[serde(default)]
+    pub has_offline: bool,
+    /// P1-4 additive: complete | partial | partial_preserved | null (legacy).
+    #[serde(default)]
+    pub offline_result_status: Option<String>,
+    /// Owner job id of the current official offline result state (additive).
+    #[serde(default)]
+    pub offline_result_job_id: Option<String>,
+    /// True iff the official offline rows are an old complete draft and a newer
+    /// partial draft was preserved separately.
+    #[serde(default)]
+    pub has_preserved_complete_draft: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,6 +99,16 @@ pub struct RecordingMetadata {
     pub asr_engine: Option<String>,
     pub language: Option<String>,
     pub status: Option<String>,
+    #[serde(default)]
+    pub offline_result_status: Option<String>,
+    #[serde(default)]
+    pub offline_missing_ranges: Vec<crate::audio::retranscription::MissingRange>,
+    #[serde(default)]
+    pub offline_partial_path: Option<String>,
+    #[serde(default)]
+    pub offline_result_job_id: Option<String>,
+    #[serde(default)]
+    pub has_preserved_complete_draft: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,6 +124,16 @@ pub struct RecordingDetails {
     pub asr_engine: Option<String>,
     pub language: Option<String>,
     pub status: Option<String>,
+    #[serde(default)]
+    pub offline_result_status: Option<String>,
+    #[serde(default)]
+    pub offline_missing_ranges: Vec<crate::audio::retranscription::MissingRange>,
+    #[serde(default)]
+    pub offline_partial_path: Option<String>,
+    #[serde(default)]
+    pub offline_result_job_id: Option<String>,
+    #[serde(default)]
+    pub has_preserved_complete_draft: bool,
     pub segments: Vec<RecordingSegment>,
 }
 
@@ -210,9 +254,26 @@ pub async fn api_get_recordings<R: Runtime>(
         Ok(recording_models) => {
             log_info!("Successfully got {} recordings", recording_models.len());
 
+            // One query instead of N detail lookups: which recordings already
+            // have offline ASR segments (used by "transcribe all untranscribed").
+            let offline_ids: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT recording_id FROM transcript_segments WHERE source = 'offline_asr'",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
             let result: Vec<RecordingListItem> = recording_models
                 .into_iter()
                 .map(|r| RecordingListItem {
+                    status: crate::audio::early_history::visible_status(&r.id, r.status),
+                    has_offline: offline_ids.contains(&r.id),
+                    has_preserved_complete_draft: r.offline_result_status.as_deref()
+                        == Some("partial_preserved"),
+                    offline_result_job_id: r.offline_result_job_id,
+                    offline_result_status: r.offline_result_status,
                     id: r.id,
                     title: r.title,
                     created_at: r.created_at.0.to_rfc3339(),
@@ -317,7 +378,7 @@ pub async fn api_save_model_config<R: Runtime>(
 
 #[tauri::command]
 pub async fn api_delete_recording<R: Runtime>(
-    _app: AppHandle<R>,
+    app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     recording_id: String,
     auth_token: Option<String>,
@@ -329,27 +390,48 @@ pub async fn api_delete_recording<R: Runtime>(
     );
 
     let pool = state.db_manager.pool();
+    let root = crate::audio::recording_preferences::resolved_recordings_folder(&app).await;
 
-    match RecordingsRepository::delete_recording(pool, &recording_id).await {
-        Ok(true) => {
-            log_info!("Successfully deleted recording {}", recording_id);
-            Ok(serde_json::json!({
-                "status": "success",
-                "message": "Recording deleted successfully"
-            }))
-        }
-        Ok(false) => {
-            log_warn!("Recording not found or already deleted: {}", recording_id);
-            Err(format!(
-                "Recording not found or could not be deleted: {}",
-                recording_id
-            ))
-        }
-        Err(e) => {
-            log_error!("Error deleting recording {}: {}", recording_id, e);
-            Err(format!("Failed to delete recording: {}", e))
-        }
+    // P1-3: 归档目录必须来自该录音“已登记”的历史录音路径，而不是当前保存目录。
+    // 用户把保存目录从 A 改到 B 后，A 里的旧录音仍然应能删除；同时保留原有的
+    // 路径边界 / 符号链接防护。归档全部成功后才删数据库行，删库失败会回滚归档。
+    // 队列 Pending/Running 的录音不归档、不删除：delete_recording_with_queue_claim
+    // 取得与入队/确认/重试共用同一把队列锁的原子占用声明，并持有到归档/删库结束。
+    let outcome = crate::audio::recording_archive::delete_recording_with_queue_claim(
+        pool,
+        &root,
+        &recording_id,
+        &crate::audio::recording_archive::RealArchiveFs,
+    )
+    .await
+    .map_err(|e| {
+        log_error!("Failed to delete recording {}: {}", recording_id, e);
+        e
+    })?;
+
+    let archived_path = outcome
+        .archived_path_for(&recording_id)
+        .map(|path| path.to_string());
+    if outcome
+        .missing_folder_ids
+        .iter()
+        .any(|id| id == &recording_id)
+    {
+        log_warn!(
+            "Recording folder missing; deleting DB row only: {}",
+            recording_id
+        );
     }
+    log_info!(
+        "Successfully deleted recording {} (archived_path={:?})",
+        recording_id,
+        archived_path
+    );
+    Ok(serde_json::json!({
+        "status": "success",
+        "message": "Recording deleted successfully",
+        "archived_path": archived_path
+    }))
 }
 
 #[tauri::command]
@@ -375,21 +457,28 @@ pub async fn api_get_recording<R: Runtime>(
             log_info!("Successfully retrieved recording {}", recording_id);
             // 历史行通常只写了 folder_path（录音停止/前端保存时 audio_path 均为 None），
             // 播放器却依赖 audio_path。这里按文件夹解析实际音频文件，并校验旧值仍然存在。
-            let audio_path = recording
-                .audio_path
-                .clone()
-                .filter(|p| !p.trim().is_empty() && std::path::Path::new(p).is_file())
-                .or_else(|| {
-                    recording
-                        .folder_path
-                        .as_deref()
-                        .filter(|p| !p.trim().is_empty())
-                        .and_then(|folder| {
-                            let folder = std::path::Path::new(folder);
-                            crate::audio::retranscription::find_audio_file(folder).ok()
-                        })
-                        .map(|p| p.to_string_lossy().into_owned())
-                });
+            // A staged or interrupted recording may already have an MP4
+            // on disk. Do not expose it or authorize access until validation.
+            let status = crate::audio::early_history::visible_status(&recording.id, recording.status);
+            let audio_path = if matches!(status.as_deref(), Some("saving_audio" | "recoverable" | "error")) {
+                None
+            } else {
+                recording
+                    .audio_path
+                    .clone()
+                    .filter(|p| !p.trim().is_empty() && std::path::Path::new(p).is_file())
+                    .or_else(|| {
+                        recording
+                            .folder_path
+                            .as_deref()
+                            .filter(|p| !p.trim().is_empty())
+                            .and_then(|folder| {
+                                let folder = std::path::Path::new(folder);
+                                crate::audio::retranscription::find_audio_file(folder).ok()
+                            })
+                            .map(|p| p.to_string_lossy().into_owned())
+                    })
+            };
             // plugin-fs 的默认 scope 只有 $APPDATA/**，而录音默认保存在 ~/recordings，
             // 用户还可自定义目录。动态把该录音所在目录加入 scope，前端才能 stat/readFile。
             if let Some(path) = audio_path.as_deref() {
@@ -405,6 +494,14 @@ pub async fn api_get_recording<R: Runtime>(
                 }
             }
             Ok(RecordingDetails {
+                offline_missing_ranges: offline_missing_ranges_for_api(
+                    &recording.offline_missing_ranges,
+                ),
+                has_preserved_complete_draft: recording.offline_result_status.as_deref()
+                    == Some("partial_preserved"),
+                offline_result_status: recording.offline_result_status,
+                offline_partial_path: recording.offline_partial_path,
+                offline_result_job_id: recording.offline_result_job_id,
                 id: recording.id,
                 title: recording.title,
                 created_at: recording.created_at.0.to_rfc3339(),
@@ -415,7 +512,7 @@ pub async fn api_get_recording<R: Runtime>(
                 source: recording.source,
                 asr_engine: recording.asr_engine,
                 language: recording.language,
-                status: recording.status,
+                status,
                 segments: segments
                     .into_iter()
                     .map(|s| RecordingSegment {
@@ -458,6 +555,14 @@ pub async fn api_get_recording_metadata<R: Runtime>(
         Ok(Some(RecordingWithSegments { recording, .. })) => {
             log_info!("Successfully retrieved recording metadata {}", recording_id);
             Ok(RecordingMetadata {
+                offline_missing_ranges: offline_missing_ranges_for_api(
+                    &recording.offline_missing_ranges,
+                ),
+                has_preserved_complete_draft: recording.offline_result_status.as_deref()
+                    == Some("partial_preserved"),
+                offline_result_status: recording.offline_result_status,
+                offline_partial_path: recording.offline_partial_path,
+                offline_result_job_id: recording.offline_result_job_id,
                 id: recording.id,
                 title: recording.title,
                 created_at: recording.created_at.0.to_rfc3339(),
@@ -592,6 +697,9 @@ pub async fn api_save_transcript<R: Runtime>(
     save_status: Option<String>,
     audio_path: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    // Serialize with local result recovery/commit so an edit cannot interleave
+    // between the recovery fingerprint validation and its CAS final write.
+    let _offline_commit_guard = crate::audio::retranscription::lock_offline_result_commit().await;
     log_info!(
         "api_save_transcript called for recording: {}, segments: {}, folder_path: {:?}, auth_token: {}",
         recording_title,
@@ -601,9 +709,11 @@ pub async fn api_save_transcript<R: Runtime>(
     );
 
     if let Some(first) = segments.first() {
+        let field_count = first.as_object().map(|object| object.len()).unwrap_or(0);
         log_debug!(
-            "First segment data: {}",
-            serde_json::to_string_pretty(first).unwrap_or_default()
+            "First segment payload: is_object={}, field_count={}",
+            first.is_object(),
+            field_count
         );
     }
 
@@ -621,10 +731,10 @@ pub async fn api_save_transcript<R: Runtime>(
 
     if let Some(first_seg) = segments_to_save.first() {
         log_debug!(
-            "First parsed segment: text='{}', start_ms={:?}, end_ms={:?}",
-            first_seg.text.chars().take(50).collect::<String>(),
-            first_seg.start_ms,
-            first_seg.end_ms
+            "First parsed segment: text_chars={}, has_start_ms={}, has_end_ms={}",
+            first_seg.text.chars().count(),
+            first_seg.start_ms.is_some(),
+            first_seg.end_ms.is_some()
         );
     }
 
@@ -634,7 +744,9 @@ pub async fn api_save_transcript<R: Runtime>(
     // （保证「不在录音页时从托盘停止」也有历史记录），前端这次是**按段落合并**的
     // 增强版本，必须写回同一行，否则历史列表会出现两条同名记录。
     let existing = match folder_path.as_deref().filter(|p| !p.is_empty()) {
-        Some(folder) => RecordingsRepository::get_by_folder_path(pool, folder).await.unwrap_or(None),
+        Some(folder) => RecordingsRepository::get_by_folder_path(pool, folder)
+            .await
+            .unwrap_or(None),
         None => None,
     };
     let recording_id = match existing {
@@ -703,6 +815,14 @@ pub async fn api_save_transcript<R: Runtime>(
             log_error!("Error saving segments for '{}': {}", recording_title, e);
             format!("Failed to save segments: {}", e)
         })?;
+    // Manual save (including translations) is an official offline result edit:
+    // bump the revision so an old recovery sidecar's CAS cannot overwrite it.
+    let _ = sqlx::query(
+        "UPDATE recordings SET offline_result_revision = COALESCE(offline_result_revision,0)+1 WHERE id = ?",
+    )
+    .bind(&recording_id)
+    .execute(pool)
+    .await;
 
     // Persist recording duration: prefer the authoritative value written by the
     // recorder into metadata.json; fall back to the last segment's end time.
@@ -746,7 +866,11 @@ pub async fn api_search_transcripts<R: Runtime>(
     state: tauri::State<'_, AppState>,
     query: String,
 ) -> Result<SearchTranscriptsResponse, String> {
-    log_info!("api_search_transcripts called with query: {}", query);
+    // 搜索词就是用户内容：只记长度，不记正文（日志可能随反馈上传）。
+    log_info!(
+        "api_search_transcripts called with query ({} chars)",
+        query.chars().count()
+    );
 
     let pool = state.db_manager.pool();
     let results: Vec<SearchResult> = TranscriptSegmentsRepository::search_segments(pool, &query)
@@ -1243,7 +1367,9 @@ fn sanitize_filename(name: &str) -> String {
     let trim_edge = |s: &str| -> String {
         // Windows 不允许文件名以空格或点结尾（资源管理器会静默截断，
         // 表现为「导出成功但按标题找不到文件」）
-        s.trim().trim_end_matches(|c| c == '.' || c == ' ').to_string()
+        s.trim()
+            .trim_end_matches(|c| c == '.' || c == ' ')
+            .to_string()
     };
     let trimmed = trim_edge(&cleaned);
     let mut stem: String = if trimmed.is_empty() {
@@ -1441,6 +1567,9 @@ pub async fn api_update_segment_text<R: Runtime>(
     segment_id: String,
     text: String,
 ) -> Result<serde_json::Value, String> {
+    // Same lock as recovery commit so fingerprint validation + final write are
+    // atomic with respect to manual text edits.
+    let _offline_commit_guard = crate::audio::retranscription::lock_offline_result_commit().await;
     let pool = state.db_manager.pool();
     match TranscriptSegmentsRepository::update_segment_text(pool, &segment_id, &text).await {
         Ok(true) => Ok(serde_json::json!({"status": "success"})),
@@ -1504,6 +1633,11 @@ mod tests {
             asr_engine: None,
             language: None,
             status: Some("completed".to_string()),
+            offline_result_status: None,
+            offline_missing_ranges: None,
+            offline_partial_path: None,
+            offline_result_job_id: None,
+            offline_result_revision: 0,
         }
     }
 
@@ -1525,7 +1659,10 @@ mod tests {
     fn render_txt_appends_translation_line() {
         let out = render_txt(
             &recording(),
-            &[seg("你好，世界", "Hello, world", 0), seg("没有译文的段", "", 2000)],
+            &[
+                seg("你好，世界", "Hello, world", 0),
+                seg("没有译文的段", "", 2000),
+            ],
         );
         assert!(out.contains("[00:00] 你好，世界\n  ↳ Hello, world\n"));
         assert!(out.contains("[00:02] 没有译文的段\n"));

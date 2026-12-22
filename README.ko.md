@@ -28,7 +28,7 @@
 
 [GitHub Releases(백업 소스)](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS 버전(출시 예정)](#macos-버전-출시-예정) · [소스 보기](https://github.com/Longt-audio/voxminutes)
 
-<sub>**무료 · 로컬 사용은 계정 불필요 · 약 65 MB · AGPL-3.0 오픈소스** &nbsp;|&nbsp; 🪟 Windows 10 / 11(정식 지원) · 🍎 macOS 출시 예정 · 🐧 Linux 계획 중 — [Issue에 투표](https://github.com/Longt-audio/voxminutes/issues)하여 우선순위를 정하는 데 도움을 주세요</sub>
+<sub>**무료 · 로컬 사용은 계정 불필요 · 약 66 MB · AGPL-3.0 오픈소스** &nbsp;|&nbsp; 🪟 Windows 10 / 11(정식 지원) · 🍎 macOS 출시 예정 · 🐧 Linux 계획 중 — [Issue에 투표](https://github.com/Longt-audio/voxminutes/issues)하여 우선순위를 정하는 데 도움을 주세요</sub>
 
 <img src="docs/assets/readme/ko.png" alt="VoxMinutes 실시간 받아쓰기와 번역 데모" width="860" />
 
@@ -38,7 +38,9 @@
 
 ---
 
-> ## 🚀 v0.2.2 출시 · Now Available
+> ## 🚀 v0.2.3 출시 · Now Available
+>
+> 오디오가 백그라운드에서 저장되는 동안 기록을 확인하세요. 테마 5종과 새로운 Qwen 클라우드 모델이 추가됐습니다. 기존 크레딧은 유지됩니다.
 >
 > 0.2.0부터의 핵심 기능: **클라우드 우수 모델을 앱에 연결하고, 자막을 데스크톱 위로 띄우고, 무료와 유료를 확실히 나눴습니다.**
 >
@@ -96,11 +98,11 @@ VoxMinutes는 **로컬 우선** 데스크톱 회의 어시스턴트(Windows, Tau
 <a id="macos-버전-출시-예정"></a>
 
 > **macOS 버전 안내**: 현재 **Windows 버전만 다운로드할 수 있으며**, macOS 버전은 아직 개발 중이고 **설치 파일이 없습니다**.
-> 공식 사이트와 Releases에서 macOS라고 표시된 항목은 정식 출시 전까지 사용 가능한 다운로드로 보아서는 안 됩니다. 출시 후에는 이 README, [공식 사이트](https://voxmin.top/ko/)와 [Releases](https://github.com/Longt-audio/voxminutes-releases/releases)를 함께 업데이트하겠습니다.
+> 공식 사이트와 Releases에서 macOS라고 표시된 항목은 정식 출시 전까지 사용 가능한 다운로드로 보아서는 안 됩니다. 출시 후에는 이 README, [공식 사이트](https://voxmin.top/ko/)와 [Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)를 함께 업데이트하겠습니다.
 
 **설치 및 첫 사용:**
 
-1. **공식 사이트**에서 Windows 설치 파일(약 65 MB)을 다운로드해 더블 클릭으로 설치합니다. [Releases](https://github.com/Longt-audio/voxminutes-releases/releases)에서 받아도 됩니다
+1. **공식 사이트**에서 Windows 설치 파일(약 66 MB)을 다운로드해 더블 클릭으로 설치합니다. [Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)에서 받아도 됩니다
 2. 실행하면 **시작 가이드**가 자동으로 나타나 ASR 모델(필수), 번역·요약 모델(선택)을 다운로드하거나 가져오도록 안내합니다. 클라우드 모델을 선택하면 다운로드를 건너뛸 수 있습니다
 3. 마이크와 시스템 오디오를 선택하고 녹음을 누르면 글이 실시간으로 나타납니다. 번역과 데스크톱 자막은 언제든 켤 수 있습니다
 4. 끝나면 클릭 한 번으로 AI 회의록을 생성합니다. 기록에서 전체 검색, 편집, 재인식이 가능하고 TXT / SRT / Markdown / PDF로 내보낼 수 있습니다
@@ -256,7 +258,7 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 | 버전 | 목표 |
 |------|------|
 | v0.1.0 | 실시간/오프라인 받아쓰기, 두 가지 번역 엔진, 로컬 회의 요약, 기록과 내보내기, 모델 다운로드/가져오기, 첫 실행 가이드 |
-| **v0.2.2(현재)** | **클라우드 우수 모델(선택), 데스크톱 자막, 음성 읽기, 오디오 가져오기 / 녹음 병합, 크레딧 시스템과 시작 가이드 개편** |
+| **v0.2.3(현재)** | 오디오가 백그라운드에서 저장되는 동안 기록을 확인하세요. 테마 5종과 새로운 Qwen 클라우드 모델이 추가됐습니다. 기존 크레딧은 유지됩니다. |
 | v0.3.0 | 드래그 선택 번역, 푸시투토크 실시간 통역, 실시간 요약, 로컬 화자 분리 |
 | 향후 | macOS / Linux 버전, 팀 협업 |
 

@@ -11,25 +11,13 @@ import { progressPercent, useAppUpdater } from '@/hooks/useAppUpdater'
 import { useMessages } from '@/i18n/useMessages'
 import { useLanguageStore } from '@/stores/languageStore'
 import { pickLangSegment } from '@/lib/langSegment'
+import { isNewerVersion } from '@/lib/semver'
 
 /** 轮询间隔（毫秒）：客户端定时向网关拉取最新版本号，版本更高才显示横幅。 */
 const POLL_INTERVAL_MS = 60_000
 
 /** localStorage 键：用户确认「不再提示」后彻底禁用更新横幅 */
 const NEVER_REMIND_KEY = 'vox:updateBanner.neverRemind'
-
-/** 简单的 semver 比较：a > b 返回 true。 */
-function isNewer(a: string, b: string): boolean {
-  const pa = a.split('.').map((n) => parseInt(n, 10) || 0)
-  const pb = b.split('.').map((n) => parseInt(n, 10) || 0)
-  const len = Math.max(pa.length, pb.length)
-  for (let i = 0; i < len; i++) {
-    const x = pa[i] || 0
-    const y = pb[i] || 0
-    if (x !== y) return x > y
-  }
-  return false
-}
 
 /** 软件更新提醒横幅：客户端定时轮询网关 latest-version，高于当前版本时显示在页面最上方。
  *  逻辑：后台「版本更新」发布版本号 → 客户端每 60s（+启动时）拉取 → 更高才显示。
@@ -58,7 +46,7 @@ export function UpdateBanner() {
     try {
       const res = await fetchRemoteMessages(lang)
       const lv = res.latestVersion
-      if (lv && cur && isNewer(lv.version, cur)) {
+      if (lv && cur && isNewerVersion(lv.version, cur)) {
         setLatest(lv)
       }
     } catch {
@@ -100,7 +88,7 @@ export function UpdateBanner() {
 
   // 已关闭的版本不再显示；新版本出现则重新显示；「不再提示」后彻底不显示
   const show =
-    !neverRemind && latest && current && isNewer(latest.version, current) && dismissedVersion !== latest.version
+    !neverRemind && latest && current && isNewerVersion(latest.version, current) && dismissedVersion !== latest.version
   // ⚠️ 这里必须在 early return 之前调用 hook（React 规则）。
   // autoCheck：横幅可见时自动查一次，这样「一键更新」按钮点下去才有 Update 资源可装
   // （否则用户得先去设置页点一次「检查更新」，体验割裂）。
@@ -117,7 +105,7 @@ export function UpdateBanner() {
 
   return (
     <>
-      <div className="flex shrink-0 items-center gap-2 border-b border-emerald-300 bg-emerald-50 px-4 py-2 text-sm text-emerald-900">
+      <div className="flex shrink-0 items-center gap-2 border-b border-emerald-300 bg-emerald-50 px-4 py-1.5 text-[13px] text-emerald-900">
         <Rocket className="h-4 w-4 shrink-0" />
         <span className="flex-1 min-w-0">
           <span className="font-medium">{t.updNewVersion.replace('{version}', latest.version)}</span>
@@ -125,10 +113,15 @@ export function UpdateBanner() {
           {latest.release_notes && (
             <span className="text-emerald-800/80"> · {pickLangSegment(latest.release_notes, lang)}</span>
           )}
+          {updater.phase.kind === 'blocked' && (
+            <span className="block text-amber-800">
+              {updater.phase.blockers.includes('owner_lost') ? t.setUpdOwnerLost : t.setUpdBlocked}
+            </span>
+          )}
         </span>
         {/* 一键更新（走 Tauri updater：下载 → 静默安装 → 自动重启）。
             失败或不可用时，下面的「下载」按钮与官网仍是兜底出口。 */}
-        {updater.phase.kind === 'available' && (
+        {(updater.phase.kind === 'available' || updater.phase.kind === 'blocked') && (
           <button
             type="button"
             className="shrink-0 whitespace-nowrap rounded-md bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-700"

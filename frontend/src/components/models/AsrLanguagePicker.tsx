@@ -43,6 +43,7 @@ export function AsrLanguagePicker({
         <Languages className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
         <span className="text-xs text-muted-foreground shrink-0">{t.recRecogLang}</span>
         <select
+          aria-label={t.recRecogLang}
           className="h-7 min-w-[130px] rounded-md border border-input bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
           value={value || 'auto'}
           onChange={(e) => onChange(e.target.value)}

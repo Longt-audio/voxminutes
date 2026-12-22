@@ -493,7 +493,7 @@ export default function AccountPage() {
     )
 
   return (
-    <div className="h-full overflow-y-auto p-6">
+    <div className="h-full overflow-y-auto custom-scrollbar p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-lg font-semibold">{t.accTitle}</h1>
         <div className="w-full sm:w-[280px]">
@@ -510,7 +510,7 @@ export default function AccountPage() {
 
       {/* 醒目提示：遇到问题找谁。用户中心是用户最常来的页面，
           把客服邮箱放在这里，比藏在「意见反馈」卡片里更容易被看到。 */}
-      <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
+      <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-accent/60 px-3 py-2 text-xs">
         <span className="font-medium text-foreground">{t.accSupportHint}</span>
         <button
           type="button"
@@ -530,10 +530,10 @@ export default function AccountPage() {
         <span className="text-muted-foreground">{t.accSupportFeedbackHint}</span>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
         {/* 左列：积分 + 授权码 + 充值兑换 + 积分消耗（tab 分页） + 使用说明 */}
         <div className="flex flex-col gap-4">
-          <div className="rounded-md border border-border/60 p-4">
+          <div className="rounded-xl border border-input/75 p-4">
             <div className="flex items-center justify-between">
               <div className="text-xs text-muted-foreground">{t.accCredits}</div>
               <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" disabled={refreshing} onClick={handleRefresh}>
@@ -562,7 +562,7 @@ export default function AccountPage() {
             <p className="mt-2 text-[11px] text-muted-foreground/70">{t.accGiftNote}</p>
           </div>
 
-          <div className="rounded-md border border-border/60 p-4">
+          <div className="rounded-xl border border-input/75 p-4">
             <div className="flex items-center justify-between">
               <div className="text-sm font-medium">{t.accLicenseTitle}</div>
               <Button
@@ -578,7 +578,7 @@ export default function AccountPage() {
             </div>
             <div className="mt-1 break-all text-xs text-muted-foreground">{license || t.comNotSet}</div>
             <p className="mt-1 text-xs text-muted-foreground/70">{t.accLicenseBackupHint}</p>
-            <div className="mt-3 rounded-md border border-primary/20 bg-primary/5">
+            <div className="mt-3 rounded-lg bg-accent">
               <button
                 type="button"
                 className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left"
@@ -606,7 +606,7 @@ export default function AccountPage() {
             </div>
           </div>
 
-          <div className="rounded-md border border-border/60 p-4">
+          <div className="rounded-xl border border-input/75 p-4">
             <div className="text-sm font-medium">{t.accRedeemTitle}</div>
             <div className="mt-2 flex items-center gap-2">
               <input
@@ -616,7 +616,7 @@ export default function AccountPage() {
                 placeholder={t.accRedeemPlaceholder}
                 onKeyDown={(e) => e.key === 'Enter' && handleRedeem()}
               />
-              <Button size="sm" disabled={redeeming} onClick={handleRedeem}>
+              <Button variant="outline" size="sm" disabled={redeeming} onClick={handleRedeem}>
                 {t.accRedeemBtn}
               </Button>
             </div>
@@ -631,7 +631,7 @@ export default function AccountPage() {
 
           {/* 积分消耗：三 tab（任务明细 = 任务消耗 + 账本非 consume 流水合并 / 按日期 / 按模型），
               固定高度 + 底部分页，记录再多也不撑长页面。 */}
-          <div className="rounded-md border border-border/60 p-4">
+          <div className="rounded-xl border border-input/75 p-4">
             <div className="text-sm font-medium">{t.accUsageTitle}</div>
             <div className="mt-2 flex gap-4 border-b border-border/60">
               <button className={usageTabCls('tasks')} onClick={() => setUsageTab('tasks')}>
@@ -800,7 +800,7 @@ export default function AccountPage() {
         </div>
 
         {/* 右列：意见反馈（第一位，用户遇到问题先看到入口） + 远程服务 */}
-        <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-4 [&>section]:rounded-xl [&>section]:border [&>section]:border-input/75 [&>section]:p-4">
           <FeedbackSection />
           <RemoteServiceSection refreshKey={refreshKey} />
         </div>

@@ -2,10 +2,12 @@
 
 import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
+import * as Tooltip from '@radix-ui/react-tooltip'
 import { createPortal } from 'react-dom'
 import { toast } from 'sonner'
-import { Mic, Square, Pause, Play, MicOff, Speaker, Languages, Captions, Info, AlertTriangle } from 'lucide-react'
+import { Cpu, Globe2, ChevronDown, Mic, Square, Pause, Play, MicOff, Speaker, Languages, Captions, Info, AlertTriangle } from 'lucide-react'
 import { useAppStore } from '@/state'
+import { useRemoteModelChoiceStore } from '@/stores/remoteModelChoiceStore'
 import { useRecorder, REMOTE_ASR_PLACEHOLDER } from '@/hooks/useRecorder'
 import { useAudioLevel } from '@/hooks/useAudioLevel'
 import {
@@ -70,8 +72,15 @@ function useRecorderInit() {
       })
       .catch(() => [] as ModelInfo[])
       .then(async (list) => {
+        // On a return from Settings, don't overwrite a running session with a saved preference.
+        const hasSessionModel = () => {
+          const s = useAppStore.getState()
+          return s.isRecording && !!s.selectedModel
+        }
+        if (hasSessionModel()) return
         try {
           const cfg = await apiGetTranscriptConfig()
+          if (hasSessionModel()) return
           if (cfg?.model) {
             // 远程占位名（qwen3-asr-remote*）不在本地模型列表里，需单独识别——
             // 否则会被下面的 firstAvailable 兜底成 X-ASR，导致信息卡显示与实际引擎不符
@@ -90,6 +99,7 @@ function useRecorderInit() {
         //   4. 都没有                    → 不选（此前会回退到 DEFAULT_ASR_MODEL，
         //      而那是个**没下载**的模型名，新机器上等于默认选了个用不了的模型）
         const remoteOn = await getRemoteEnabled().catch(() => false)
+        if (hasSessionModel()) return
         if (remoteOn) {
           setSelectedModel(REMOTE_ASR_PLACEHOLDER)
           return
@@ -140,7 +150,7 @@ function useRecorderInit() {
             const cur = useAppStore.getState().selectedModel
             const isRemoteSel = cur === 'remote' || cur.startsWith('qwen3-asr-remote')
             const stillAvailable = isRemoteSel || list.some((m) => m.name === cur && m.status !== 'Missing')
-            if (!stillAvailable) {
+            if (!stillAvailable && !useAppStore.getState().isRecording) {
               const first = list.find((m) => !m.hidden && !m.is_remote && m.status !== 'Missing')
               if (first) setSelectedModel(first.name)
             }
@@ -158,16 +168,29 @@ function useRecorderInit() {
   }, [setModels, setSelectedModel])
 }
 
-/** 左栏：开始/停止按钮（开始前仅此一个）+ 录音中的暂停/静音 + 当前配置信息 */
-/** 次要开关按钮的「已开启」样式（2026-10-17 用户反馈：左栏多个实心红按钮太刺眼）。
- *  只有主操作（开始/停止录音）保持实心红；静音/翻译/字幕等状态按钮用
- *  浅红底 + 红字 + 红描边，既表达"已开启"，又不抢主操作的视觉权重。 */
-const SOFT_ACTIVE_BTN =
-  'border-primary/30 bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary shadow-none'
+// Keep the primary action distinct from toggles, even with a red theme.
+const SOFT_ACTIVE_BTN = 'bg-accent text-accent-foreground hover:bg-accent'
+const TOOL_BTN = 'h-9 w-full justify-start gap-2.5 rounded-md px-2.5 font-medium text-secondary-foreground'
+const ICON_BTN = 'size-9 rounded-md p-0'
 
-export function RecorderControls() {
+function ToolHint({ label, children }: { label?: string; children: React.ReactElement }) {
+  if (!label) return children
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger asChild>{children}</Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content side="right" sideOffset={8} className="z-[110] rounded-lg border bg-popover px-2.5 py-1.5 text-xs shadow-sm">
+          {label}
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
+  )
+}
+
+export function RecorderControls({ modelSlot }: { modelSlot: HTMLElement | null }) {
   const { isRecording, isPaused, isProcessing, shutdownProgress, shutdownMessage, startRecording, stopRecording, togglePause } = useRecorder()
   useRecorderInit()
+  const compact = !!modelSlot && isRecording
   const t = useMessages()
 
   const selectedModel = useAppStore((s) => s.selectedModel)
@@ -186,9 +209,9 @@ export function RecorderControls() {
   const [setupOpen, setSetupOpen] = useState(false)
   const [subtitleVisible, setSubtitleVisible] = useState(false)
   const [infoOpen, setInfoOpen] = useState(false)
-  // 信息卡 fixed 定位锚点（打开时按按钮位置计算一次）
+  // Position the portal beside the trigger and keep it visible on resize.
   const infoBtnRef = useRef<HTMLButtonElement | null>(null)
-  const [infoPos, setInfoPos] = useState<{ left: number; top: number } | null>(null)
+  const infoRef = useRef<HTMLDivElement | null>(null)
   const [translationModels, setTranslationModels] = useState<DownloadableModelInfo[] | null>(null)
   const [remoteEnabled, setRemoteEnabled] = useState(false)
   const [customApiConfigured, setCustomApiConfigured] = useState(false)
@@ -207,7 +230,27 @@ export function RecorderControls() {
   const localStreamingModels = localModels.filter(
     (m) => m.name.startsWith('x-asr-') && m.status !== 'Missing'
   )
-  const asrSwitchValue = isRemoteAsrSelected ? `remote:${remoteAsr.value}` : selectedModel
+  const sessionAsrId = useAppStore((s) => s.recordingRemoteAsrId)
+  const savedAsrId = useRemoteModelChoiceStore((s) => s.values.asr)
+  // remoteAsr.value is a picker default. Without a catalogue it is empty, and
+  // after a refresh it can be the first recommendation, not the running model.
+  const remoteId = sessionAsrId || savedAsrId.trim()
+  const currentRemoteId = remoteId === 'remote' || remoteId === REMOTE_ASR_PLACEHOLDER ? '' : remoteId
+  const asrSwitchValue = isRemoteAsrSelected ? `remote:${currentRemoteId}` : selectedModel
+  const selectedRemoteAsr = remoteAsr.models.find((m) => m.id === currentRemoteId)
+  const remoteName = selectedRemoteAsr
+    ? remoteModelDisplayName(selectedRemoteAsr)
+    : currentRemoteId || (remoteAsr.loading ? t.comLoading : t.recRemoteUnknown)
+  const hasCurrentOption = isRemoteAsrSelected
+    ? remoteEnabled && !!selectedRemoteAsr
+    : localStreamingModels.some((m) => m.name === selectedModel)
+
+  // Sessions already running when the page loads did not go through startRecording here.
+  useEffect(() => {
+    if (isRecording && isRemoteAsrSelected && !sessionAsrId && currentRemoteId && !asrSwitching) {
+      useAppStore.setState({ recordingRemoteAsrId: currentRemoteId })
+    }
+  }, [isRecording, isRemoteAsrSelected, sessionAsrId, currentRemoteId, asrSwitching])
   const asrLanguageDisplay = asrLanguage === 'auto' ? t.recLangAuto : languageLabel(asrLanguage, home)
 
   // 热切换前先按「目标模型」判断语言支持。远程流式 provider 在
@@ -225,7 +268,7 @@ export function RecorderControls() {
   const handleAsrSwitch = async (v: string) => {
     if (asrSwitching) return
     const prevModel = selectedModel
-    const prevRemoteId = remoteAsr.value
+    const prevRemoteId = currentRemoteId
     const prevLanguage = useAppStore.getState().asrLanguage
     let languageReset = false
     setAsrSwitching(true)
@@ -257,7 +300,10 @@ export function RecorderControls() {
       }
       // 再触发后端热切换（录音管线不动，只重启转写子系统）
       await switchAsrModel(v.startsWith('remote:') ? v.slice('remote:'.length) : null)
-      useAppStore.getState().setSelectedModel(v.startsWith('remote:') ? 'qwen3-asr-remote' : v)
+      useAppStore.setState({
+        selectedModel: v.startsWith('remote:') ? REMOTE_ASR_PLACEHOLDER : v,
+        recordingRemoteAsrId: v.startsWith('remote:') ? v.slice('remote:'.length) : '',
+      })
       toast.success(t.recAsrSwitched)
       if (languageReset) toast.info(t.recLangResetByModel)
     } catch (e) {
@@ -414,37 +460,54 @@ export function RecorderControls() {
     setInfoOpen(false)
   }, [isRecording])
 
-  // 打开信息卡时按按钮当前位置计算 fixed 坐标（贴按钮下方，右对齐到按钮左缘）
+  // Anchor beside the rail, clamped to the viewport even on short windows.
   useEffect(() => {
-    if (!infoOpen) {
-      setInfoPos(null)
-      return
+    if (!infoOpen) return
+    const button = infoBtnRef.current
+    const card = infoRef.current
+    if (!button || !card) return
+    const position = () => {
+      const r = button.getBoundingClientRect()
+      card.style.left = Math.min(r.right + 12, window.innerWidth - card.offsetWidth - 12) + 'px'
+      card.style.top = Math.max(12, Math.min(r.bottom, window.innerHeight - 84) - card.offsetHeight) + 'px'
+      card.style.visibility = 'visible'
     }
-    const rect = infoBtnRef.current?.getBoundingClientRect()
-    if (rect) setInfoPos({ left: rect.left, top: rect.bottom + 4 })
-  }, [infoOpen])
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoOpen(false)
+    }
+    const outside = (e: PointerEvent) => {
+      if (!button.contains(e.target as Node) && !card.contains(e.target as Node)) setInfoOpen(false)
+    }
+    position()
+    const observer = new ResizeObserver(position)
+    observer.observe(card)
+    window.addEventListener('scroll', position, true)
+    window.addEventListener('resize', position)
+    document.addEventListener('keydown', escape)
+    document.addEventListener('pointerdown', outside)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('scroll', position, true)
+      window.removeEventListener('resize', position)
+      document.removeEventListener('keydown', escape)
+      document.removeEventListener('pointerdown', outside)
+    }
+  }, [infoOpen, compact, translateEnabled])
 
   // 信息展示卡数据（selectedModel 在 startRecording 时已回写为实际使用的模型）
-  const isRemoteModel = selectedModel === 'remote' || selectedModel.startsWith('qwen3-asr-remote')
-  const selectedRemoteAsr = remoteAsr.models.find((mm) => mm.id === remoteAsr.value)
-  const infoModelDisplay = isRemoteModel
-    ? selectedRemoteAsr
-      ? remoteModelDisplayName(selectedRemoteAsr)
-      : t.recRemoteModel
+  const infoModelDisplay = isRemoteAsrSelected
+    ? remoteName
     : selectedModel === 'x-asr-480ms'
       ? t.recModelXAsr + t.mdLocalSuffix
       : selectedModel === 'sense-voice'
         ? t.recModelSenseVoice + t.mdLocalSuffix
         : selectedModel || t.recNoModel
-  const infoModeLabel = isRemoteModel
-    ? selectedRemoteAsr?.mode === 'streaming'
-      ? t.recBadgeStreaming
-      : t.recBadgeBatch
-    : selectedModel.startsWith('x-asr-')
-      ? t.recBadgeStreaming
-      : t.recBadgeBatch
+  const infoModeLabel = currentAsrIsStreaming ? t.recBadgeStreaming : t.recBadgeBatch
+  const modelTitle = isRemoteAsrSelected && currentRemoteId && currentRemoteId !== infoModelDisplay
+    ? `${infoModelDisplay} · ${currentRemoteId}`
+    : infoModelDisplay
   // 支持语言：远程取网关目录下发的 languages（四段式按界面语言取段）；本地用既有文案
-  const infoModelLangs = isRemoteModel
+  const infoModelLangs = isRemoteAsrSelected
     ? pickLangSegment(selectedRemoteAsr?.languages?.trim() || '', home)
     : selectedModel.startsWith('x-asr-')
       ? t.recLangsXAsr
@@ -452,7 +515,7 @@ export function RecorderControls() {
         ? t.recLangsSenseVoice
         : ''
   // 模型简介：远程用网关显示名+计费说明；本地用既有介绍文案
-  const infoModelDesc = isRemoteModel
+  const infoModelDesc = isRemoteAsrSelected
     ? selectedRemoteAsr
       ? `${t.recBadgeRemote} · ${formatModelPrice(selectedRemoteAsr, t)}`
       : ''
@@ -477,224 +540,291 @@ export function RecorderControls() {
       ? t.recInfoRemoteOnline
       : t.recInfoRemoteOffline
 
-  return (
-    <div className="flex flex-col gap-3 shrink-0">
-      {/* 主按钮 */}
-      {isRecording ? (
-        <Button variant="destructive" size="sm" className="gap-2 w-[120px] font-medium px-3" onClick={stopRecording} disabled={isProcessing}>
-          <Square className="h-4 w-4 fill-current" />
-          {isProcessing
-            ? shutdownProgress != null && shutdownProgress > 0
-              ? `${t.recStopSaving} ${Math.round(shutdownProgress)}%`
-              : t.recStopSaving
-            : t.recStop}
-        </Button>
-      ) : (
-        <Button size="sm" className="gap-2 w-[120px] font-medium px-3" onClick={() => setSetupOpen(true)} disabled={isProcessing}>
-          <Mic className="h-4 w-4" />
-          {isProcessing ? t.recPreparing : t.recStart}
-        </Button>
-      )}
-      {isRecording && isProcessing && shutdownMessage && (
-        <p className="max-w-[240px] text-xs text-muted-foreground">{shutdownMessage}</p>
-      )}
-
-      {isRecording && (
-        <>
-          <Button variant="outline" size="sm" className="gap-2 w-[120px] font-medium px-3" onClick={togglePause}>
-            {isPaused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
-            {isPaused ? t.recResume : t.recPause}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className={cn('gap-2 w-[120px] font-medium px-3', isMicMuted && SOFT_ACTIVE_BTN)}
-            onClick={handleToggleMicMute}
-          >
-            {isMicMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-            {isMicMuted ? t.recMuted : t.recMute}
-          </Button>
-
-          {/* 录音中热切换识别模型（仅流式模型可切；非流式录音中禁用并提示） */}
-          <div className="flex flex-col gap-1">
-            <label className="text-xs text-muted-foreground px-0.5">{t.recAsrSwitchLabel}</label>
-            <select
-              className="h-8 w-[120px] rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none disabled:opacity-60"
-              value={asrSwitchValue}
-              disabled={asrSwitching || !currentAsrIsStreaming}
-              title={currentAsrIsStreaming ? undefined : t.recAsrSwitchStreamingOnly}
-              onChange={(e) => {
-                const v = e.target.value
-                if (v && v !== asrSwitchValue) void handleAsrSwitch(v)
-              }}
-            >
-              {localStreamingModels.map((m) => (
-                <option key={m.name} value={m.name}>
-                  {m.name.startsWith('x-asr-') ? 'X-ASR' : m.name}
-                  {t.mdLocalSuffix}
-                </option>
-              ))}
-              {remoteEnabled &&
-                remoteAsr.models.map((m) => (
-                  <option key={m.id} value={`remote:${m.id}`}>
-                    {remoteModelDisplayName(m)}
-                  </option>
-                ))}
-              {/* 兜底：当前值不在选项里（如远程目录未加载完）时显示占位，避免 select 空白 */}
-              {![...localStreamingModels.map((m) => m.name), ...remoteAsr.models.map((m) => `remote:${m.id}`)].includes(asrSwitchValue) && (
-                <option value={asrSwitchValue}>{asrSwitchValue}</option>
-              )}
-            </select>
-            {asrSwitching && <span className="text-xs text-muted-foreground px-0.5">{t.recAsrSwitching}</span>}
-          </div>
-          <div className="flex w-[120px] flex-col gap-1">
-            <span className="px-0.5 text-xs text-muted-foreground">{t.recRecogLang}</span>
-            <span className="truncate px-0.5 text-xs font-medium" title={asrLanguageDisplay}>
+  // Move the same native model selector into the status row in icon mode.
+  const modelChooser = (
+    <div className={cn('flex flex-col gap-1', !compact && 'mt-3')}>
+      <label className={compact ? 'sr-only' : 'pl-2 text-[11px] text-muted-foreground'} htmlFor="live-asr">{t.recAsrSwitchLabel}</label>
+      {/* A wrapping label keeps the model visible. Retain the native keyboard and popup menu. */}
+      <div className={cn('relative flex min-h-9 items-center gap-1 rounded-lg border border-input bg-white px-2 focus-within:ring-2 focus-within:ring-ring',
+        compact ? 'py-0.5' : 'py-1.5')}>
+        <div className="min-w-0 flex-1">
+          <span aria-hidden="true" data-live-model className={cn('block break-words font-medium',
+            compact ? 'truncate text-[11px] leading-[15px]' : 'text-xs leading-[17px]')}>
+            {infoModelDisplay}
+          </span>
+          {compact && (
+            <span className="block truncate text-[10px] leading-[13px] text-muted-foreground" title={asrLanguageDisplay}>
               {asrLanguageDisplay}
             </span>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            className={cn('gap-2 w-[120px] font-medium px-3', translateEnabled && SOFT_ACTIVE_BTN)}
-            onClick={handleTranslateToggle}
-            title={t.recTranslateTitle}
-          >
-            <Languages className="h-4 w-4" />
-            {translateEnabled ? t.recTranslating : t.recTranslate}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className={cn('gap-2 w-[120px] font-medium px-3', subtitleVisible && SOFT_ACTIVE_BTN)}
-            onClick={handleSubtitleToggle}
-            title={t.recSubtitleTitle}
-          >
-            <Captions className="h-4 w-4" />
-            {t.recSubtitle}
-          </Button>
-          {translateEnabled && (
-            <>
-              <select
-                className="h-8 w-[120px] rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none"
-                value={translateTargetLang}
-                onChange={(e) => handleTargetLangChange(e.target.value)}
-                title={t.recTargetLang}
-              >
-                {targetLangOptions.map((o) => (
-                  <option key={o.code} value={o.code}>
-                    {o.name}
-                  </option>
-                ))}
-              </select>
-              <div className="flex flex-col gap-1">
-                <label className="text-xs text-muted-foreground px-0.5">{t.recTranslateModelLabel}</label>
-                <select
-                  className="h-8 w-[120px] rounded-md border border-input bg-background px-2 text-xs shadow-sm focus:outline-none"
-                  value={translateModelValue}
-                  onChange={(e) => handleTranslateModelSelect(e.target.value)}
-                  title={t.recTranslateModelLabel}
-                >
-                  {translationEngines.includes('opus') && <option value="opus">{t.recEngineOpus}</option>}
-                  {translationEngines.includes('hymt2') && <option value="hymt2">{t.recEngineHymt2}</option>}
-                  {/* 远程翻译模型逐个列出（display_name），不再是笼统的一个「远程模型」 */}
-                  {remoteEnabled && remoteTranslate.models.length > 0 && (
-                    <optgroup label={t.recAsrGroupRemote}>
-                      {remoteTranslate.models.map((m) => (
-                        <option key={m.id} value={`remote:${m.id}`}>
-                          {remoteModelDisplayName(m)}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {customApiConfigured && <option value="custom-api">{t.recEngineCustomApi}</option>}
-                  {/* 兜底：当前值不在选项里（如远程目录未加载完）时显示占位，避免 select 空白 */}
-                  {!translateModelOptionValues.includes(translateModelValue) && (
-                    <option value={translateModelValue}>
-                      {translationEngine === 'remote' ? t.recEngineRemote : translateModelValue}
-                    </option>
-                  )}
-                </select>
-              </div>
-            </>
-          )}
-
-          {/* 打开 Windows 音频设备设置页（仅录音中显示） */}
-          <Button
-            variant="outline"
-            size="sm"
-            className="gap-2 w-[120px] font-medium px-3"
-            title={t.recOpenSoundTitle}
-            onClick={() => openSystemSoundSettings().catch(() => {})}
-          >
-            <Speaker className="h-4 w-4" />
-            {t.recAudioDevices}
-          </Button>
-        </>
-      )}
-
-      {/* 信息展示：录音开始后才出现，固定排在所有控制按钮最下面；悬浮卡显示当前会话详情。
-          用 Portal 挂到 body（fixed 定位）——左栏容器是 overflow-y-auto，
-          旧 absolute 方案超出栏宽的部分会被整体裁剪（2026-09-17 用户反馈「展示区域不全」的根因）。 */}
-      {isRecording && (
-        <div className="relative">
-          <Button
-            ref={infoBtnRef}
-            variant="ghost"
-            size="sm"
-            className={cn(
-              'gap-1.5 w-[120px] justify-start px-3 text-xs text-muted-foreground',
-              infoOpen && 'bg-accent text-foreground'
-            )}
-            onClick={() => setInfoOpen((v) => !v)}
-          >
-            <Info className="h-3.5 w-3.5" />
-            {t.recInfoToggle}
-          </Button>
-          {infoOpen && infoPos && createPortal(
-            <div
-              className="fixed z-[100] w-[280px] space-y-2 rounded-md border bg-popover p-3 text-[11px] text-muted-foreground shadow-xl"
-              style={{ left: infoPos.left, top: infoPos.top }}
-            >
-              {/* 语音识别：模型名 + 流式/非流式 + 支持语言 + 模型简介 */}
-              <div className="space-y-0.5">
-                <p>
-                  <span className="font-medium text-foreground">{t.recLabelAsr}</span>
-                  {infoModelDisplay} · {infoModeLabel}
-                </p>
-                {infoModelLangs && (
-                  <p className="text-muted-foreground/80">
-                    <span className="font-medium text-foreground">{t.recLabelLangs}</span>
-                    {infoModelLangs}
-                  </p>
-                )}
-                {infoModelDesc && <p className="leading-relaxed text-muted-foreground/70">{infoModelDesc}</p>}
-              </div>
-              <div className="border-t border-border/50" />
-              <p>
-                <span className="font-medium text-foreground">{t.recTranslate}: </span>
-                {translateEnabled ? `${infoEngineLabel} · ${infoTargetLang}` : t.recInfoTranslateOff}
-              </p>
-              <p className="break-all" title={defaultDevices.microphone || t.recNoDevice}>
-                <span className="font-medium text-foreground">{t.recLabelMic}</span>
-                {defaultDevices.microphone || t.recNoDevice}
-              </p>
-              <p className="break-all" title={defaultDevices.speaker || t.recNoDevice}>
-                <span className="font-medium text-foreground">{t.recLabelSpeaker}</span>
-                {defaultDevices.speaker || t.recNoDevice}
-              </p>
-              <p>
-                <span className="font-medium text-foreground">{t.recInfoRemoteLabel}: </span>
-                {infoRemoteStatus}
-              </p>
-            </div>,
-            document.body
           )}
         </div>
-      )}
-
-      <RecordingSetupDialog open={setupOpen} onOpenChange={setSetupOpen} onConfirm={handleConfirmSetup} />
+        {currentAsrIsStreaming && <ChevronDown aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />}
+        <select
+          className="absolute inset-0 h-full w-full cursor-pointer text-xs opacity-0 disabled:cursor-default"
+          id="live-asr"
+          value={asrSwitchValue}
+          disabled={asrSwitching || !currentAsrIsStreaming}
+          title={currentAsrIsStreaming ? modelTitle : `${modelTitle} · ${t.recAsrSwitchStreamingOnly}`}
+          onChange={(e) => {
+            const v = e.target.value
+            if (v && v !== asrSwitchValue) void handleAsrSwitch(v)
+          }}
+        >
+          {localStreamingModels.map((m) => (
+            <option key={m.name} value={m.name}>
+              {m.name.startsWith('x-asr-') ? 'X-ASR' : m.name}
+              {t.mdLocalSuffix}
+            </option>
+          ))}
+          {remoteEnabled &&
+            remoteAsr.models.map((m) => (
+              <option key={m.id} value={`remote:${m.id}`}>
+                {remoteModelDisplayName(m)}
+              </option>
+            ))}
+          {!hasCurrentOption && <option value={asrSwitchValue}>{infoModelDisplay}</option>}
+        </select>
+      </div>
+      {asrSwitching && <span className="text-xs text-muted-foreground px-0.5">{t.recAsrSwitching}</span>}
     </div>
+  )
+  const savingAudio = useAppStore((s) => !!s.savingAudioId)
+  const stopLabel = isProcessing
+    ? shutdownProgress != null && shutdownProgress > 0
+      ? `${t.recStopSaving} ${Math.round(shutdownProgress)}%`
+      : t.recStopSaving
+    : t.recStop
+
+  return (
+    <Tooltip.Provider delayDuration={250}>
+      <div className={cn('flex shrink-0 flex-col gap-1.5', compact ? 'w-9' : 'w-[146px]')}>
+        {/* 主按钮 */}
+        {isRecording ? (
+          <ToolHint label={compact ? stopLabel : undefined}>
+            <Button
+              variant="ghost"
+              size="sm"
+              className={cn(compact ? ICON_BTN : TOOL_BTN,
+                'bg-destructive/[0.08] text-destructive hover:bg-destructive/[0.14] hover:text-destructive')}
+              onClick={stopRecording}
+              disabled={isProcessing}
+            >
+              <span className="grid size-4 shrink-0 place-items-center">
+                <Square className="!size-3 fill-current" />
+              </span>
+              <span className={compact ? 'sr-only' : undefined}>{stopLabel}</span>
+            </Button>
+          </ToolHint>
+        ) : (
+          <Button size="sm" className="h-10 w-full rounded-full px-3 text-[13px] font-semibold" onClick={() => setSetupOpen(true)} disabled={isProcessing}>
+            <Mic className="h-4 w-4" />
+            {savingAudio ? t.recStopSaving : isProcessing ? t.recPreparing : t.recStart}
+          </Button>
+        )}
+        {isRecording && isProcessing && shutdownMessage && (
+          <p role="status" title={shutdownMessage} className="text-center text-xs text-muted-foreground">
+            {compact ? (shutdownProgress != null ? `${Math.round(shutdownProgress)}%` : '…') : shutdownMessage}
+          </p>
+        )}
+
+        {isRecording && (
+          <>
+            <div className={cn('mt-1 flex', compact ? 'flex-col gap-1.5' : 'flex-wrap gap-1')}>
+              <ToolHint label={compact ? (isPaused ? t.recResume : t.recPause) : undefined}>
+                <Button variant="ghost" size="sm" className={compact ? ICON_BTN : 'flex-1 gap-1.5 px-1'} onClick={togglePause}>
+                  {isPaused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+                  <span className={compact ? 'sr-only' : undefined}>{isPaused ? t.recResume : t.recPause}</span>
+                </Button>
+              </ToolHint>
+              <ToolHint label={compact ? (isMicMuted ? t.recMuted : t.recMute) : undefined}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={isMicMuted}
+                  className={cn(compact ? ICON_BTN : 'flex-1 gap-1.5 px-1', isMicMuted && SOFT_ACTIVE_BTN)}
+                  onClick={handleToggleMicMute}
+                >
+                  {isMicMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  <span className={compact ? 'sr-only' : undefined}>{isMicMuted ? t.recMuted : t.recMute}</span>
+                </Button>
+              </ToolHint>
+            </div>
+
+            {compact ? createPortal(modelChooser, modelSlot) : modelChooser}
+            {!compact && (
+              <div className="mb-3 mt-1 flex w-full flex-col gap-1 px-2 py-1.5">
+                <span className="text-[11px] text-muted-foreground">{t.recRecogLang}</span>
+                <span className="truncate px-0.5 text-xs font-medium" title={asrLanguageDisplay}>
+                  {asrLanguageDisplay}
+                </span>
+              </div>
+            )}
+            <ToolHint label={compact ? (translateEnabled ? t.recTranslating : t.recTranslate) : undefined}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className={cn(compact ? ICON_BTN : TOOL_BTN, translateEnabled && SOFT_ACTIVE_BTN)}
+                aria-pressed={translateEnabled}
+                onClick={handleTranslateToggle}
+                title={compact ? undefined : t.recTranslateTitle}
+              >
+                <Languages className="h-4 w-4" />
+                <span className={compact ? 'sr-only' : undefined}>{translateEnabled ? t.recTranslating : t.recTranslate}</span>
+              </Button>
+            </ToolHint>
+            <ToolHint label={compact ? t.recSubtitle : undefined}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className={cn(compact ? ICON_BTN : TOOL_BTN, subtitleVisible && SOFT_ACTIVE_BTN)}
+                aria-pressed={subtitleVisible}
+                onClick={handleSubtitleToggle}
+                title={compact ? undefined : t.recSubtitleTitle}
+              >
+                <Captions className="h-4 w-4" />
+                <span className={compact ? 'sr-only' : undefined}>{t.recSubtitle}</span>
+              </Button>
+            </ToolHint>
+            {translateEnabled && (
+              <>
+                <ToolHint label={compact ? `${t.recTargetLang} · ${infoTargetLang}` : undefined}>
+                  <div className={compact ? 'relative grid size-9 place-items-center rounded-lg hover:bg-muted focus-within:ring-2 focus-within:ring-ring' : undefined}>
+                    {compact && <Globe2 className="size-4" />}
+                    <select
+                      aria-label={t.recTargetLang}
+                      className={compact ? 'absolute inset-0 size-full cursor-pointer opacity-0' : 'h-8 w-full rounded-lg bg-muted/70 px-2 text-xs hover:bg-muted'}
+                      value={translateTargetLang}
+                      onChange={(e) => handleTargetLangChange(e.target.value)}
+                      title={t.recTargetLang}
+                    >
+                      {targetLangOptions.map((o) => (
+                        <option key={o.code} value={o.code}>
+                          {o.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </ToolHint>
+                <ToolHint label={compact ? `${t.recTranslateModelLabel} · ${infoEngineLabel}` : undefined}>
+                  <div className={compact ? 'relative grid size-9 place-items-center rounded-lg hover:bg-muted focus-within:ring-2 focus-within:ring-ring' : 'flex flex-col gap-1'}>
+                    {compact && <Cpu className="size-4" />}
+                    <label htmlFor="live-translation-model" className={compact ? 'sr-only' : 'pl-2 text-[11px] text-muted-foreground'}>{t.recTranslateModelLabel}</label>
+                    <select
+                      className={compact ? 'absolute inset-0 size-full cursor-pointer opacity-0' : 'h-8 w-full rounded-lg border border-input bg-white px-2 text-xs hover:bg-muted/50'}
+                      id="live-translation-model"
+                      value={translateModelValue}
+                      onChange={(e) => handleTranslateModelSelect(e.target.value)}
+                      title={t.recTranslateModelLabel}
+                    >
+                      {translationEngines.includes('opus') && <option value="opus">{t.recEngineOpus}</option>}
+                      {translationEngines.includes('hymt2') && <option value="hymt2">{t.recEngineHymt2}</option>}
+                      {/* 远程翻译模型逐个列出（display_name），不再是笼统的一个「远程模型」 */}
+                      {remoteEnabled && remoteTranslate.models.length > 0 && (
+                        <optgroup label={t.recAsrGroupRemote}>
+                          {remoteTranslate.models.map((m) => (
+                            <option key={m.id} value={`remote:${m.id}`}>
+                              {remoteModelDisplayName(m)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {customApiConfigured && <option value="custom-api">{t.recEngineCustomApi}</option>}
+                      {/* 兜底：当前值不在选项里（如远程目录未加载完）时显示占位，避免 select 空白 */}
+                      {!translateModelOptionValues.includes(translateModelValue) && (
+                        <option value={translateModelValue}>
+                          {translationEngine === 'remote' ? t.recEngineRemote : translateModelValue}
+                        </option>
+                      )}
+                    </select>
+                  </div>
+                </ToolHint>
+              </>
+            )}
+
+            {/* 打开 Windows 音频设备设置页（仅录音中显示） */}
+            <ToolHint label={compact ? t.recAudioDevices : undefined}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className={compact ? ICON_BTN : TOOL_BTN}
+                title={compact ? undefined : t.recOpenSoundTitle}
+                onClick={() => openSystemSoundSettings().catch(() => {})}
+              >
+                <Speaker className="h-4 w-4" />
+                <span className={compact ? 'sr-only' : undefined}>{t.recAudioDevices}</span>
+              </Button>
+            </ToolHint>
+          </>
+        )}
+
+        {/* 信息展示：录音开始后才出现，固定排在所有控制按钮最下面；悬浮卡显示当前会话详情。
+            用 Portal 挂到 body（fixed 定位）——左栏容器是 overflow-y-auto，
+            旧 absolute 方案超出栏宽的部分会被整体裁剪（2026-09-17 用户反馈「展示区域不全」的根因）。 */}
+        {isRecording && (
+          <div className="relative">
+            <ToolHint label={compact ? t.recInfoToggle : undefined}>
+              <Button
+                ref={infoBtnRef}
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  compact ? ICON_BTN : TOOL_BTN,
+                'text-muted-foreground',
+                  infoOpen && 'bg-accent text-foreground'
+                )}
+                aria-expanded={infoOpen} aria-controls="recorder-info"
+                onClick={() => setInfoOpen((v) => !v)}
+              >
+                <Info className="h-3.5 w-3.5" />
+                <span className={compact ? 'sr-only' : undefined}>{t.recInfoToggle}</span>
+              </Button>
+            </ToolHint>
+            {infoOpen && createPortal(
+              <div
+                className="fixed z-[100] w-[280px] break-words space-y-2 rounded-md border bg-popover p-3 text-[11px] text-muted-foreground shadow-xl"
+                id="recorder-info" ref={infoRef}
+                style={{ visibility: 'hidden', maxHeight: 'calc(100vh - 24px)', overflowY: 'auto' }}
+              >
+                {/* 语音识别：模型名 + 流式/非流式 + 支持语言 + 模型简介 */}
+                <div className="space-y-0.5">
+                  <p>
+                    <span className="font-medium text-foreground">{t.recLabelAsr}</span>
+                    {modelTitle} · {infoModeLabel}
+                  </p>
+                  {infoModelLangs && (
+                    <p className="text-muted-foreground/80">
+                      <span className="font-medium text-foreground">{t.recLabelLangs}</span>
+                      {infoModelLangs}
+                    </p>
+                  )}
+                  {infoModelDesc && <p className="leading-relaxed text-muted-foreground/70">{infoModelDesc}</p>}
+                </div>
+                <div className="border-t border-border/50" />
+                <p>
+                  <span className="font-medium text-foreground">{t.recTranslate}: </span>
+                  {translateEnabled ? `${infoEngineLabel} · ${infoTargetLang}` : t.recInfoTranslateOff}
+                </p>
+                <p className="break-all" title={defaultDevices.microphone || t.recNoDevice}>
+                  <span className="font-medium text-foreground">{t.recLabelMic}</span>
+                  {defaultDevices.microphone || t.recNoDevice}
+                </p>
+                <p className="break-all" title={defaultDevices.speaker || t.recNoDevice}>
+                  <span className="font-medium text-foreground">{t.recLabelSpeaker}</span>
+                  {defaultDevices.speaker || t.recNoDevice}
+                </p>
+                <p>
+                  <span className="font-medium text-foreground">{t.recInfoRemoteLabel}: </span>
+                  {infoRemoteStatus}
+                </p>
+              </div>,
+              document.body
+            )}
+          </div>
+        )}
+
+        <RecordingSetupDialog open={setupOpen} onOpenChange={setSetupOpen} onConfirm={handleConfirmSetup} />
+      </div>
+    </Tooltip.Provider>
   )
 }
 
@@ -882,7 +1012,7 @@ export function RecorderInfo() {
     // 未安装模型时同时显示警告
     return (
       <div className="flex flex-col gap-2">
-        <p className="flex h-8 items-center text-xs text-muted-foreground">
+        <p className="flex min-h-8 items-center text-xs text-muted-foreground">
           {t.recSourceHint}
         </p>
         {!anyModelInstalled && (
@@ -903,9 +1033,9 @@ export function RecorderInfo() {
 
   return (
     <div className="flex w-full flex-col gap-2">
-    <div className="flex gap-3 items-center h-8 w-full">
-      <span className="sh-rec-dot text-primary shrink-0" />
-      <span className="font-mono text-2xl font-semibold tracking-wider leading-none tabular-nums">
+    <div className="flex gap-3 items-center min-h-8 w-full">
+      <span className="sh-rec-dot text-red-500 shrink-0" />
+      <span className="font-mono text-[18px] font-medium tracking-tight leading-none tabular-nums">
         {formatDuration(recordingDuration)}
       </span>
       {isPaused && <Badge variant="warning">{t.recPaused}</Badge>}
@@ -919,16 +1049,14 @@ export function RecorderInfo() {
           muted={isMicMuted}
         />
       </div>
-      {/* 麦克风默认静音时，在能量条与频谱之间的空位给出可点击的提示。
-          用 -webkit-box + line-clamp 两行截断（Tailwind 3.4 的 line-clamp-2 也等价），
-          完整文案挂在 title 上，窗口很窄时也能看到全文。 */}
+      {/* Allow the hint to wrap on narrow windows, including longer translations. */}
       {isMicMuted && !hintDismissed && (
-        <div className="flex min-w-0 flex-1 basis-40 max-w-[420px] items-center gap-2">
+        <div className="flex min-w-0 flex-1 basis-40 max-w-[326px] items-center gap-2">
           <button
             type="button"
             onClick={handleUnmuteMic}
             title={t.recMicMutedHint}
-            className="min-w-0 flex-1 overflow-hidden text-left text-[10px] leading-[1.15] text-muted-foreground/70 hover:text-muted-foreground hover:underline [display:-webkit-box] [-webkit-line-clamp:2] [-webkit-box-orient:vertical]"
+            className="min-w-0 flex-1 text-left text-[11px] leading-[1.35] text-muted-foreground hover:text-foreground hover:underline"
           >
             {t.recMicMutedHint}
           </button>
@@ -940,14 +1068,14 @@ export function RecorderInfo() {
             type="button"
             onClick={dismissMicHint}
             title={t.recMicMutedHintDismiss}
-            className="shrink-0 whitespace-nowrap rounded border border-border/70 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="shrink-0 whitespace-nowrap rounded-md bg-muted/60 px-2 py-1 text-[11px] leading-none text-muted-foreground hover:bg-muted hover:text-foreground"
           >
             {t.recMicMutedHintDismiss}
           </button>
         </div>
       )}
       {/* 能量条：ml-auto 整体靠右与计时/指示灯拉开间距；flex-1 加宽、max-w 限宽、min-w 防窄窗口溢出 */}
-      <div className="ml-auto flex-1 min-w-[100px] max-w-[380px] h-full rounded-md border bg-muted/40 px-1.5 py-0.5">
+      <div className={cn("ml-auto min-w-[62px] max-w-[360px] flex-1 px-2 h-7", isPaused && "hidden lg:block")}>
         <AudioSpectrumBars />
       </div>
     </div>

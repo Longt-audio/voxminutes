@@ -148,6 +148,12 @@ pub struct FlowPipeline {
     unit_history: VecDeque<String>,
     current_audio_time: f64,
     last_speech_audio_time: f64,
+    /// 当前活跃单元在录音音频时间轴上的起点/终点（秒）。
+    /// 旧实现把 audio_start_time/audio_end_time/duration 写死为 0，导致
+    /// transcripts.json 每段都落在 0 秒；这里跟随 note_audio() 的音频时钟。
+    unit_start_audio_time: f64,
+    unit_end_audio_time: f64,
+    unit_audio_clock_set: bool,
     /// 同一段连续静音最多尝试一次兜底冲刷；新语音到达才重新武装。
     pause_flush_attempted: bool,
     last_text_growth: Instant,
@@ -169,6 +175,8 @@ pub struct FlowPipeline {
     upstream_final_punct_shifted: bool,
     #[cfg(test)]
     closed_units: Vec<String>,
+    #[cfg(test)]
+    closed_unit_times: Vec<(f64, f64)>,
 }
 
 impl FlowPipeline {
@@ -191,6 +199,9 @@ impl FlowPipeline {
             unit_history: VecDeque::new(),
             current_audio_time: 0.0,
             last_speech_audio_time: 0.0,
+            unit_start_audio_time: 0.0,
+            unit_end_audio_time: 0.0,
+            unit_audio_clock_set: false,
             pause_flush_attempted: false,
             last_text_growth: Instant::now(),
             stall_fallback_attempted: false,
@@ -202,6 +213,8 @@ impl FlowPipeline {
             upstream_final_punct_shifted: false,
             #[cfg(test)]
             closed_units: Vec::new(),
+            #[cfg(test)]
+            closed_unit_times: Vec::new(),
         }
     }
 
@@ -220,6 +233,31 @@ impl FlowPipeline {
         } else {
             &self.last_cumulative[common_prefix_len(&self.committed, &self.last_cumulative)..]
         }
+    }
+
+    /// 维护当前活跃单元的音频时间范围：首次出现文本时记起点，之后每次文本
+    /// 更新推进终点。只依赖 note_audio() 提供的录音内音频时钟，不再使用墙钟。
+    fn track_active_audio_clock(&mut self) {
+        if self.tail().trim().is_empty() {
+            self.unit_audio_clock_set = false;
+            return;
+        }
+        if !self.unit_audio_clock_set {
+            self.unit_start_audio_time = self.current_audio_time;
+            self.unit_audio_clock_set = true;
+        }
+        self.unit_end_audio_time = self.current_audio_time;
+    }
+
+    /// 当前活跃单元的 (start, end)，单位秒；没有音频时钟时退化为 0。
+    /// 终点至少等于起点，避免上游时间戳轻微回退时出现 duration < 0。
+    fn active_audio_range(&self) -> (f64, f64) {
+        if !self.unit_audio_clock_set {
+            let t = self.current_audio_time.max(0.0);
+            return (t, t);
+        }
+        let end = self.unit_end_audio_time.max(self.unit_start_audio_time);
+        (self.unit_start_audio_time, end)
     }
 
     fn translation_context(&self) -> Option<String> {
@@ -304,6 +342,7 @@ impl FlowPipeline {
             // 因此不会把已显示内容重发；活跃尾巴仍会显示修订后的最新文本（原位刷新）。
         }
         self.stable_len = self.stable_len.min(self.last_cumulative.len());
+        self.track_active_audio_clock();
 
         // 停顿后的第一处新文本：开新段
         if self.pending_break && !self.tail().trim().is_empty() {
@@ -611,7 +650,16 @@ impl FlowPipeline {
         #[cfg(test)]
         self.closed_units.push(text.clone());
 
-        self.emit(app, &text, false);
+        let (audio_start, audio_end) = self.active_audio_range();
+        #[cfg(test)]
+        self.closed_unit_times.push((audio_start, audio_end));
+        self.emit_with_times(app, &text, false, audio_start, audio_end);
+        // 闭合后若还有剩余尾巴，下一单元从当前音频时刻继续计时；没有尾巴则
+        // 等下一次文本出现时重新记录起点。
+        let has_tail = !self.tail().trim().is_empty();
+        self.unit_audio_clock_set = has_tail;
+        self.unit_start_audio_time = audio_end;
+        self.unit_end_audio_time = audio_end;
         let context = self.translation_context();
         crate::translation::queue_translation_with_context(app, &text, self.unit_seq, context);
         self.unit_history.push_back(text);
@@ -629,20 +677,34 @@ impl FlowPipeline {
     }
 
     fn emit<R: Runtime>(&self, app: &AppHandle<R>, text: &str, is_partial: bool) {
+        let (audio_start, audio_end) = self.active_audio_range();
+        self.emit_with_times(app, text, is_partial, audio_start, audio_end);
+    }
+
+    fn emit_with_times<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        text: &str,
+        is_partial: bool,
+        audio_start: f64,
+        audio_end: f64,
+    ) {
         if text.trim().is_empty() {
             return;
         }
+        let start = audio_start.max(0.0);
+        let end = audio_end.max(start);
         let update = TranscriptUpdate {
             text: text.to_string(),
             timestamp: format_timestamp(),
             source: "Audio".to_string(),
             sequence_id: self.unit_seq,
-            chunk_start_time: 0.0,
+            chunk_start_time: start,
             is_partial,
             confidence: 0.9,
-            audio_start_time: 0.0,
-            audio_end_time: 0.0,
-            duration: 0.0,
+            audio_start_time: start,
+            audio_end_time: end,
+            duration: end - start,
             paragraph_id: Some(self.paragraph_id),
         };
         if let Err(e) = app.emit("transcript-update", &update) {
@@ -1400,6 +1462,31 @@ mod tests {
         let complete = "This is a tiny but complete sentence for testing.";
         flow.push_text(app.handle(), complete, true, false);
         assert_eq!(flow.closed_units, vec![complete.to_string()]);
+    }
+
+    #[test]
+    fn closed_units_carry_recording_relative_audio_times() {
+        let app = tauri::test::mock_app();
+        let mut flow = FlowPipeline::new();
+        flow.note_audio(10.0, 0.2);
+        flow.push_text(
+            app.handle(),
+            "This is the first part of a sentence",
+            false,
+            false,
+        );
+        flow.note_audio(12.5, 0.2);
+        flow.push_text(
+            app.handle(),
+            "This is the first part of a sentence that ends here.",
+            true,
+            false,
+        );
+        assert_eq!(
+            flow.closed_unit_times,
+            vec![(10.0, 12.5)],
+            "闭合单元必须带录音内 start/end，而不是全 0"
+        );
     }
 
     #[test]

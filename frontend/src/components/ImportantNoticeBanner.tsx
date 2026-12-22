@@ -80,7 +80,7 @@ export function ImportantNoticeBanner() {
   }
 
   return (
-    <div className="flex shrink-0 items-start gap-2 border-b border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-900">
+    <div className="flex shrink-0 items-start gap-2 border-b border-amber-300 bg-amber-50 px-4 py-1.5 text-[13px] text-amber-900">
       <Megaphone className="mt-0.5 h-4 w-4 shrink-0" />
       <span className="flex-1 min-w-0 whitespace-pre-line">
         <span className="font-medium">{t.noticeLabel}</span>

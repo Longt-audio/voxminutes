@@ -22,24 +22,28 @@ const TRANSCRIPT_WRITE_COALESCE_MS: u64 = 1500;
 /// 否则两者会同时写 `.transcripts.json.tmp` 互相踩。
 static TRANSCRIPT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 测试用：真实落盘次数（验证「合并写」确实把 N 次变更压成了少数几次写）。
-#[cfg(test)]
-pub(crate) static TRANSCRIPT_WRITE_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 /// 后台合并写线程的句柄。
 ///
 /// 生命周期：`RecordingSaver::initialize_meeting_folder` 时启动（此时会议目录已知），
 /// 停止录音时 `shutdown()`（先停后台写，再做带译文的最终写，避免旧快照覆盖新文件），
 /// 若整个 saver 被丢弃则 sender 随之析构，线程自然退出。
 struct TranscriptIncrementalWriter {
-    tx: Option<std::sync::mpsc::Sender<()>>,
+    tx: Option<Arc<std::sync::mpsc::Sender<()>>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// 测试用：本 writer 自己成功落盘的次数。必须是每个 writer 独立的计数：
+    /// 旧实现用全进程静态计数，其他测试的增量写/最终写会污染合并写断言，
+    /// 导致全量串行与并行运行都随机失败（单跑该用例才通过）。
+    #[cfg(test)]
+    writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TranscriptIncrementalWriter {
     fn start(folder: PathBuf, segments: Arc<Mutex<Vec<TranscriptSegment>>>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        #[cfg(test)]
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let writes_for_thread = writes.clone();
         let handle = std::thread::Builder::new()
             .name("transcript-json-writer".to_string())
             .spawn(move || {
@@ -59,14 +63,25 @@ impl TranscriptIncrementalWriter {
                     };
                     if let Err(e) = write_transcripts_json_snapshot(&folder, &snapshot) {
                         warn!("增量写 transcripts.json 失败: {}", e);
+                    } else {
+                        #[cfg(test)]
+                        writes_for_thread.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             })
             .ok();
         Self {
-            tx: Some(tx),
+            tx: Some(Arc::new(tx)),
             handle,
+            #[cfg(test)]
+            writes,
         }
+    }
+
+    /// 仅统计这个 writer 实际成功落盘的次数（不受其他测试/其他 writer 干扰）。
+    #[cfg(test)]
+    fn successful_write_count(&self) -> usize {
+        self.writes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 标记「有变更待写」。非阻塞、不碰磁盘；后台线程会合并写。
@@ -92,10 +107,11 @@ impl TranscriptIncrementalWriter {
 /// 所有写盘（后台合并写 / 停止时的最终写 / auto-save 关闭时的补写）都必须经过这里，
 /// 由 `TRANSCRIPT_WRITE_LOCK` 串行化：两者共用同一个 `.transcripts.json.tmp`，
 /// 并发写会互相踩。成功只记 debug（后台写频率高，避免刷日志）。
-fn write_transcripts_json_snapshot(folder: &Path, segments: &[TranscriptSegment]) -> Result<()> {
+pub(crate) fn write_transcripts_json_snapshot(
+    folder: &Path,
+    segments: &[TranscriptSegment],
+) -> Result<()> {
     let _serialize_guard = TRANSCRIPT_WRITE_LOCK.lock();
-    #[cfg(test)]
-    TRANSCRIPT_WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     let transcript_path = folder.join("transcripts.json");
     let temp_path = folder.join(".transcripts.json.tmp");
@@ -151,6 +167,90 @@ use super::encode::{abort_and_join_bounded, BoundedJoinOutcome};
 use super::incremental_saver::IncrementalAudioSaver;
 use super::recording_state::AudioChunk;
 
+/// 把录音内秒数格式化为 `[mm:ss]` / `[h:mm:ss]`，用于 transcripts.json 的
+/// `display_time`。旧实现直接写入 UTC 墙钟（如 05:14），既不是本地时间也不是
+/// 录音内时间；这里统一改为相对录音起点的时间轴。
+pub fn format_audio_display_time(seconds: f64) -> String {
+    let total = if seconds.is_finite() && seconds > 0.0 {
+        seconds.floor() as u64
+    } else {
+        0
+    };
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("[{}:{:02}:{:02}]", hours, minutes, secs)
+    } else {
+        format!("[{:02}:{:02}]", minutes, secs)
+    }
+}
+
+/// 删除历史记录时，把录音目录移动到 `<recordings_root>/.archive/`，而不是
+/// 只删数据库行、把 WAV/transcripts.json 留在磁盘上。
+///
+/// 安全约束：
+/// - 只允许移动录音根目录内的目录；canonicalize 后做组件级 starts_with，
+///   防止 `..`、符号链接或手工构造的 folder_path 把任意目录移走；
+/// - 根目录本身、已在 `.archive` 内的目录拒绝处理；
+/// - 目标重名时追加 recording_id / 时间戳，绝不覆盖已有归档。
+///
+/// 返回 `Ok(None)` 表示目录本来就不存在（只需删数据库行）。
+pub fn archive_recording_folder(
+    recordings_root: &Path,
+    folder: &Path,
+    recording_id: &str,
+) -> Result<Option<PathBuf>> {
+    if !folder.exists() {
+        return Ok(None);
+    }
+    let root = recordings_root.canonicalize()?;
+    let source = folder.canonicalize()?;
+    if source == root || !source.starts_with(&root) {
+        anyhow::bail!(
+            "recording folder is outside recordings root: {}",
+            source.display()
+        );
+    }
+    if !source.is_dir() {
+        anyhow::bail!("recording path is not a directory: {}", source.display());
+    }
+    let archive = root.join(".archive");
+    if source.starts_with(&archive) {
+        anyhow::bail!("recording folder is already archived: {}", source.display());
+    }
+    std::fs::create_dir_all(&archive)?;
+
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("recording");
+    let mut dest = archive.join(name);
+    if dest.exists() {
+        dest = archive.join(format!("{}-{}", name, recording_id));
+    }
+    if dest.exists() {
+        dest = archive.join(format!(
+            "{}-{}-{}",
+            name,
+            recording_id,
+            chrono::Utc::now().timestamp()
+        ));
+    }
+    if dest.exists() {
+        anyhow::bail!("archive target already exists: {}", dest.display());
+    }
+
+    std::fs::rename(&source, &dest)?;
+    info!(
+        "📦 录音目录已归档: {} -> {}",
+        source.display(),
+        dest.display()
+    );
+    Ok(Some(dest))
+}
+
 /// Structured transcript segment for JSON export
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptSegment {
@@ -181,6 +281,21 @@ pub struct MeetingMetadata {
     pub transcript_file: String,
     pub sample_rate: u32,
     pub status: String, // "recording", "completed", "error"
+    /// Writer's independently counted PCM samples (trusted duration source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_samples: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_source: Option<String>,
+    /// Set to `pending` after audio finalize and to `committed` only after the
+    /// history row was confirmed. Startup recovery uses this to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_commit_state: Option<String>,
+    /// Explicit completion mode: `"audio"` (audio.mp4 expected) or
+    /// `"text_only"` (auto-save off / transcript-only recordings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_audio: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +365,8 @@ pub struct RecordingSaver {
     transcript_writer: Option<TranscriptIncrementalWriter>,
 }
 
+pub(crate) type TranscriptSink = Box<dyn Fn(TranscriptSegment) + Send + Sync + 'static>;
+
 impl RecordingSaver {
     pub fn new() -> Self {
         Self {
@@ -291,38 +408,36 @@ impl RecordingSaver {
         }
     }
 
-    /// Add or update a structured transcript segment (upserts based on sequence_id)
-    /// Also saves incrementally to disk
-    pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            // Check if segment with same sequence_id exists (update it)
-            if let Some(existing) = segments
-                .iter_mut()
-                .find(|s| s.sequence_id == segment.sequence_id)
-            {
-                *existing = segment.clone();
-                info!(
-                    "Updated transcript segment {} (seq: {}) - total segments: {}",
-                    segment.id,
-                    segment.sequence_id,
-                    segments.len()
-                );
-            } else {
-                // New segment, add it
-                segments.push(segment.clone());
-                info!(
-                    "Added new transcript segment {} (seq: {}) - total segments: {}",
-                    segment.id,
-                    segment.sequence_id,
-                    segments.len()
-                );
+    /// The stop coordinator takes the manager *before* ASR drains. Bind
+    /// events to this session instead of looking up the global manager. A
+    /// weak sender cannot keep the incremental writer alive during join.
+    pub(crate) fn transcript_sink(&self) -> TranscriptSink {
+        let segments = self.transcript_segments.clone();
+        let dirty = self.transcript_writer.as_ref()
+            .and_then(|writer| writer.tx.as_ref()).map(Arc::downgrade);
+        Box::new(move |segment| {
+            Self::upsert_segment(&segments, segment);
+            if let Some(tx) = dirty.as_ref().and_then(|tx| tx.upgrade()) {
+                let _ = tx.send(());
             }
-        } else {
-            error!(
-                "Failed to lock transcript segments for adding segment {}",
-                segment.id
-            );
+        })
+    }
+
+    fn upsert_segment(target: &Mutex<Vec<TranscriptSegment>>, segment: TranscriptSegment) {
+        match target.lock() {
+            Ok(mut segments) => {
+                if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
+                    *existing = segment;
+                } else {
+                    segments.push(segment);
+                }
+            }
+            Err(_) => error!("Failed to lock transcript segments"),
         }
+    }
+
+    pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
+        Self::upsert_segment(&self.transcript_segments, segment);
 
         // 增量落盘：只标记「脏」，真正的全量快照由后台线程合并写（见
         // TRANSCRIPT_WRITE_COALESCE_MS 的说明）。这里不再做任何磁盘 I/O——
@@ -409,8 +524,8 @@ impl RecordingSaver {
         if let Some(saver) = incremental_saver.as_mut() {
             saver.set_cancellation_token(cancellation.clone());
         }
-        let incremental_saver = incremental_saver
-            .map(|saver| Arc::new(tokio::sync::Mutex::new(saver)));
+        let incremental_saver =
+            incremental_saver.map(|saver| Arc::new(tokio::sync::Mutex::new(saver)));
         self.incremental_saver = incremental_saver.clone();
         self.audio_cancellation = Some(cancellation.clone());
         let (sender, mut receiver) =
@@ -497,7 +612,9 @@ impl RecordingSaver {
                     error!("Nested encoder cleanup incomplete: {}", cleanup_error);
                     result = match result {
                         Ok(_) => Err(cleanup_error.to_string()),
-                        Err(original) => Err(format!("{original}; nested encoder cleanup: {cleanup_error}")),
+                        Err(original) => Err(format!(
+                            "{original}; nested encoder cleanup: {cleanup_error}"
+                        )),
                     };
                 }
             }
@@ -559,6 +676,11 @@ impl RecordingSaver {
             transcript_file: "transcripts.json".to_string(),
             sample_rate: 48000,
             status: "recording".to_string(),
+            audio_samples: None,
+            duration_source: None,
+            history_commit_state: None,
+            audio_mode: None,
+            has_audio: None,
         };
 
         // Write initial metadata.json
@@ -629,9 +751,24 @@ impl RecordingSaver {
             .map_err(|e| e.to_string())
     }
 
+    /// Pipeline producers have stopped. Queue Finish in FIFO order without
+    /// waiting for AAC. If the channel is full, the bounded join path below
+    /// retains the sender and will send Finish once space opens up.
+    pub(crate) fn begin_audio_finalize(&mut self) {
+        if let Some(sender) = &self.audio_sender {
+            let (reply, _) = tokio::sync::oneshot::channel();
+            if sender.inner.try_send(AudioWriterCommand::Finish(reply)).is_ok() {
+                self.audio_sender.take();
+            }
+        }
+    }
+
     async fn shutdown_audio_writer(&mut self) -> Result<Option<PathBuf>, String> {
         if self.audio_sender.is_none()
-            && self.audio_cancellation.as_ref().is_some_and(CancellationToken::is_cancelled)
+            && self
+                .audio_cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
         {
             if let Some(result) = &self.last_audio_result {
                 // 上次清理若连第二次 join 都超时，handle 仍保留；重复停止不得无界等待。
@@ -670,7 +807,9 @@ impl RecordingSaver {
         if let Err(cleanup_error) = self.abort_nested_encoder().await {
             result = match result {
                 Ok(_) => Err(format!("Nested encoder cleanup failed: {cleanup_error}")),
-                Err(original) => Err(format!("{original}; nested encoder cleanup: {cleanup_error}")),
+                Err(original) => Err(format!(
+                    "{original}; nested encoder cleanup: {cleanup_error}"
+                )),
             };
         }
         self.last_audio_result = Some(result.clone());
@@ -725,9 +864,9 @@ impl RecordingSaver {
                         "Audio writer joined but nested encoder cleanup is incomplete: {cleanup}"
                     )),
                     (Ok(_), Ok(())) => Ok(()),
-                    (Err(e), Ok(())) => {
-                        Err(format!("Audio writer joined with cancellation/abort error: {e}"))
-                    }
+                    (Err(e), Ok(())) => Err(format!(
+                        "Audio writer joined with cancellation/abort error: {e}"
+                    )),
                 }
             }
             BoundedJoinOutcome::TimedOut => Err(
@@ -743,6 +882,15 @@ impl RecordingSaver {
         app: &AppHandle<R>,
         recording_duration: Option<f64>,
     ) -> Result<RecordingSaveOutcome, String> {
+        let transcript_error = self.prepare_transcript();
+        self.finish_audio(app, recording_duration, transcript_error).await
+    }
+
+    pub(crate) fn saves_audio(&self) -> bool {
+        self.auto_save
+    }
+
+    pub(crate) fn prepare_transcript(&mut self) -> Option<String> {
         info!("Stopping recording saver: transcript writer first, then audio writer drain");
 
         if let Some(mut writer) = self.transcript_writer.take() {
@@ -759,7 +907,7 @@ impl RecordingSaver {
             }
         }
 
-        let transcript_error = if let Some(folder) = &self.meeting_folder {
+        if let Some(folder) = &self.meeting_folder {
             match self.write_transcripts_json(folder) {
                 Ok(()) => {
                     let path = folder.join("transcripts.json");
@@ -777,8 +925,15 @@ impl RecordingSaver {
             }
         } else {
             Some("Meeting folder missing for transcript save".to_string())
-        };
+        }
+    }
 
+    pub(crate) async fn finish_audio<R: Runtime>(
+        &mut self,
+        app: &AppHandle<R>,
+        recording_duration: Option<f64>,
+        transcript_error: Option<String>,
+    ) -> Result<RecordingSaveOutcome, String> {
         let audio_result = self.shutdown_audio_writer().await;
         let (audio_path, audio_error) = match audio_result {
             Ok(path) => {
@@ -804,6 +959,22 @@ impl RecordingSaver {
         let audio_path_string = audio_path.as_ref().map(|p| p.to_string_lossy().to_string());
         let outcome_error = transcript_error.or(audio_error);
 
+        // Trusted sample count from the writer (independent of transcript
+        // sentence timing). Only available after a successful audio finalize.
+        let trusted_samples = if audio_path.is_some() {
+            match &self.incremental_saver {
+                Some(saver) => {
+                    let saver = saver.lock().await;
+                    let samples = saver.total_sample_count();
+                    let sample_rate = saver.sample_rate();
+                    (samples > 0 && sample_rate > 0).then_some((samples, sample_rate))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
             metadata.status = status.clone();
             metadata.completed_at = if status == "completed" {
@@ -812,21 +983,34 @@ impl RecordingSaver {
                 None
             };
             metadata.audio_file = audio_path_string.clone().unwrap_or_default();
-            metadata.duration_seconds = recording_duration.filter(|d| *d > 0.0).or_else(|| {
-                audio_path.as_ref().and_then(|path| {
-                    crate::audio::decoder::probe_audio_duration(path)
-                        .ok()
-                        .filter(|d| *d > 0.0)
+            metadata.duration_seconds = trusted_samples
+                .map(|(samples, rate)| samples as f64 / rate as f64)
+                .or_else(|| {
+                    audio_path.as_ref().and_then(|path| {
+                        crate::audio::decoder::probe_audio_duration(path)
+                            .ok()
+                            .filter(|d| *d > 0.0)
+                    })
                 })
-            });
-            if metadata.duration_seconds.is_none() {
-                metadata.duration_seconds = self
-                    .transcript_segments
-                    .lock()
-                    .ok()
-                    .and_then(|segments| segments.last().map(|seg| seg.audio_end_time))
-                    .filter(|d| *d > 0.0);
+                // Clock/recording duration is only a fallback hint. The last
+                // transcript sentence end is NEVER used as the duration:
+                // trailing silence / transcript lag must not shorten it.
+                .or_else(|| recording_duration.filter(|d| *d > 0.0));
+            metadata.audio_samples = trusted_samples.map(|(samples, _)| samples);
+            metadata.duration_source = trusted_samples.map(|_| "audio_samples".to_string());
+            if status == "completed" {
+                let has_finished_audio = audio_path.is_some();
+                metadata.audio_mode = Some(if has_finished_audio {
+                    "audio".to_string()
+                } else {
+                    "text_only".to_string()
+                });
+                metadata.has_audio = Some(has_finished_audio);
+            } else {
+                metadata.audio_mode = None;
+                metadata.has_audio = None;
             }
+            metadata.history_commit_state = (status == "completed").then(|| "pending".to_string());
             if let Err(e) = self.write_metadata(folder, &metadata) {
                 error!("❌ Failed to persist {} metadata: {}", status, e);
                 return Err(format!("Failed to update {status} metadata: {e}"));
@@ -914,6 +1098,42 @@ impl Drop for RecordingSaver {
 mod transcript_writer_tests {
     use super::*;
 
+    #[test]
+    fn display_time_is_recording_relative() {
+        assert_eq!(format_audio_display_time(0.0), "[00:00]");
+        assert_eq!(format_audio_display_time(31.9), "[00:31]");
+        assert_eq!(format_audio_display_time(3661.0), "[1:01:01]");
+    }
+
+    #[test]
+    fn archive_moves_recording_folder_under_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Recordings");
+        let rec = root.join("Rec_2026-12-10_13-14-17");
+        std::fs::create_dir_all(&rec).unwrap();
+        std::fs::write(rec.join("transcripts.json"), b"{}").unwrap();
+
+        let archived = archive_recording_folder(&root, &rec, "rec-1")
+            .unwrap()
+            .expect("folder should be archived");
+        let canonical_root = root.canonicalize().unwrap();
+        assert!(archived.starts_with(canonical_root.join(".archive")));
+        assert!(!rec.exists(), "原目录必须已被移走");
+        assert!(archived.join("transcripts.json").exists());
+    }
+
+    #[test]
+    fn archive_rejects_folder_outside_recordings_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Recordings");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = dir.path().join("Outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        assert!(archive_recording_folder(&root, &outside, "rec-1").is_err());
+        assert!(outside.exists(), "越界目录不得被移动");
+    }
+
     fn seg(seq: u64, text: &str) -> TranscriptSegment {
         TranscriptSegment {
             id: format!("seg_{}", seq),
@@ -971,7 +1191,10 @@ mod transcript_writer_tests {
         assert_eq!(landed[19].text, "片段19");
 
         // 关键回归：20 次变更绝不应该写 20 次盘（合并窗口 1.5s / 变更间隔 20ms）
-        let writes = TRANSCRIPT_WRITE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        // Count only this writer's successful background writes: the old
+        // process-wide static counter included writes from other tests and
+        // made this assertion depend on test scheduling.
+        let writes = writer.successful_write_count();
         assert!(
             writes >= 1 && writes <= 5,
             "20 次变更应被合并成 1~5 次写盘，实际 {} 次",
@@ -1038,6 +1261,26 @@ mod audio_writer_tests {
     }
 
     #[tokio::test]
+    async fn audio_can_finish_during_translation_without_losing_the_join() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = find_existing_ffmpeg_path().expect("测试需要 FFmpeg");
+        let (mut saver, sender) = start_saver(temp.path(), program);
+        sender.send(chunk(1.0,0)).await.unwrap();
+        drop(sender);
+        saver.begin_audio_finalize();
+        saver.begin_audio_finalize();
+        assert!(saver.audio_sender.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !saver.audio_writer.as_ref().unwrap().is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let path = saver.shutdown_audio_writer().await.unwrap().unwrap();
+        assert!(path.is_file());
+        assert_eq!(saver.shutdown_audio_writer().await.unwrap(), Some(path));
+    }
+
+    #[tokio::test]
     async fn finish_drains_backlog_and_repeated_stop_returns_same_completed_audio() {
         let temp = tempfile::tempdir().unwrap();
         let program = find_existing_ffmpeg_path().expect("测试需要 FFmpeg");
@@ -1093,10 +1336,7 @@ mod audio_writer_tests {
         sender.send(chunk(0.1, 0)).await.unwrap();
         drop(sender);
         let app = tauri::test::mock_app();
-        let outcome = saver
-            .stop_and_save(app.handle(), Some(0.1))
-            .await
-            .unwrap();
+        let outcome = saver.stop_and_save(app.handle(), Some(0.1)).await.unwrap();
         assert_eq!(outcome.status, "recoverable");
         let folder = saver.get_meeting_folder().unwrap();
         let transcript = std::fs::read_to_string(folder.join("transcripts.json")).unwrap();
@@ -1219,7 +1459,10 @@ mod audio_writer_tests {
         )
         .await;
         assert!(outer.is_err(), "测试必须覆盖外层 future 被取消");
-        assert!(saver.audio_writer.is_some(), "timeout 后 JoinHandle 必须仍可由 owner 回收");
+        assert!(
+            saver.audio_writer.is_some(),
+            "timeout 后 JoinHandle 必须仍可由 owner 回收"
+        );
         let started = std::time::Instant::now();
         saver.abort_audio_writer().await.unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -1238,10 +1481,15 @@ mod audio_writer_tests {
         for directory in [folder.clone(), folder.join(".checkpoints")] {
             for entry in std::fs::read_dir(directory).unwrap() {
                 let name = entry.unwrap().file_name().to_string_lossy().to_string();
-                assert!(!name.contains(".tmp.") && !name.starts_with(".concat."), "残留 {name}");
+                assert!(
+                    !name.contains(".tmp.") && !name.starts_with(".concat."),
+                    "残留 {name}"
+                );
             }
         }
-        assert!(folder.join(".checkpoints/audio_chunk_000.recovery.wav").is_file());
+        assert!(folder
+            .join(".checkpoints/audio_chunk_000.recovery.wav")
+            .is_file());
         assert!(!folder.join("audio.mp4").exists());
     }
 
@@ -1277,7 +1525,10 @@ mod audio_writer_tests {
                 std::time::Duration::from_secs(1),
             )
             .await;
-        assert!(saver.audio_writer.is_none(), "阻塞结束后同一 handle 必须可重试 join");
+        assert!(
+            saver.audio_writer.is_none(),
+            "阻塞结束后同一 handle 必须可重试 join"
+        );
     }
 
     #[cfg(unix)]
@@ -1326,7 +1577,10 @@ mod audio_writer_tests {
         let mut saver = RecordingSaver::new();
         saver.incremental_saver = Some(Arc::new(tokio::sync::Mutex::new(incremental)));
         saver.audio_cancellation = Some(CancellationToken::new());
-        assert!(saver.audio_writer.is_none(), "精确模拟 writer 已 join 的竞态");
+        assert!(
+            saver.audio_writer.is_none(),
+            "精确模拟 writer 已 join 的竞态"
+        );
 
         saver.abort_audio_writer().await.unwrap();
         let pid = std::fs::read_to_string(pid_file.path()).unwrap();
@@ -1342,5 +1596,91 @@ mod audio_writer_tests {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();
             assert!(!name.contains(".tmp.") && !name.starts_with(".concat."));
         }
+    }
+
+    #[tokio::test]
+    async fn completed_stop_writes_pending_history_with_sample_count_duration() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = find_existing_ffmpeg_path().expect("测试需要 FFmpeg");
+        let (mut saver, sender) = start_saver(temp.path(), program);
+        saver.add_transcript_segment(TranscriptSegment {
+            id: "seg_0".to_string(),
+            text: "文字只到 0.2 秒".to_string(),
+            audio_start_time: 0.0,
+            audio_end_time: 0.2,
+            duration: 0.2,
+            display_time: "[00:00]".to_string(),
+            confidence: 0.9,
+            sequence_id: 0,
+            translation: String::new(),
+        });
+        sender.send(chunk(1.0, 0)).await.unwrap();
+        drop(sender);
+        let app = tauri::test::mock_app();
+        // Pass a deliberately lower old-style recording_duration: the trusted
+        // sample count (48000 = 1.0s) must determine metadata duration.
+        let outcome = saver.stop_and_save(app.handle(), Some(0.2)).await.unwrap();
+        assert_eq!(outcome.status, "completed");
+        let folder = saver.get_meeting_folder().unwrap().clone();
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["status"], "completed");
+        assert_eq!(meta["audio_samples"], 48000);
+        assert_eq!(meta["duration_source"], "audio_samples");
+        assert_eq!(meta["history_commit_state"], "pending");
+        assert!(
+            (meta["duration_seconds"].as_f64().unwrap() - 1.0).abs() < 0.25,
+            "sample duration must win over text/clock: {meta}"
+        );
+        assert!(
+            folder.join(".checkpoints").exists(),
+            "checkpoint cleanup belongs to the history-commit caller"
+        );
+
+        crate::audio::orphan_recovery::mark_history_committed(&folder).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["history_commit_state"], "committed");
+        crate::audio::incremental_saver::cleanup_checkpoints_after_validated_history(&folder)
+            .await
+            .unwrap();
+        assert!(!folder.join(".checkpoints").exists());
+    }
+
+    #[tokio::test]
+    async fn text_only_save_persists_explicit_audio_mode_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.set_meeting_name(Some("text-only-marker".to_string()));
+        let _sender = saver
+            .start_accumulation(false, temp.path().to_path_buf())
+            .unwrap();
+        saver.add_transcript_segment(TranscriptSegment {
+            id: "seg_0".to_string(),
+            text: "仅文字录音".to_string(),
+            audio_start_time: 0.0,
+            audio_end_time: 1.0,
+            duration: 1.0,
+            display_time: "[00:00]".to_string(),
+            confidence: 0.9,
+            sequence_id: 0,
+            translation: String::new(),
+        });
+        let app = tauri::test::mock_app();
+        let outcome = saver.stop_and_save(app.handle(), Some(1.0)).await.unwrap();
+        assert_eq!(outcome.status, "completed");
+        assert!(outcome.audio_path.is_none());
+        let folder = saver.get_meeting_folder().unwrap().clone();
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["status"], "completed");
+        assert_eq!(meta["audio_mode"], "text_only");
+        assert_eq!(meta["has_audio"], false);
+        assert_eq!(meta["history_commit_state"], "pending");
+        assert!(!folder.join("audio.mp4").exists());
+        assert!(!folder.join(".checkpoints").exists());
     }
 }

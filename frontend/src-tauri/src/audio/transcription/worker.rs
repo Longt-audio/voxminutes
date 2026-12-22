@@ -88,11 +88,14 @@ fn start_transcription_task_impl<R: Runtime>(
             reset_session,
         ));
         if let Err(e) = inner.await {
-            error!("❌ 转写任务异常退出（panic/取消）: {:?}", e);
+            error!(
+                "❌ 转写任务异常退出（panic/取消）: {}",
+                if e.is_cancelled() { "cancelled" } else { "panic" }
+            );
             let _ = watch_app.emit(
                 "transcription-error",
                 serde_json::json!({
-                    "error": e.to_string(),
+                    "error": "transcription_task_aborted",
                     "userMessage": "语音识别已异常停止（录音仍在继续）。请停止录音后重新开始，或切换识别模型。",
                     "actionable": true
                 }),
@@ -264,13 +267,28 @@ async fn transcription_body<R: Runtime>(
                                 chunk_duration,
                             );
 
+                            let transcribe_started = std::time::Instant::now();
                             match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone)
                                 .await
                             {
                                 Ok((transcript, confidence_opt, is_partial)) => {
                                     if !transcript.trim().is_empty() {
-                                        info!("✅ Worker {} transcribed: {} (confidence: {:?}, partial: {})",
-                                              worker_id, transcript, confidence_opt, is_partial);
+                                        // 日志可能被用户作为诊断附件上传：只记录元数据，
+                                        // 绝不记录转写正文。
+                                        info!(
+                                            "✅ Worker {} transcribed: {}",
+                                            worker_id,
+                                            transcript_summary_for_log(
+                                                &transcript,
+                                                &format!(
+                                                    "model={}, confidence={:?}, partial={}, elapsed_ms={}",
+                                                    current_model,
+                                                    confidence_opt,
+                                                    is_partial,
+                                                    transcribe_started.elapsed().as_millis()
+                                                ),
+                                            )
+                                        );
 
                                         // Emit speech-detected event
                                         if !SPEECH_DETECTED_EMITTED.load(Ordering::SeqCst) {
@@ -333,7 +351,13 @@ async fn transcription_body<R: Runtime>(
                                         continue;
                                     }
                                     _ => {
-                                        warn!("Worker {}: Transcription failed: {}", worker_id, e);
+                                        // 上游/引擎错误文案可能回显内容：日志只记类别（状态码见结构化字段）。
+                                        warn!(
+                                            "Worker {}: Transcription failed: category={} remote_status={:?}",
+                                            worker_id,
+                                            e.error_category(),
+                                            e.remote_status()
+                                        );
                                         let _ =
                                             app_clone.emit("transcription-warning", e.to_string());
                                     }
@@ -433,7 +457,11 @@ async fn transcription_body<R: Runtime>(
         // Wait for all workers to complete
         for (worker_id, handle) in worker_handles.into_iter().enumerate() {
             if let Err(e) = handle.await {
-                error!("❌ Worker {} panicked: {:?}", worker_id, e);
+                error!(
+                    "❌ Worker {} aborted: {}",
+                    worker_id,
+                    if e.is_cancelled() { "cancelled" } else { "panic" }
+                );
             } else {
                 info!("✅ Worker {} completed successfully", worker_id);
             }
@@ -560,6 +588,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
         TranscriptionEngine::Provider(provider) => {
             let language = crate::get_language_preference_internal();
 
+            let transcribe_started = std::time::Instant::now();
             match provider.transcribe(speech_samples, language).await {
                 Ok(result) => {
                     let cleaned_text = result.text.trim().to_string();
@@ -568,16 +597,27 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                     }
 
                     info!(
-                        "{} transcription complete for chunk {}: '{}'",
+                        "{} transcription complete for chunk {}: {}",
                         provider.provider_name(),
                         chunk.chunk_id,
-                        cleaned_text
+                        transcript_summary_for_log(
+                            &cleaned_text,
+                            &format!(
+                                "elapsed_ms={}",
+                                transcribe_started.elapsed().as_millis()
+                            ),
+                        )
                     );
 
                     Ok((cleaned_text, result.confidence, result.is_partial))
                 }
                 Err(e) => {
-                    error!("Transcription failed for chunk {}: {}", chunk.chunk_id, e);
+                    error!(
+                        "Transcription failed for chunk {}: category={} remote_status={:?}",
+                        chunk.chunk_id,
+                        e.error_category(),
+                        e.remote_status()
+                    );
                     let _ = app.emit(
                         "transcription-error",
                         &serde_json::json!({
@@ -593,6 +633,21 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
     }
 }
 
+/// A content-free summary of a transcription result, used by log sites.
+///
+/// Logs and diagnostic attachments are uploaded with user feedback; transcript
+/// text (and excerpts of it) must never appear there. Keep only counts and the
+/// caller-supplied metadata (model, confidence, elapsed, ...).
+fn transcript_summary_for_log(transcript: &str, metadata: &str) -> String {
+    let chars = transcript.chars().count();
+    let lines = transcript.lines().count().max(1);
+    if metadata.is_empty() {
+        format!("{} chars, {} lines", chars, lines)
+    } else {
+        format!("{} chars, {} lines ({})", chars, lines, metadata)
+    }
+}
+
 /// Format current timestamp (wall-clock time)
 fn format_current_timestamp() -> String {
     let now = std::time::SystemTime::now()
@@ -604,4 +659,27 @@ fn format_current_timestamp() -> String {
     let seconds = now.as_secs() % 60;
 
     format!("{:02}:{:02}:{:02}", hours, minutes, seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transcript_summary_for_log;
+
+    #[test]
+    fn transcript_log_summary_keeps_metadata_and_omits_text() {
+        let marker = "SYNTHETIC_MEETING_MARKER_worker_7e21";
+        let transcript = format!("{} first line\n{} second line", marker, marker);
+        let out = transcript_summary_for_log(
+            &transcript,
+            "model=sense-voice, confidence=Some(0.9), partial=false, elapsed_ms=12",
+        );
+        assert!(!out.contains(marker), "transcript leaked into log summary: {out}");
+        assert!(!out.contains("first line") && !out.contains("second line"));
+        assert!(out.contains("model=sense-voice"));
+        assert!(out.contains("confidence=Some(0.9)"));
+        assert!(out.contains("partial=false"));
+        assert!(out.contains("elapsed_ms=12"));
+        assert!(out.contains(&format!("{} chars", transcript.chars().count())));
+        assert!(out.contains("2 lines"));
+    }
 }

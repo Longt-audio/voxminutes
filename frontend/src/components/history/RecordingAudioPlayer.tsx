@@ -176,7 +176,7 @@ export const RecordingAudioPlayer = forwardRef<RecordingAudioPlayerHandle, Recor
               : null
 
     return (
-      <div className="shrink-0 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
+      <div className="shrink-0 py-2">
         <audio
           ref={audioRef}
           src={source ?? undefined}
@@ -242,7 +242,7 @@ export const RecordingAudioPlayer = forwardRef<RecordingAudioPlayerHandle, Recor
             </span>
             <input
               type="range"
-              className="h-1.5 min-w-[100px] flex-1 cursor-pointer accent-[#ff4b4b]"
+              className="h-1.5 min-w-[100px] flex-1 cursor-pointer accent-primary"
               min={0}
               max={duration > 0 ? duration : 0}
               step={0.1}
@@ -277,7 +277,7 @@ export const RecordingAudioPlayer = forwardRef<RecordingAudioPlayerHandle, Recor
               {volume === 0 ? <VolumeX className="h-3.5 w-3.5 text-muted-foreground" /> : <Volume2 className="h-3.5 w-3.5 text-muted-foreground" />}
               <input
                 type="range"
-                className="h-1.5 w-16 cursor-pointer accent-[#ff4b4b]"
+                className="h-1.5 w-16 cursor-pointer accent-primary"
                 min={0}
                 max={1}
                 step={0.05}
@@ -294,7 +294,7 @@ export const RecordingAudioPlayer = forwardRef<RecordingAudioPlayerHandle, Recor
             <label className="ml-auto flex cursor-pointer select-none items-center gap-1.5 whitespace-nowrap text-[11px] text-muted-foreground">
               <input
                 type="checkbox"
-                className="h-3.5 w-3.5 accent-[#ff4b4b]"
+                className="h-3.5 w-3.5 accent-primary"
                 checked={followPlayback}
                 onChange={(event) => onFollowPlaybackChange(event.target.checked)}
               />

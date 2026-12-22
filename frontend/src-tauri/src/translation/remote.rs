@@ -96,21 +96,17 @@ pub async fn translate_remote(
     let Some((src, tgt)) = super::llm::parse_direction(direction) else {
         return Err(format!("不支持的翻译方向: {}", direction));
     };
-    let api_base = crate::audio::transcription::remote_api_base()
-        .ok_or_else(|| "远程服务未配置（缺少服务器地址）".to_string())?;
-    let license = crate::audio::transcription::get_remote_license();
-    if license.is_empty() {
-        return Err("远程服务未配置（缺少授权码）".to_string());
-    }
+    let config_snapshot = crate::audio::transcription::engine::enabled_request_config()?;
+    let (api_base, license) = (&config_snapshot.api_base, &config_snapshot.license);
 
     let prompt = super::llm::build_prompt(text, src, tgt, asr_mode, context);
     // 实时翻译（asr_mode=true，录音中逐句）与普通翻译（翻译页手动）用**两个独立的模型选择**
     // （0.2.2 拆分）：实时对上游并发/QPM 敏感（doubao-mt 等专用 MT 只放普通翻译，
     // 见网关 HANDOVER §58/§62），网关侧按 feature=translate_rt/translate 分别校验用途。
     let translate_model = if asr_mode {
-        crate::audio::transcription::get_remote_translate_rt_model()
+        config_snapshot.translate_rt_model.clone()
     } else {
-        crate::audio::transcription::get_remote_translate_model()
+        config_snapshot.translate_model.clone()
     };
     let model_name = if translate_model.is_empty() {
         "remote".to_string()
@@ -182,10 +178,17 @@ pub async fn translate_remote(
     let client = reqwest::Client::new();
     let mut attempt = 0u32;
     loop {
+        // A queued request or retry must not move to another identity.
+        let live = crate::audio::transcription::engine::enabled_request_config()?;
+        if live.api_base != *api_base
+            || live.account_fingerprint != config_snapshot.account_fingerprint
+        {
+            return Err("remote_config_changed".to_string());
+        }
         match translate_remote_once(
             &client,
-            &api_base,
-            &license,
+            api_base,
+            license,
             &session,
             &request_id,
             &body,
@@ -330,12 +333,13 @@ async fn translate_remote_once<F: FnMut(&str) + Send + ?Sized>(
 
     let status = resp.status();
     if !status.is_success() {
-        let detail = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.unwrap_or_default();
+        let detail = safe_upstream_error_detail(&body);
         log::warn!(
-            "⚠️ 远程翻译失败：HTTP {}，耗时 {:.2}s，响应前 200 字: {}",
+            "⚠️ 远程翻译失败：HTTP {}，耗时 {:.2}s（响应正文已省略；{}）",
             status,
             __t0.elapsed().as_secs_f32(),
-            detail.chars().take(200).collect::<String>()
+            detail
         );
         return Err(format!("远程翻译错误 (HTTP {}): {}", status, detail));
     }
@@ -383,9 +387,48 @@ async fn translate_remote_once<F: FnMut(&str) + Send + ?Sized>(
     Ok(raw)
 }
 
+/// 上游 HTTP 错误响应体可能回显原文/用户内容。只保留机器可读的错误 code/type
+/// 与正文字符数（便于定位和重试分类），绝不把响应正文写进日志或错误消息。
+fn safe_upstream_error_detail(body: &str) -> String {
+    let mut code = String::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        match v.get("error") {
+            Some(serde_json::Value::String(s)) => code = s.clone(),
+            Some(serde_json::Value::Object(obj)) => {
+                if let Some(s) = obj.get("code").and_then(|c| c.as_str()) {
+                    code = s.to_string();
+                } else if let Some(s) = obj.get("type").and_then(|c| c.as_str()) {
+                    code = s.to_string();
+                }
+            }
+            _ => {}
+        }
+        if code.is_empty() {
+            if let Some(s) = v.get("code").and_then(|c| c.as_str()) {
+                code = s.to_string();
+            }
+        }
+    }
+    let safe_code = if !code.is_empty()
+        && code.len() <= 64
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        code
+    } else {
+        "none".to_string()
+    };
+    format!(
+        "code={}, body_chars={} (body omitted)",
+        safe_code,
+        body.chars().count()
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_retryable_error;
+    use super::{is_retryable_error, safe_upstream_error_detail};
 
     #[test]
     fn retryable_429_and_too_many_jobs() {
@@ -426,6 +469,21 @@ mod tests {
         assert!(!is_retryable_error(
             crate::audio::transcription::REMOTE_SERVICE_DISABLED_ERROR
         ));
+    }
+
+    #[test]
+    fn upstream_error_detail_omits_body_but_keeps_retry_code() {
+        let body = r#"{"error":"too_many_jobs","text":"SYNTHETIC_TRANSLATION_ECHO"}"#;
+        let detail = safe_upstream_error_detail(body);
+        assert!(!detail.contains("SYNTHETIC_TRANSLATION_ECHO"), "{detail}");
+        assert!(detail.contains("too_many_jobs"), "{detail}");
+        let err = format!("远程翻译错误 (HTTP 429 Too Many Requests): {detail}");
+        assert!(is_retryable_error(&err), "retry classification must be preserved: {err}");
+
+        let body = r#"{"error":{"message":"SYNTHETIC_TRANSLATION_ECHO","type":"invalid_request"}}"#;
+        let detail = safe_upstream_error_detail(body);
+        assert!(!detail.contains("SYNTHETIC_TRANSLATION_ECHO"), "{detail}");
+        assert!(detail.contains("invalid_request"), "{detail}");
     }
 
     #[tokio::test]

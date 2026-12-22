@@ -1,6 +1,6 @@
 //! Windows job-object helper.
 //!
-//! Assigns the spawned Python backend to a job with
+//! Assigns FFmpeg (and the legacy Python backend) to a process-wide job with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that all child processes are
 //! terminated automatically when the Tauri parent process exits (including
 //! crashes or force kills that bypass the normal `RunEvent::Exit` cleanup).
@@ -9,6 +9,7 @@
 
 use std::os::windows::io::AsRawHandle;
 use std::process::Child;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Raw FFI types
 pub type HANDLE = *mut std::ffi::c_void;
@@ -72,11 +73,25 @@ extern "system" {
 
 /// Put `child` into a kill-on-close job object.
 pub fn assign_child_to_job(child: &Child) {
+    assign_raw_handle_to_job(child.as_raw_handle() as HANDLE);
+}
+
+/// One process-wide job object shared by every FFmpeg child. The handle is
+/// intentionally never closed: when the Tauri process exits, Windows closes it
+/// and kills every process still in the job. Reusing one job avoids leaking a
+/// kernel handle per checkpoint encode.
+static JOB_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+fn get_or_create_job() -> HANDLE {
+    let existing = JOB_HANDLE.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing as HANDLE;
+    }
     unsafe {
         let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
         if job.is_null() {
-            log::warn!("CreateJobObjectW failed; backend will not be auto-killed on parent exit");
-            return;
+            log::warn!("CreateJobObjectW failed; children will not be auto-killed on parent exit");
+            return std::ptr::null_mut();
         }
 
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -89,28 +104,47 @@ pub fn assign_child_to_job(child: &Child) {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
         );
         if ok != TRUE {
-            log::warn!(
-                "SetInformationJobObject failed; backend will not be auto-killed on parent exit"
-            );
+            log::warn!("SetInformationJobObject failed; children will not be auto-killed on parent exit");
             CloseHandle(job);
-            return;
+            return std::ptr::null_mut();
         }
 
-        let process_handle = child.as_raw_handle() as HANDLE;
+        match JOB_HANDLE.compare_exchange(0, job as usize, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                log::info!("Created process-wide kill-on-close job object");
+                job
+            }
+            Err(existing) => {
+                // Another thread won the race; close our duplicate.
+                CloseHandle(job);
+                existing as HANDLE
+            }
+        }
+    }
+}
+
+/// Put an already-open process handle into the shared kill-on-close job object.
+///
+/// Used for `tokio::process::Child` (FFmpeg) where we only have a raw handle,
+/// as well as for the legacy synchronous Python backend child.
+pub fn assign_raw_handle_to_job(process_handle: HANDLE) {
+    if process_handle.is_null() {
+        log::warn!("Cannot assign null process handle to job object");
+        return;
+    }
+    let job = get_or_create_job();
+    if job.is_null() {
+        return;
+    }
+    unsafe {
         let ok = AssignProcessToJobObject(job, process_handle);
         if ok != TRUE {
             // The parent may already be in a job (debugger, shell, etc.).
             log::warn!(
-                "AssignProcessToJobObject failed; backend will not be auto-killed on parent exit"
+                "AssignProcessToJobObject failed; child will not be auto-killed on parent exit"
             );
-            CloseHandle(job);
             return;
         }
-
-        // Intentionally leak the job handle. As long as it stays open in this
-        // process, the job stays active. When the Tauri process exits, the
-        // handle is closed and Windows kills every process still in the job.
-        let _ = Box::leak(Box::new(job));
-        log::info!("Python backend assigned to kill-on-close job object");
+        log::info!("Child process assigned to kill-on-close job object");
     }
 }

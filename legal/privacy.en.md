@@ -1,6 +1,6 @@
 # VoxMinutes Privacy Policy
 
-**Effective date: 2026-09-30**
+**Effective date: 2026-12-19**
 **Operator: VoxMinutes Developer**
 **Contact: voxmin@qq.com**
 **Address: available on request via the contact email above**
@@ -44,10 +44,13 @@ By using the App you confirm that you have read and understood this policy.
   optional diagnostic log.
 - **License key**: the key you obtained from us or from our card shop.
 
-> **Log redaction**: if you tick "attach diagnostic log", we automatically strip license keys,
-> API keys, bearer tokens and your OS username before upload, and only take the tail of recent log
-> files (max 160 KB per file, max 2 files; in time-window mode 80 KB per file).
-> **Logs never contain your audio or transcripts.**
+> **Log redaction**: diagnostic logs are opt-in and are never attached unless you tick the box.
+> When attached, the app sends only a metadata-only diagnostic digest generated from a strict
+> allowlist: model, timing, lengths, error category/status code and similar troubleshooting fields.
+> Unknown, truncated or unverified log content is omitted, and the gateway filters the upload
+> independently before writing it. We strip license keys, API keys, bearer tokens and your OS
+> username before upload. **Diagnostic attachments never contain your audio, transcript text or
+> translation content.**
 
 ### 2.3 Data generated when you use remote features
 
@@ -60,6 +63,8 @@ Only when you **explicitly select a "remote" model** or use a feature that needs
 | **Audio** | Remote speech recognition | Streaming: short segments continuously uploaded. Offline/batch: the whole recording. See 2.4 |
 | **Text** | Remote translation / summarization | Sentences to translate and transcript text to summarize are forwarded through our server to the upstream AI provider |
 | Usage and billing records | On every remote call | Model used, audio seconds or tokens consumed, timestamp, and a task-session id used to group one meeting's calls together |
+| Short-lived remote batch replay cache | After a remote offline/batch recognition request, only while the request may be retried | Recognised text, utterances/speaker labels and upstream warnings, returned on a retry of the same request so you are not charged twice. **Replay is available for at most 23 hours.** While the gateway is running, the stored body is physically erased no later than 24 hours after creation: a background sweep runs at least every 10 minutes and reading an expired record erases it immediately. If the service was down, the erasure runs on the next startup. Expired result bodies are never returned |
+| Settlement idempotency record | When a remote batch request is settled | Internal account id, client request id, irreversible content fingerprint of audio/model/language, charged credits, result state and time; prevents a settled request from being charged again after timeout, disconnect or restart. **Contains no transcript body or license key.** Retained for at most 30 days, then automatically deleted |
 | IP address | On remote calls / credit claims | Used for abuse prevention and rate limiting; stored in server access logs |
 
 ### 2.4 About audio, specifically
@@ -156,6 +161,8 @@ If you do not agree to such transfers, use local models — local features are f
 | Temporarily hosted audio | At most 2 hours, then deleted automatically |
 | Server access logs (incl. IP) | 90 days |
 | Usage, billing and credit records | 24 months (needed for reconciliation and legal obligations) |
+| Short-lived remote batch replay cache (text, utterances, warnings) | Replay available for at most 23 hours; while the service runs the stored body is physically erased within 24 hours of creation (background sweep at least every 10 minutes, immediate erasure when an expired record is read, startup sweep after downtime) |
+| Settlement idempotency record (no body or license key) | At most 30 days; automatically deleted on expiry |
 | Feedback and diagnostic logs | Deleted 12 months after resolution |
 | Data on your device | Controlled by you; we never touch, delete or back it up |
 
@@ -191,9 +198,9 @@ contact us and we will delete it.
 ## 9. Security
 
 - HTTPS/TLS for all client–server and server–provider traffic;
-- License keys stored in the OS credential manager (macOS Keychain / Windows Credential Manager),
-  never in plain-text config files;
-- Diagnostic logs redacted before upload;
+- License keys are stored in the OS credential manager (macOS Keychain / Windows Credential Manager). A legacy plaintext copy on Windows is removed only after the credential was written and verified by read-back; on failure it is retained for recovery and the app reports the problem instead of silently switching accounts;
+- Diagnostic logs are opt-in and reduced to a metadata-only digest, filtered before upload and again by the gateway before storage; unknown or unverified lines are omitted;
+- Remote batch result bodies are usable for replay for at most 23 hours and, while the service is running, are physically erased within 24 hours of creation (immediate erasure on reading an expired record, background sweep at least every 10 minutes, startup sweep after downtime). The settlement idempotency record kept for up to 30 days contains no result body;
 - Production database access limited to the operator;
 - Temporary audio files cleaned up automatically.
 

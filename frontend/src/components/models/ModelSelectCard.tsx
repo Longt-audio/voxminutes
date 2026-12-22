@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { Check } from 'lucide-react'
+import { Check, UsersRound } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { useMessages } from '@/i18n/useMessages'
@@ -67,6 +67,7 @@ export interface ModelSelectCardProps {
   badges?: ModelCardBadge[]
   /** 网关下发的模型标签：非空时替代 badges 渲染（最多 4 个），空/缺省回退 badges */
   tags?: string[]
+  speakerLabel?: string
   /** 支持语言（调用方已格式化，如「支持语言：中 / 英 / 日 / 韩 / 粤」） */
   languages?: string
   /** 积分消耗（远程模型，调用方用 formatModelPrice 格式化） */
@@ -83,6 +84,7 @@ export function ModelSelectCard({
   description,
   badges,
   tags,
+  speakerLabel,
   languages,
   priceLabel,
   collapsibleLanguages = false,
@@ -104,25 +106,30 @@ export function ModelSelectCard({
     gatewayTags?.some((tag) => /推荐|recommended/i.test(tag.replace(/[【】\[\]]/g, ''))) ?? false
   const showRecommendedBadge = !!recommendedBadge && !!gatewayTags && !tagsMentionRecommended
   return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
+    <div
       className={cn(
-        'relative w-full rounded-lg border px-2.5 py-2 text-left transition-all',
+        'relative min-w-0 w-full rounded-lg border px-3 py-2.5 text-left transition-colors',
         active
-          ? 'border-primary bg-primary/5 ring-1 ring-primary'
-          : 'border-border/60 bg-card/50 hover:border-primary/30',
+          ? 'border-primary/65 bg-accent/60'
+          : 'border-input/80 bg-card hover:border-primary/50 hover:bg-accent/30',
         disabled && 'cursor-not-allowed opacity-50'
       )}
     >
+      <button
+        type="button"
+        aria-label={[title, speakerLabel, ...(badges?.map((badge) => badge.text) ?? []), description, languages, priceLabel].filter(Boolean).join(' · ')}
+        aria-pressed={active}
+        disabled={disabled}
+        onClick={onClick}
+        className="absolute inset-0 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed"
+      />
       {active && (
-        <span className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-primary-foreground shadow">
+        <span className="pointer-events-none absolute top-1.5 right-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-primary-foreground">
           <Check className="h-2.5 w-2.5" />
         </span>
       )}
       {/* 名称独占一行：完整显示（允许换行），标签移到名称下方，避免同行挤压截断 */}
-      <div className="min-w-0 text-sm font-semibold leading-snug break-words">{title}</div>
+      <div className="min-w-0 pr-4 text-sm font-semibold leading-snug break-words">{title}</div>
       {gatewayTags ? (
         <div className="mt-1 flex flex-wrap gap-1">
           {showRecommendedBadge && (
@@ -160,9 +167,14 @@ export function ModelSelectCard({
           </div>
         )
       )}
-      {description && <div className="mt-0.5 text-[11px] leading-tight text-muted-foreground">{description}</div>}
+      {speakerLabel && (
+        <div className="mt-1 flex items-center gap-1 text-xs font-medium text-accent-foreground">
+          <UsersRound aria-hidden className="size-3.5" />{speakerLabel}
+        </div>
+      )}
+      {description && <div className="mt-0.5 text-xs leading-tight text-muted-foreground">{description}</div>}
       {(languages || priceLabel) && (
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-tight text-muted-foreground/80">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-tight text-muted-foreground">
           {languages && (
             <span className="flex min-w-0 items-center gap-1">
               <span
@@ -172,24 +184,20 @@ export function ModelSelectCard({
                 {languages}
               </span>
               {collapsibleLanguages && langsLong && (
-                <span
-                  role="button"
-                  tabIndex={-1}
-                  className="shrink-0 cursor-pointer text-primary hover:underline"
-                  onClick={(e) => {
-                    // 卡片本体是 button，展开/收起不能触发选中
-                    e.stopPropagation()
-                    setLangsExpanded((v) => !v)
-                  }}
+                <button
+                  type="button"
+                  aria-expanded={langsExpanded}
+                  className="relative shrink-0 text-primary hover:underline"
+                  onClick={() => setLangsExpanded((v) => !v)}
                 >
                   {langsExpanded ? t.recLangsCollapse : t.recLangsExpand}
-                </span>
+                </button>
               )}
             </span>
           )}
           {priceLabel && <span className="tabular-nums">{priceLabel}</span>}
         </div>
       )}
-    </button>
+    </div>
   )
 }

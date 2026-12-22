@@ -42,7 +42,8 @@ export const useRemoteCatalogStore = create<RemoteCatalogState>((set, get) => ({
         return
       }
       const { models, updatedAt } = await listRemoteCatalog()
-      if (force || updatedAt !== get().updatedAt) {
+      // 旧网关可能没有时间戳；供应商密钥变化也会改变可见目录而不更新数据库时间。
+      if (force || updatedAt !== get().updatedAt || JSON.stringify(models) !== JSON.stringify(get().models)) {
         set({ models, updatedAt, loading: false })
       }
     } catch {

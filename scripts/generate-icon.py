@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate VoxMinutes app icons: Streamlit-red rounded square with white
+"""Generate VoxMinutes app icons: dark red rounded square with white
 waveform bars and a "VoxM" monogram.
 
 Outputs:
@@ -20,7 +20,7 @@ ROOT = Path(__file__).parent.parent
 TAURI_ICONS = ROOT / "frontend" / "src-tauri" / "icons"
 PUBLIC_ICONS = ROOT / "frontend" / "public" / "icons"
 
-BRAND_RED = (255, 75, 75, 255)  # #FF4B4B Streamlit red
+BRAND_RED = (189, 64, 67, 255)  # #BD4043, default garnet theme
 WHITE = (255, 255, 255, 255)
 
 # Waveform bar heights relative to the tallest bar (matches the header logo).

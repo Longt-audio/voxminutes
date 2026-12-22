@@ -33,6 +33,7 @@ import { useTranslatePageStore } from '@/stores/translatePageStore'
 // （2026-09-26 排查白屏事故时发现：整个日志里 0 条前端日志）。
 // AppShell 是 'use client'，浏览器端会真正求值并接管 console。
 import '@/services/logger'
+import { SpectrumMark } from './SpectrumMark'
 
 /**
  * VoxMinutes 应用外壳：无边框窗口的自定义标题栏（拖动区 + 导航 + 窗口控制按钮）。
@@ -63,11 +64,18 @@ function WindowControls() {
   const t = useMessages()
 
   useEffect(() => {
-    appWindow().isMaximized().then(setMaximized).catch(() => {})
-    const unlisten = appWindow().onResized(() => {
-      appWindow().isMaximized().then(setMaximized).catch(() => {})
-    })
+    let generation = 0
+    const refresh = async () => {
+      const request = ++generation
+      const value = await appWindow().isMaximized().catch(() => false)
+      if (request !== generation) return
+      document.documentElement.toggleAttribute('data-maximized', value)
+      setMaximized(value)
+    }
+    void refresh()
+    const unlisten = appWindow().onResized(refresh)
     return () => {
+      generation++
       unlisten.then((fn) => fn()).catch(() => {})
     }
   }, [])
@@ -75,21 +83,21 @@ function WindowControls() {
   return (
     <div className="flex items-center self-stretch">
       <button
-        className="h-full w-11 flex items-center justify-center text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        className="h-full w-11 focus-visible:-outline-offset-2 flex items-center justify-center text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         onClick={() => appWindow().minimize().catch(() => {})}
         title={t.winMinimize}
       >
         <Minus className="h-4 w-4" />
       </button>
       <button
-        className="h-full w-11 flex items-center justify-center text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        className="h-full w-11 focus-visible:-outline-offset-2 flex items-center justify-center text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         onClick={() => appWindow().toggleMaximize().catch(() => {})}
         title={maximized ? t.winRestore : t.winMaximize}
       >
         {maximized ? <Copy className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
       </button>
       <button
-        className="h-full w-11 flex items-center justify-center text-muted-foreground transition-colors hover:bg-destructive hover:text-white"
+        className="h-full w-11 focus-visible:-outline-offset-2 flex items-center justify-center text-muted-foreground transition-colors hover:bg-destructive hover:text-white"
         onClick={() => appWindow().close().catch(() => {})}
         title={t.winClose}
       >
@@ -129,7 +137,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     let disposed = false
     let unlisten: (() => void) | undefined
     onRecordingError((msg) => {
-      recordDiagEvent('recording_error', msg)
+      // Never store the raw backend error prose in the diagnostic snapshot:
+      // only the event kind is metadata, the message may contain user text.
+      recordDiagEvent('recording_error')
       toast.error(tRef.current.recRecordingError.replace('{error}', msg), { duration: 10000 })
     })
       .then((fn) => {
@@ -211,46 +221,38 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    // 窗口是 decorations:false（自绘标题栏）：Windows 上还关掉了系统阴影（shadow:false），
-    // 于是窗口四周**没有任何边界**，桌面上是白底时整个窗口糊成一片（2026-09-30 真机反馈）。
-    // 加一圈 1px 描边把窗口轮廓勾出来。box-sizing 是 border-box，不会撑出滚动条。
-    <div className="flex flex-col h-screen bg-background border border-border">
+    <div className="app-frame flex h-screen flex-col overflow-hidden bg-background">
       <header
         data-tauri-drag-region
-        className="flex items-center justify-between pl-4 h-12 border-b border-border/60 shrink-0 bg-card/50 backdrop-blur-sm select-none"
+        className="flex items-center justify-between pl-5 h-[54px] shrink-0 bg-card select-none"
       >
-        <div data-tauri-drag-region className="flex items-center gap-4 min-w-0">
+        <div data-tauri-drag-region className="flex items-center gap-5 min-w-0">
           {/* Logo */}
           <div data-tauri-drag-region className="flex items-center gap-2">
-            <div className="w-6 h-6 rounded-full bg-primary flex items-center justify-center shrink-0 overflow-hidden">
-              <svg width="13" height="10" viewBox="0 0 20 14" fill="none">
-                <rect x="0" y="6" width="3" height="8" rx="1" fill="white" />
-                <rect x="4.25" y="0" width="3" height="14" rx="1" fill="white" />
-                <rect x="8.5" y="4" width="3" height="10" rx="1" fill="white" />
-                <rect x="12.75" y="0" width="3" height="14" rx="1" fill="white" />
-                <rect x="17" y="5" width="3" height="9" rx="1" fill="white" />
-              </svg>
-            </div>
-            <h1 data-tauri-drag-region className="text-sm font-semibold tracking-tight text-foreground/90">
+            <SpectrumMark />
+            <h1 data-tauri-drag-region className="text-[14px] font-semibold tracking-tight">
               VoxMinutes
             </h1>
           </div>
 
           {/* 导航（按钮间隙也作为拖动区） */}
           <nav data-tauri-drag-region className="flex items-center gap-0.5">
-            {NAV_ITEMS.map(({ href, msgKey, icon: Icon }) => (
-              <Button
-                key={href}
-                variant={pathname === href ? 'secondary' : 'ghost'}
-                size="sm"
-                className="h-8"
-                asChild
-              >
-                <Link href={href}>
-                  <Icon className="h-3.5 w-3.5 mr-1.5" /> {t[msgKey]}
-                </Link>
-              </Button>
-            ))}
+            {NAV_ITEMS.map(({ href, msgKey, icon: Icon }) => {
+              const active = pathname === href || pathname.startsWith(href + '/')
+              return (
+                <Button
+                  key={href}
+                  variant="ghost"
+                  size="sm"
+                  className={`h-[31px] rounded-full gap-1.5 px-2 lg:px-3 [&_svg]:size-[15px] ${active ? 'bg-accent text-primary font-semibold' : 'text-muted-foreground'}`}
+                  asChild
+                >
+                  <Link href={href} aria-current={active ? 'page' : undefined}>
+                    <Icon className="hidden lg:block" /> {t[msgKey]}
+                  </Link>
+                </Button>
+              )
+            })}
           </nav>
         </div>
 
@@ -258,12 +260,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <Button
             variant="ghost"
             size="sm"
-            className="h-8 px-2 gap-1.5 text-xs"
+            className="h-8 px-2 gap-1.5 text-xs text-muted-foreground"
             onClick={handleClearMemory}
+            aria-label={t.setClearMemoryShort}
             title={t.setClearMemoryHint}
           >
             <Eraser className="h-3.5 w-3.5" />
-            {t.setClearMemoryShort}
+            <span className="hidden lg:inline">{t.setClearMemoryShort}</span>
           </Button>
           <WindowControls />
         </div>
@@ -271,17 +274,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* 软件更新提醒横幅（页首，新版本可用时显示）+ 重要信息推送（网关下发，同一条关闭后不再弹出）
           + 积分不足提醒（低于阈值时显示，三条横幅文档流内上下堆叠） */}
-      <UpdateBanner />
-      <ImportantNoticeBanner />
-      <LowCreditBanner />
+      <div className="max-h-[24vh] shrink-0 overflow-y-auto custom-scrollbar">
+        <LowCreditBanner />
+        <ImportantNoticeBanner />
+        <UpdateBanner />
+      </div>
 
-      <main className="flex-1 overflow-hidden relative">{children}</main>
+      <main className="flex-1 min-h-0 overflow-hidden relative">{children}</main>
 
       {/* 欢迎弹窗：欢迎词 + 公告 + 远程/本地模型设置（每次启动弹出，可勾选不再打开） */}
       <WelcomeDialog />
 
       {/* 底部栏：左侧技巧/推送轮播；右侧录音中指示（点击回实时转录页）+ 版本号 */}
-      <footer className="shrink-0 h-8 flex items-center justify-between gap-3 border-t border-border/60 bg-card/50 backdrop-blur-sm select-none px-4 min-w-0">
+      <footer className="shrink-0 h-8 flex items-center justify-between gap-3 bg-card select-none px-5 min-w-0">
         <RemoteMessages />
         <div className="flex shrink-0 items-center gap-3">
           {isRecording && (
@@ -290,8 +295,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               onClick={() => router.push('/')}
               className={
                 showStopped
-                  ? 'flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium text-amber-700 transition-colors hover:bg-muted dark:text-amber-400'
-                  : 'flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium text-red-600 transition-colors hover:bg-muted dark:text-red-400'
+                  ? 'flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-muted dark:text-amber-400'
+                  : 'flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted dark:text-red-400'
               }
               title={showPaused ? t.recPaused : showStopped ? stoppedTitle : t.recBackToLive}
             >
@@ -306,7 +311,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </button>
           )}
           {version && (
-            <span className="text-[10px] tabular-nums text-muted-foreground/60">v{version}</span>
+            <span className="text-[11px] tabular-nums text-muted-foreground/60">v{version}</span>
           )}
         </div>
       </footer>

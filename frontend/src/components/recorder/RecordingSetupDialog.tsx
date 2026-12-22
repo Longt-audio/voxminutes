@@ -349,7 +349,7 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
           {tab === 'asr' && (
             <section className="space-y-2">
               {/* 模型选择 tips：小字弱化，放在模型选择最上方 */}
-              <p className="text-[11px] leading-relaxed text-muted-foreground/80">{t.recModelPickTips}</p>
+              <p className="text-xs leading-relaxed text-muted-foreground/80">{t.recModelPickTips}</p>
               <AsrModelPicker
                 value={effectiveModelName}
                 onChange={handleModelChange}
@@ -369,7 +369,7 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
                 <label className="flex items-center gap-2 h-8 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    className="h-3.5 w-3.5 accent-[#ff4b4b]"
+                    className="h-3.5 w-3.5 accent-primary"
                     checked={translateEnabled}
                     onChange={(e) => {
                       const next = e.target.checked
@@ -539,7 +539,7 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
                 <label className="flex items-center gap-2 h-8 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    className="h-3.5 w-3.5 accent-[#ff4b4b]"
+                    className="h-3.5 w-3.5 accent-primary"
                     checked={isMicMuted}
                     onChange={(e) => {
                       setMicMuted(e.target.checked)
@@ -554,14 +554,14 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
 
               {/* 默认设备提示 */}
               <div className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-3 py-2">
-                <p className="text-[11px] text-muted-foreground truncate">
+                <p className="text-xs text-muted-foreground truncate">
                   {t.recCurrentDefault
                     .replace('{mic}', defaults.microphone || t.recNoDevice)
                     .replace('{speaker}', defaults.speaker || t.recNoDevice)}
                 </p>
                 <button
                   type="button"
-                  className="text-[11px] text-primary hover:underline flex items-center gap-0.5 shrink-0"
+                  className="text-xs text-primary hover:underline flex items-center gap-0.5 shrink-0"
                   onClick={() => openSystemSoundSettings().catch(() => {})}
                 >
                   <ExternalLink className="h-3 w-3" /> {t.recSoundSettings}
@@ -575,14 +575,14 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
         {playingElsewhere && (
           <div className="flex shrink-0 items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-            <p className="min-w-0 flex-1 text-[11px] leading-relaxed text-amber-800">
+            <p className="min-w-0 flex-1 text-xs leading-relaxed text-amber-800">
               {t.recPlayingElsewhere
                 .replaceAll('{dev}', playingElsewhere)
                 .replaceAll('{sys}', effectiveSystemDevice)}
             </p>
             <button
               type="button"
-              className="shrink-0 whitespace-nowrap rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] text-amber-800 hover:bg-amber-100"
+              className="shrink-0 whitespace-nowrap rounded border border-amber-300 bg-white px-2 py-0.5 text-xs text-amber-800 hover:bg-amber-100"
               onClick={() => setSystemDevice(playingElsewhere)}
             >
               {t.recUsePlayingDevice.replaceAll('{dev}', playingElsewhere)}
@@ -610,12 +610,10 @@ export function RecordingSetupDialog({ open, onOpenChange, onConfirm }: Recordin
               <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                 {t.comCancel}
               </Button>
-              {/* 语音模型测试入口（2026-10-18 用户反馈）：用蓝色信息色做「次级高亮」，
-                  比 neutral outline 更显眼，但不与红色的「开始录音」抢主操作。 */}
               <Button
                 variant="outline"
                 size="sm"
-                className="gap-1.5 border-blue-300 bg-blue-50 font-medium text-blue-700 shadow-sm hover:bg-blue-100 hover:text-blue-800 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-300 dark:hover:bg-blue-950/50 dark:hover:text-blue-200"
+                className="gap-1.5 bg-accent font-medium text-accent-foreground hover:bg-primary/10"
                 disabled={!canStart}
                 title={t.recTestEntryHint}
                 onClick={() => setAudioTestOpen(true)}

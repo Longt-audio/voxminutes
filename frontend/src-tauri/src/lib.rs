@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex as StdMutex;
 use tauri::Manager;
 
@@ -44,6 +44,7 @@ pub const FEATURE_SENSEVOICE_ENABLED: bool = true;
 pub const FEATURE_XASR_960MS_ENABLED: bool = false;
 
 pub mod api;
+pub mod app_lifecycle;
 pub mod audio;
 pub mod config;
 pub mod database;
@@ -76,7 +77,30 @@ use std::sync::Arc;
 use tauri::{AppHandle, Runtime};
 use tokio::sync::RwLock;
 
-static RECORDING_FLAG: AtomicBool = AtomicBool::new(false);
+/// Startup pipeline task (orphan recovery -> queue init).  Kept so exit can
+/// cancel and bound-wait it instead of leaving a detached task (and its FFmpeg
+/// children) behind.
+static STARTUP_BACKGROUND_TASK: StdMutex<Option<tauri::async_runtime::JoinHandle<()>>> =
+    StdMutex::new(None);
+
+fn stop_startup_background_task() {
+    let handle = match STARTUP_BACKGROUND_TASK.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(_) => None,
+    };
+    let Some(handle) = handle else {
+        return;
+    };
+    handle.abort();
+    tauri::async_runtime::block_on(async move {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+            Ok(_) => log::info!("Startup background task stopped before exit"),
+            Err(_) => log::warn!(
+                "Startup background task did not stop within 5s; relying on Windows job object"
+            ),
+        }
+    });
+}
 
 /// Receive log messages from the frontend webview and forward them to the
 /// unified Rust logger. This makes browser-side errors/info available in the
@@ -89,6 +113,9 @@ fn frontend_log(level: String, message: String, file: Option<String>, line: Opti
         _ => String::new(),
     };
     let full = format!("{}{}", location, message);
+    // 前端日志可能含页面上的转写/翻译文本或凭据；统一走与诊断附件相同的
+    // 内容和凭据脱敏后再写入 Rust 日志文件。
+    let full = diagnostics::redact(&full);
     match level.to_lowercase().as_str() {
         "trace" => log::trace!("{}", full),
         "debug" => log::debug!("{}", full),
@@ -162,9 +189,10 @@ async fn start_recording<R: Runtime>(
         meeting_name
     );
 
-    if is_recording().await {
-        return Err("Recording already in progress".to_string());
-    }
+    // P0-4 update-install guard: reserve the start against a competing
+    // begin_app_update_session before doing any recording setup.  Dropping the
+    // guard on any failure/early return releases the reservation.
+    let start_guard = app_lifecycle::begin_recording_start()?;
 
     // Route to the correct function: if no devices specified, use defaults
     let recording_result = match (mic_device_name.clone(), system_device_name.clone()) {
@@ -189,7 +217,7 @@ async fn start_recording<R: Runtime>(
 
     match recording_result {
         Ok(_) => {
-            RECORDING_FLAG.store(true, Ordering::SeqCst);
+            start_guard.commit();
             tray::update_tray_menu(&app);
 
             log_info!("Recording started successfully");
@@ -233,90 +261,47 @@ async fn switch_asr_model<R: Runtime>(
 
 #[tauri::command]
 async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<(), String> {
-    log_info!("Attempting to stop recording...");
-
-    if !audio::recording_commands::is_recording().await {
-        log_info!("Recording is already stopped");
-        return Ok(());
-    }
-
-    match audio::recording_commands::stop_recording(
-        app.clone(),
-        audio::recording_commands::RecordingArgs {
-            save_path: args.save_path.clone(),
-        },
-    )
-    .await
-    {
-        Ok(_) => {
-            // 重复调用守卫（2026-10-16，A4）：若这次调用只是「另一路停止正在进行」时的
-            // 幂等返回（STOP_IN_PROGRESS 仍为 true），不落收尾标志 —— 由真正执行停止
-            // 流程的那一路负责 RECORDING_FLAG / 托盘 / 字幕清理；否则关窗兜底会在
-            // 第一路 stop 还没跑完时就看到标志落地而提前退出。
-            if audio::recording_commands::is_stop_in_progress() {
-                log_info!("stop_recording 与另一路停止流程并行：由执行中的那一路负责收尾标志");
-                return Ok(());
-            }
-            RECORDING_FLAG.store(false, Ordering::SeqCst);
-            tray::update_tray_menu(&app);
-            subtitle_overlay::clear_subtitle_segments_internal();
-
-            // 仅当调用方真的给了「可写路径」时才补建父目录。
-            //
-            // 前端正常路径（应用内部落盘）不需要这个参数，新前端传空串；
-            // 历史版本传的是 POSIX 占位符 "/dev/null" —— 它在 Windows 上没有盘符，
-            // 属于「驱动器相对路径」，parent() 会得到 `\dev`，于是每次停止录音都会在
-            // 盘根创建出多余的 C:\dev 目录；盘根不可写（受管终端/只读盘）时还会让
-            // **已经成功结束的停止录音**返回 Err，前端弹出假的「停止录音失败」。
-            // 占位符与无盘符的根相对路径一律跳过（macOS 上 /dev 恰好存在，所以这个
-            // bug 在本机开发时完全看不出来）。
-            let save_path = args.save_path.trim();
-            let placeholder = save_path.is_empty()
-                || save_path == "/dev/null"
-                || save_path.eq_ignore_ascii_case("nul");
-            if !placeholder {
-                if let Some(parent) = std::path::Path::new(save_path).parent() {
-                    #[cfg(target_os = "windows")]
-                    let creatable = parent.is_absolute();
-                    #[cfg(not(target_os = "windows"))]
-                    let creatable = true;
-                    if creatable && !parent.as_os_str().is_empty() && !parent.exists() {
-                        log_info!("Creating directory: {:?}", parent);
-                        if let Err(e) = std::fs::create_dir_all(parent) {
-                            let err_msg = format!("Failed to create save directory: {}", e);
-                            log_error!("{}", err_msg);
-                            return Err(err_msg);
-                        }
-                    }
-                }
-            }
-
-            let notification_manager_state = app.state::<NotificationManagerState<R>>();
-            if let Err(e) = notifications::commands::show_recording_stopped_notification(
-                &app,
-                &notification_manager_state,
-            )
-            .await
-            {
-                log_error!("Failed to show recording stopped notification: {}", e);
-            } else {
-                log_info!("Successfully showed recording stopped notification");
-            }
-
-            Ok(())
-        }
-        Err(e) => {
-            log_error!("Failed to stop audio recording: {}", e);
-            RECORDING_FLAG.store(false, Ordering::SeqCst);
-            tray::update_tray_menu(&app);
-            Err(format!("Failed to stop recording: {}", e))
-        }
-    }
+    log_info!("Attempting to stop recording (unified lifecycle stop)...");
+    // P0-4: the frontend stop command, tray stop/toggle, main-window close and
+    // tray/OS quit all use app_lifecycle's shared stop flight.  It:
+    //  - never skips finalization because RECORDING_FLAG is stale;
+    //  - joins an in-flight stop instead of returning early with Ok;
+    //  - waits with the same duration-scaled save budget (not a fixed 180s);
+    //  - clears recording flag / tray / subtitle state after the stop task.
+    app_lifecycle::stop_and_finalize(app, args.save_path).await
 }
 
 #[tauri::command]
 async fn is_recording() -> bool {
     audio::recording_commands::is_recording().await
+}
+
+/// P0-4 updater protection: read-only snapshot used by the update banner and
+/// the settings updater before installing.  Merely reading it never interrupts
+/// recording, recovery, the queue or an update check/download.
+/// `owner_token` lets an active owner verify `owns_update_session` before it
+/// installs; omit it for a plain status read.
+#[tauri::command]
+fn get_app_update_status(owner_token: Option<String>) -> app_lifecycle::AppUpdateStatus {
+    app_lifecycle::get_update_status(owner_token.as_deref())
+}
+
+/// Atomically check all busy activities and lock the app against starting a
+/// recording / dispatching paid queue work for the duration of an update
+/// session (download+install).  Exclusive: a second caller gets
+/// `update_session_already_active`; the success status carries the random
+/// `owner_token` that is required to release the session.
+#[tauri::command]
+fn begin_app_update_session() -> Result<app_lifecycle::AppUpdateStatus, String> {
+    app_lifecycle::begin_update_session()
+}
+
+/// Owner-only release of the update-session lock (call when download/install
+/// fails).  A wrong/empty/stale token gets `update_session_owner_mismatch` and
+/// the lock stays; a late old release cannot clear a newer session.
+#[tauri::command]
+fn end_app_update_session(owner_token: String) -> Result<app_lifecycle::AppUpdateStatus, String> {
+    app_lifecycle::end_update_session(&owner_token)
 }
 
 #[tauri::command]
@@ -485,6 +470,9 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     log_info!("🚀 CALLED start_recording_with_devices_and_meeting - Mic: {:?}, System: {:?}, Meeting: {:?}",
              mic_device_name, system_device_name, meeting_name);
 
+    // P0-4: this is a second recording entry point; reserve it against a
+    // competing update session before doing any work.
+    let start_guard = app_lifecycle::begin_recording_start()?;
     let meeting_name_for_notification = meeting_name.clone();
 
     let recording_result = match (mic_device_name.clone(), system_device_name.clone()) {
@@ -515,6 +503,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     match recording_result {
         Ok(_) => {
+            start_guard.commit();
             log_info!("Recording started successfully via tauri command");
 
             let notification_manager_state = app.state::<NotificationManagerState<R>>();
@@ -578,7 +567,10 @@ async fn set_remote_asr_endpoint(
         endpoint,
         model
     );
-    audio::transcription::set_remote_asr_config(&endpoint, &model);
+    audio::transcription::set_remote_asr_config(&endpoint, &model).map_err(|code| {
+        log_warn!("Remote ASR config save failed: {}", code);
+        code
+    })?;
     Ok(())
 }
 
@@ -685,8 +677,17 @@ async fn set_remote_config(
 ) -> Result<(), String> {
     let model = model_name.unwrap_or_else(|| "remote".to_string());
     log_info!("Setting remote config: {} (model: {})", server_url, model);
-    audio::transcription::set_remote_config(&server_url, &license, &model);
-    Ok(())
+    audio::transcription::set_remote_config(&server_url, &license, &model).map_err(|code| {
+        log_warn!("Remote config save failed: {}", code);
+        code
+    })
+}
+
+/// 非敏感授权码存储状态。前端据此提示冲突/失败，并在 `conflict` 时暂停云端操作。
+/// 返回 `{state, conflict, code, active}`，不含授权码或明文。
+#[tauri::command]
+async fn remote_license_storage_status() -> serde_json::Value {
+    audio::transcription::remote_license_storage_status()
 }
 
 /// 只更新远程服务器地址（设置页「高级」入口；空串 = 恢复内置默认 https://api.voxmin.top）。
@@ -702,16 +703,19 @@ async fn set_remote_endpoint(endpoint: String) -> Result<(), String> {
             trimmed.clone()
         }
     );
-    audio::transcription::set_remote_endpoint(&trimmed);
+    audio::transcription::set_remote_endpoint(&trimmed).map_err(|code| {
+        log_warn!("Remote endpoint save failed: {}", code);
+        code
+    })?;
     Ok(())
 }
 
 #[tauri::command]
 async fn get_remote_config() -> Result<serde_json::Value, String> {
-    let custom = audio::transcription::get_remote_asr_endpoint();
-    let endpoint = audio::transcription::effective_remote_endpoint();
-    let model = audio::transcription::get_remote_asr_model();
-    let license = audio::transcription::get_remote_license();
+    let (custom, config) = audio::transcription::engine::remote_settings_snapshot();
+    let endpoint = config.endpoint;
+    let model = config.model;
+    let license = config.license;
     Ok(serde_json::json!({
         "serverUrl": endpoint,
         "customServerUrl": custom,
@@ -829,10 +833,8 @@ async fn get_remote_enabled() -> Result<bool, String> {
 /// 从网关 /v1/models 拉取当前启用的 ASR/翻译/TTS 模型名（kind → id）。
 #[tauri::command]
 async fn get_remote_models() -> Result<serde_json::Value, String> {
-    audio::transcription::ensure_remote_enabled()?;
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::enabled_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{}/models", base))
@@ -868,12 +870,8 @@ async fn get_remote_models() -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn list_remote_models() -> Result<serde_json::Value, String> {
     // 总开关关闭时不允许任何远程目录请求（TTS 页等直接调用本命令的路径）。
-    if !audio::transcription::remote_enabled() {
-        return Err("远程服务已关闭，请在用户中心 → 远程服务中开启。".to_string());
-    }
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::enabled_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{}/models", base))
@@ -905,9 +903,8 @@ fn clear_all_model_backends() -> Result<(), String> {
 /// 拉取积分余额（网关 /v1/usage）。
 #[tauri::command]
 async fn get_remote_usage() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::account_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{}/usage", base))
@@ -983,10 +980,24 @@ fn get_device_id() -> Result<String, String> {
 /// 设备绑定自动注册：POST /v1/register，成功则把授权码写入 keychain + 内存。
 #[tauri::command]
 async fn register_device() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
+    let registration = audio::transcription::engine::Registration::begin()?;
     let device_id = read_device_id()?;
-    let client = reqwest::Client::new();
+    register_device_request(
+        &reqwest::Client::new(),
+        &device_id,
+        registration,
+        audio::transcription::engine::Registration::commit,
+    )
+    .await
+}
+
+async fn register_device_request(
+    client: &reqwest::Client,
+    device_id: &str,
+    registration: audio::transcription::engine::Registration,
+    commit: impl FnOnce(audio::transcription::engine::Registration, &str) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let base = &registration.api_base;
     let resp = client
         .post(format!("{base}/register"))
         .json(&serde_json::json!({ "device_id": device_id }))
@@ -1004,18 +1015,19 @@ async fn register_device() -> Result<serde_json::Value, String> {
             .unwrap_or("注册失败");
         return Err(msg.to_string());
     }
-    if let Some(key) = json.get("api_key").and_then(|k| k.as_str()) {
-        audio::transcription::set_remote_license(key);
-    }
+    let key = json
+        .get("api_key")
+        .and_then(|k| k.as_str())
+        .ok_or_else(|| "registration_license_save_failed".to_string())?;
+    commit(registration, key)?;
     Ok(json)
 }
 
 /// 兑换码充值：POST /v1/redeem。
 #[tauri::command]
 async fn redeem_code(code: String) -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::account_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{base}/redeem"))
@@ -1041,9 +1053,8 @@ async fn redeem_code(code: String) -> Result<serde_json::Value, String> {
 /// 用户自己的积分流水：GET /v1/ledger。
 #[tauri::command]
 async fn get_remote_ledger() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::account_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{base}/ledger"))
@@ -1065,9 +1076,8 @@ async fn get_remote_ledger() -> Result<serde_json::Value, String> {
 /// 语音识别 / 翻译 / 会议总结 / 语音合成拆开（见 gateway/src/attribution.ts）。
 #[tauri::command]
 async fn get_remote_usage_tasks() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::account_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{base}/usage/tasks"))
@@ -1085,9 +1095,8 @@ async fn get_remote_usage_tasks() -> Result<serde_json::Value, String> {
 /// 用户按模型消耗汇总：GET /v1/usage/by-model。
 #[tauri::command]
 async fn get_remote_usage_by_model() -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::account_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .get(format!("{base}/usage/by-model"))
@@ -1105,9 +1114,8 @@ async fn get_remote_usage_by_model() -> Result<serde_json::Value, String> {
 /// 模型测速（网关 /v1/speedtest，仅测延迟，不扣积分）。
 #[tauri::command]
 async fn run_speed_test(kind: String, model: Option<String>) -> Result<serde_json::Value, String> {
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::engine::enabled_request_config()?;
+    let (base, license) = (config.api_base, config.license);
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{}/speedtest", base))
@@ -1122,6 +1130,8 @@ async fn run_speed_test(kind: String, model: Option<String>) -> Result<serde_jso
     }
     resp.json().await.map_err(|e| e.to_string())
 }
+
+const FEEDBACK_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 提交用户反馈（文字 + 可选截图 base64 + 联系方式 + 可选诊断日志）到网关 /v1/feedback。
 ///
@@ -1143,27 +1153,28 @@ async fn submit_feedback(
         if contact.is_some() { "有" } else { "无" },
         if diag_log.is_some() { "有" } else { "无" },
     );
-    let base =
-        audio::transcription::remote_api_base().ok_or_else(|| "远程服务未配置".to_string())?;
-    let license = audio::transcription::get_remote_license();
+    let config = audio::transcription::snapshot_remote_request_config();
+    let (base, license) = (config.api_base, config.license);
+    // 授权码只放在 Authorization 头里；请求体不再带 license 字段（旧网关/旧版
+    // 后台曾把完整授权码写进反馈记录）。网关按可选 Bearer 头关联用户。
     let body = serde_json::json!({
         "text": text,
         "screenshot": screenshot,
         "contact": contact,
         "diag_log": diag_log,
-        "license": license,
     });
     let client = reqwest::Client::new();
-    let resp = match client
-        .post(format!("{}/feedback", base))
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
+    let resp = match build_feedback_request(&client, &base, &license, &body)
         .send()
         .await
     {
         Ok(r) => r,
         Err(e) => {
-            log::warn!("⚠️ 用户反馈提交失败（网络错误）: {}", e);
+            log::warn!(
+                "⚠️ 用户反馈提交失败（网络错误，上传超时上限 {}s）: {}",
+                FEEDBACK_UPLOAD_TIMEOUT.as_secs(),
+                e
+            );
             return Err(format!("提交失败: {}", e));
         }
     };
@@ -1174,6 +1185,226 @@ async fn submit_feedback(
     }
     log::info!("✅ 用户反馈已提交（网关 HTTP {}）", status);
     Ok(())
+}
+
+/// 构造反馈上传请求：授权码只走 `Authorization: Bearer` 头，绝不放进 JSON 请求体。
+/// 空授权码不发送空 Bearer 头（匿名反馈，网关保持兼容）。
+fn build_feedback_request(
+    client: &reqwest::Client,
+    base: &str,
+    license: &str,
+    body: &serde_json::Value,
+) -> reqwest::RequestBuilder {
+    let request = client
+        .post(format!("{}/feedback", base))
+        .json(body)
+        .timeout(FEEDBACK_UPLOAD_TIMEOUT);
+    if license.trim().is_empty() {
+        request
+    } else {
+        request.bearer_auth(license)
+    }
+}
+
+#[cfg(test)]
+mod feedback_privacy_tests {
+    use super::build_feedback_request;
+
+    fn request_parts(
+        license: &str,
+    ) -> (Option<String>, serde_json::Value) {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = serde_json::json!({
+            "text": "synthetic user feedback body",
+            "contact": "synthetic-contact",
+            "diag_log": "==== VoxMinutes 诊断日志 ====",
+        });
+        let request = build_feedback_request(&client, "http://127.0.0.1:9/v1", license, &body)
+            .build()
+            .expect("feedback request must build");
+        let auth = request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let sent = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .expect("json body should be in memory");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(sent).expect("feedback body must be json");
+        (auth, parsed)
+    }
+
+    #[test]
+    fn feedback_request_uses_bearer_header_and_has_no_license_json_field() {
+        let license = "vx-SYNTHETIC-feedback-license-123456";
+        let (auth, body) = request_parts(license);
+        assert_eq!(auth.as_deref(), Some(format!("Bearer {license}").as_str()));
+        assert!(body.get("license").is_none(), "license leaked into body: {body}");
+        assert!(!serde_json::to_string(&body).unwrap().contains(license));
+        assert_eq!(body["text"], "synthetic user feedback body");
+        assert!(body.get("diag_log").is_some());
+    }
+
+    #[test]
+    fn feedback_request_without_license_is_anonymous_without_empty_bearer_header() {
+        for license in ["", "   "] {
+            let (auth, body) = request_parts(license);
+            assert!(auth.is_none(), "must not send empty Authorization header");
+            assert!(body.get("license").is_none());
+        }
+    }
+
+    #[test]
+    fn feedback_request_uses_sanitized_diag_from_collect_and_keeps_user_text() {
+        let path = std::env::temp_dir().join(format!(
+            "voxminutes_feedback_diag_test_{}_{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "UNLABELLED_PRIVATE_MEETING_CANARY\n[2026-12-19 11:22:33] [INFO] other format PRIVATE_MEETING_CANARY\n[2026-12-18 10:00:02.000] [INFO] [voxminutes::audio::quick_transcribe quick.rs:98] X-ASR quick transcribe result: model=x-asr chars=3 lines=1 | PRIVATE_MEETING_CANARY\n",
+        )
+        .unwrap();
+        let manual_diag = crate::diagnostics::collect_manual_logs(&[path.clone()]);
+        let auto_diag = {
+            let _lock = crate::diagnostics::DIAG_ENV_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = std::env::var_os("APP_LOG_FILE");
+            std::env::set_var("APP_LOG_FILE", &path);
+            let out = crate::diagnostics::collect_diag_log(Some(1), None, None, None);
+            match previous {
+                Some(value) => std::env::set_var("APP_LOG_FILE", value),
+                None => std::env::remove_var("APP_LOG_FILE"),
+            }
+            out
+        };
+        let license = "vx-SYNTHETIC-license";
+        for diag in [manual_diag, auto_diag] {
+            assert!(
+                !diag.contains("PRIVATE_MEETING_CANARY"),
+                "collector must filter unknown/suffixed content before request: {diag}"
+            );
+            let client = reqwest::Client::new();
+            let body = serde_json::json!({
+                "text": "synthetic user feedback body stays verbatim",
+                "contact": "synthetic-contact",
+                "diag_log": diag,
+            });
+            let request =
+                build_feedback_request(&client, "http://127.0.0.1:9/v1", license, &body)
+                    .build()
+                    .unwrap();
+            let sent = std::str::from_utf8(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert!(!sent.contains("PRIVATE_MEETING_CANARY"));
+            assert!(!sent.contains(license), "license must not be in feedback JSON body");
+            assert!(sent.contains("synthetic user feedback body stays verbatim"));
+            assert!(request.headers().get("authorization").is_some());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn feedback_http_wire_body_has_sanitized_diag_no_license_and_keeps_user_text() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let path = std::env::temp_dir().join(format!(
+            "voxminutes_feedback_http_test_{}_{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            "[2026-12-18 10:00:02.000] [INFO] [voxminutes::audio::quick_transcribe quick.rs:98] X-ASR quick transcribe result: model=x-asr chars=3 lines=1 | PRIVATE_MEETING_CANARY\n",
+        )
+        .unwrap();
+        let diag = crate::diagnostics::collect_manual_logs(&[path.clone()]);
+        assert!(!diag.contains("PRIVATE_MEETING_CANARY"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut expected: Option<usize> = None;
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                if key.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected = Some(pos + 4 + content_length);
+                    }
+                }
+                if let Some(total) = expected {
+                    if buf.len() >= total {
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = serde_json::json!({
+            "text": "user feedback text survives on the wire",
+            "contact": "synthetic-contact",
+            "diag_log": diag,
+        });
+        let response = build_feedback_request(
+            &client,
+            &format!("http://{addr}/v1"),
+            "vx-SYNTHETIC-wire-license",
+            &body,
+        )
+        .send()
+        .await
+        .unwrap();
+        let status = response.status();
+        let response_body = response.text().await.unwrap_or_default();
+        assert!(
+            status.is_success(),
+            "mock feedback server returned status={status} body={response_body:?}"
+        );
+        let raw = rx.await.unwrap();
+        assert!(!raw.contains("PRIVATE_MEETING_CANARY"), "{raw}");
+        assert!(raw.contains("user feedback text survives on the wire"), "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("authorization: bearer vx-synthetic-wire-license"), "{raw}");
+        assert!(!raw.contains("\"license\""), "feedback JSON body must have no license field: {raw}");
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// 收集客户端诊断日志（脱敏后的日志尾部），供「意见反馈」勾选后一起上传。
@@ -1321,139 +1552,63 @@ pub fn run() {
             // 注册全局 AppHandle，供各模型加载路径发送 model-loading 事件
             llama_sidecar::set_app_handle(_app.handle());
 
+            // P1-1: model directory must be initialized before anything that can
+            // depend on it (and well before orphan recovery / queue init).
+            sherpa_onnx_engine::commands::set_models_directory(&_app.handle());
+
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
             }
 
-            // 孤儿录音恢复（2026-10-16，A5 / P1-③ 第 5 项）：扫描中断的录音
-            // （metadata.json status=recording 且有 checkpoint 分片），合并音频并
-            // 登记进历史库 —— 10-13 关窗事故里「文件都在、历史里没有」的兜底。
-            // spawn 不阻塞窗口显示；无孤儿时基本零开销。
-            {
-                let app_for_recovery = _app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let recovered =
-                        audio::orphan_recovery::recover_orphan_recordings(app_for_recovery).await;
-                    if !recovered.is_empty() {
-                        log::info!("孤儿录音恢复：本次启动处理 {} 条", recovered.len());
-                    }
-                });
-            }
+            // P1-1 / P0-4: 转写队列与孤儿恢复不再在这里启动。
+            // 依赖（模型目录、数据库、远程端点/授权配置、远程开关）在下面的 setup
+            // 中同步就绪后，才由 app_lifecycle::run_ordered_startup 先完成孤儿历史恢复、
+            // 再初始化转写队列。提前 init 会读取尚未注册的 AppState / 默认远程关闭状态。
 
-            // 关闭主窗口 = 彻底退出。
-            //
-            // 2026-09-30 真机反馈：点右上角 X 后主窗口没了，但托盘图标和悬浮球还在、
-            // 进程still活着，而且**主窗口再也打不开**（tray.rs 只有
-            // `get_webview_window("main")`，窗口已销毁 → 日志里出现
-            // "Could not find main window"），用户只能去任务管理器杀进程。
-            // 这里显式接住主窗口的关闭请求并退出整个应用（RunEvent::Exit 里的
-            // 数据库 checkpoint 等清理逻辑照常执行）。
-            //
-            // 关窗兜底（2026-10-16，A4 / P1-③ 第 3 项）：10-13 事故里用户在「停止录音
-            // 进行中」直接关窗，旧实现无条件 exit(0)，音频合并与历史写库都没跑 →
-            // 整场录音从历史列表消失。现在录音中（含停止流程进行中）关窗会先触发
-            // 优雅停止、等保存收尾（最长 180s）再退出；**再次点关闭 = 立即强退**（保命口）。
+            // 关闭主窗口 = 彻底退出，但必须先走统一的优雅停止/保存/收尾 (P0-4)。
+            // 不再固定等 180s：app_lifecycle 用与保存一致的动态预算，join 正在进行的
+            // 停止流程（即使 RECORDING_FLAG 已陈旧也不会跳过收尾）；再次点关闭 = 明确
+            // 的立即强退保命口。OS 退出请求（Cmd+Q 等）在 RunEvent::ExitRequested 也走同一条路。
             if let Some(main_window) = _app.get_webview_window("main") {
                 let app_handle = _app.handle().clone();
                 main_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        static GRACEFUL_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
-                        if GRACEFUL_EXIT_PENDING.load(Ordering::SeqCst) {
-                            log::warn!("再次收到主窗口关闭请求 —— 强制 exit(0)");
-                            app_handle.exit(0);
-                            return;
-                        }
-                        if !RECORDING_FLAG.load(Ordering::SeqCst) {
-                            log::info!("Main window close requested — exiting application");
-                            app_handle.exit(0);
-                            return;
-                        }
-                        // 录音中（或停止进行中）：拦住本次关闭，先优雅收尾。
                         api.prevent_close();
-                        GRACEFUL_EXIT_PENDING.store(true, Ordering::SeqCst);
-                        log::warn!(
-                            "录音进行中收到关窗请求：先触发停止并等待保存收尾（最长 180s；再次点关闭可强制退出）"
+                        app_lifecycle::request_graceful_exit(
+                            app_handle.clone(),
+                            app_lifecycle::ExitTrigger::MainWindowClose,
                         );
-                        let app_for_exit = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            // deadline 与停止任务同时生效，不能先 await 完再开始计时。
-                            let deadline = tokio::time::Instant::now()
-                                + std::time::Duration::from_secs(180);
-                            if audio::recording_commands::is_stop_in_progress() {
-                                log::info!("关窗兜底：检测到停止流程已在执行，等待其收尾");
-                            } else {
-                                // 停止任务由本关窗路径持有；180s 到期只发协作取消并 join，
-                                // 不再直接 drop 整个 future（那会让 manager/writer 脱离所有权）。
-                                let mut stop_task = tauri::async_runtime::spawn(stop_recording(
-                                    app_for_exit.clone(),
-                                    RecordingArgs {
-                                        save_path: String::new(),
-                                    },
-                                ));
-                                match tokio::time::timeout_at(deadline, &mut stop_task).await {
-                                    Ok(Ok(Ok(()))) => log::info!("关窗触发的停止流程已返回"),
-                                    Ok(Ok(Err(e))) => {
-                                        log::warn!("关窗触发的停止流程返回错误：{}", e)
-                                    }
-                                    Ok(Err(e)) => log::warn!("关窗停止任务 join 失败：{}", e),
-                                    Err(_) => {
-                                        log::warn!("关窗兜底：停止任务达到 180s，取消并等待 writer 收尾");
-                                        audio::recording_commands::cancel_audio_writer_during_stop();
-                                        let stop_task_inner = match &mut stop_task {
-                                            tauri::async_runtime::JoinHandle::Tokio(inner) => inner,
-                                        };
-                                        match audio::encode::abort_and_join_bounded(
-                                            stop_task_inner,
-                                            // 覆盖 writer 8+2s 与嵌套 encoder 5+2s 的完整清理链。
-                                            std::time::Duration::from_secs(20),
-                                            std::time::Duration::from_secs(2),
-                                        )
-                                        .await
-                                        {
-                                            audio::encode::BoundedJoinOutcome::Joined(_) => {
-                                                log::warn!("关窗停止任务已在取消/abort 后 join")
-                                            }
-                                            audio::encode::BoundedJoinOutcome::TimedOut => {
-                                                // 第二次 join 仍失败时不能 drop handle 脱离监督，也不能
-                                                // 无界等待；直接退出进程，由 OS 一次回收全部任务。
-                                                log::error!("关窗停止任务两次有界 join 均未完成；以非零状态退出并交由 OS 回收");
-                                                std::process::exit(1);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            while RECORDING_FLAG.load(Ordering::SeqCst)
-                                && tokio::time::Instant::now() < deadline
-                            {
-                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                            }
-                            if RECORDING_FLAG.load(Ordering::SeqCst) {
-                                // 另一个调用方正在停止时没有本任务的 JoinHandle；仍先取消其音频
-                                // writer，并给共有停止路径一个有界清理窗口，不能立刻放任后台工作。
-                                audio::recording_commands::cancel_audio_writer_during_stop();
-                                let cleanup_deadline = tokio::time::Instant::now()
-                                    + std::time::Duration::from_secs(10);
-                                while RECORDING_FLAG.load(Ordering::SeqCst)
-                                    && tokio::time::Instant::now() < cleanup_deadline
-                                {
-                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                                }
-                            }
-                            if RECORDING_FLAG.load(Ordering::SeqCst) {
-                                log::warn!("关窗兜底：取消并等待清理后仍未收尾，强制退出；保留下次孤儿恢复材料");
-                            } else {
-                                log::info!("主窗口优雅退出：保存收尾完成，exit(0)");
-                            }
-                            app_for_exit.exit(0);
-                        });
                     }
                 });
             }
 
             // Explicitly set the main window icon so Windows taskbar shows the app icon.
             if let Some(main_window) = _app.get_webview_window("main") {
+                // Prefer native corners on the frameless main window only. DWM handles
+                // maximized/snapped windows. Keep the existing resize hit-test and
+                // shadow settings on older systems where this attribute is unsupported.
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd) = main_window.hwnd() {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::Graphics::Dwm::{
+                        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                    };
+                    let preference = DWMWCP_ROUND;
+                    // SAFETY: the live main window owns this handle. DWM copies the
+                    // four-byte enum synchronously, without keeping the pointer.
+                    let result = unsafe {
+                        DwmSetWindowAttribute(
+                            HWND(hwnd.0 as isize),
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            std::ptr::addr_of!(preference).cast(),
+                            std::mem::size_of_val(&preference) as u32,
+                        )
+                    };
+                    if result.is_err() {
+                        log::debug!("Native window corners unavailable");
+                    }
+                }
                 match tauri::image::Image::from_bytes(include_bytes!("../icons/app_icon.ico")) {
                     Ok(icon) => {
                         if let Err(e) = main_window.set_icon(icon) {
@@ -1546,9 +1701,6 @@ pub fn run() {
                 }
             });
 
-            // Set Sherpa-ONNX models directory
-            sherpa_onnx_engine::commands::set_models_directory(&_app.handle());
-
             // Initialize database (handles first launch detection and conditional setup)
             let init_result = tauri::async_runtime::block_on(async {
                 database::setup::initialize_database_on_startup(&_app.handle()).await
@@ -1570,6 +1722,9 @@ pub fn run() {
                 let pool = app_state.db_manager.pool();
                 let (saved_engine, saved_lang, saved_home, saved_flow_pause) =
                     tauri::async_runtime::block_on(async {
+                        if let Err(e) = audio::early_history::reset_interrupted(pool).await {
+                            log::warn!("Could not reset interrupted audio saves: {e}");
+                        }
                         let engine = SettingsRepository::get(pool, "translation.engine")
                             .await
                             .ok()
@@ -1734,6 +1889,26 @@ pub fn run() {
                 warm_remote_streaming();
             }
 
+            // P1-1: 到这里依赖才真正就绪：
+            //  - 模型目录（setup 开头已设置）
+            //  - 数据库（上面的 initialize_database_on_startup 成功后才继续）
+            //  - 远程端点 + 授权配置（load_remote_asr_config_from_disk）
+            //  - 远程服务总开关（settings store 恢复 / 迁移完成）
+            // 现在才启动有序流水线：先完成异常历史恢复，再初始化转写队列。
+            // 不做固定 sleep：队列 init 在 recovery 的 await 完成回调里执行。
+            if !app_lifecycle::startup_dependencies_ready() {
+                log::error!("Startup ordering: dependencies-ready transition was rejected");
+            }
+            {
+                let app_for_startup = _app.handle().clone();
+                let handle = tauri::async_runtime::spawn(async move {
+                    app_lifecycle::run_ordered_startup(app_for_startup).await;
+                });
+                if let Ok(mut slot) = STARTUP_BACKGROUND_TASK.lock() {
+                    *slot = Some(handle);
+                }
+            }
+
             // 恢复字幕悬浮窗的可见状态
             {
                 let app_for_subtitle = _app.handle().clone();
@@ -1775,6 +1950,9 @@ pub fn run() {
             stop_recording,
             switch_asr_model,
             is_recording,
+            get_app_update_status,
+            begin_app_update_session,
+            end_app_update_session,
             get_transcription_status,
             read_audio_file,
             save_transcript,
@@ -1875,6 +2053,7 @@ pub fn run() {
             warm_remote_streaming,
             get_remote_asr_config,
             set_remote_config,
+            remote_license_storage_status,
             set_remote_endpoint,
             get_remote_config,
             set_remote_model_choice,
@@ -1937,6 +2116,17 @@ pub fn run() {
             audio::retranscription::start_retranscription_command,
             audio::retranscription::cancel_retranscription_command,
             audio::retranscription::is_retranscription_in_progress_command,
+            audio::retranscription_queue::get_retranscription_queue,
+            audio::retranscription_queue::enqueue_retranscriptions,
+            audio::retranscription_queue::cancel_retranscription_job,
+            audio::retranscription_queue::cancel_all_retranscriptions,
+            audio::retranscription_queue::confirm_retranscription_job,
+            audio::retranscription_queue::retry_failed_retranscription_job,
+            audio::retranscription_queue::abandon_retranscription_recovery,
+            audio::retranscription::recover_retranscription_outputs_locally,
+            audio::retranscription_queue::preview_untranscribed_recordings,
+            audio::retranscription_queue::enqueue_selected_retranscriptions,
+            audio::retranscription_queue::enqueue_untranscribed_recordings,
             audio::import::select_and_validate_audio_command,
             audio::import::validate_audio_file_command,
             audio::import::start_import_audio_command,
@@ -1962,18 +2152,51 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app_handle, event| match event {
+            // Any exit request that did not come from our already-running
+            // graceful exit (e.g. OS Cmd+Q / app menu quit) must first go
+            // through the same stop/save/finalize pipeline.  When our own
+            // graceful exit calls app.exit(0), EXIT_IN_PROGRESS is already true
+            // so it is allowed through; a further request while exiting is also
+            // allowed through as a last-resort escape.
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                if code == Some(tauri::RESTART_EXIT_CODE) {
+                    // Updater relaunch: the install path holds the update
+                    // session lock, so no recording/paid dispatch can be in
+                    // flight.  Let Tauri restart without extra exit handling.
+                    log::info!(
+                        "ExitRequested for updater relaunch (restart code); allowing restart"
+                    );
+                    return;
+                }
+                if !app_lifecycle::exit_in_progress() {
+                    api.prevent_exit();
+                    app_lifecycle::request_graceful_exit(
+                        app_handle.clone(),
+                        app_lifecycle::ExitTrigger::OsExitRequest,
+                    );
+                }
+            }
+            tauri::RunEvent::Exit => {
                 log::info!("Application exiting, cleaning up resources...");
+                stop_startup_background_task();
                 llama_sidecar::shutdown_helper();
                 tauri::async_runtime::block_on(async {
-                    // Clean up database connection and checkpoint WAL
-                    if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
+                    // Clean up database connection and checkpoint WAL.  Bounded
+                    // so a stuck SQLite close cannot block process exit forever.
+                    if let Some(app_state) = app_handle.try_state::<state::AppState>() {
                         log::info!("Starting database cleanup...");
-                        if let Err(e) = app_state.db_manager.cleanup().await {
-                            log::error!("Failed to cleanup database: {}", e);
-                        } else {
-                            log::info!("Database cleanup completed successfully");
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            app_state.db_manager.cleanup(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => log::info!("Database cleanup completed successfully"),
+                            Ok(Err(e)) => log::error!("Failed to cleanup database: {}", e),
+                            Err(_) => {
+                                log::warn!("Database cleanup exceeded 10s; continuing exit")
+                            }
                         }
                     } else {
                         log::warn!(
@@ -1983,5 +2206,6 @@ pub fn run() {
                 });
                 log::info!("Application cleanup complete");
             }
+            _ => {}
         });
 }

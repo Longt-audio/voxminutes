@@ -28,7 +28,7 @@
 
 [GitHub Releases（备用源）](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS 版（即将上线）](#macos-版即将上线) · [查看源码](https://github.com/Longt-audio/voxminutes)
 
-<sub>**免费 · 本地使用无需注册 · 约 65 MB · AGPL-3.0 开源** &nbsp;|&nbsp; 🪟 Windows 10 / 11（正式支持）· 🍎 macOS 即将上线 · 🐧 Linux 计划中 — [去 issue 投票](https://github.com/Longt-audio/voxminutes/issues)帮我们排优先级</sub>
+<sub>**免费 · 本地使用无需注册 · 约 66 MB · AGPL-3.0 开源** &nbsp;|&nbsp; 🪟 Windows 10 / 11（正式支持）· 🍎 macOS 即将上线 · 🐧 Linux 计划中 — [去 issue 投票](https://github.com/Longt-audio/voxminutes/issues)帮我们排优先级</sub>
 
 <img src="docs/assets/readme/chinese.gif" alt="VoxMinutes 实时转写与翻译演示" width="860" />
 
@@ -38,7 +38,9 @@
 
 ---
 
-> ## 🚀 v0.2.2 已发布 · Now Available
+> ## 🚀 v0.2.3 已发布 · Now Available
+>
+> 停止录音后先看文字稿，音频在后台保存。新增五种主题和千问云端模型，升级保留积分。
 >
 > 0.2.0 起的核心能力：**把云端优质模型接进应用、把字幕浮到桌面上、把免费和付费彻底分开。**
 >
@@ -96,11 +98,11 @@ VoxMinutes 是一款**本地优先**的桌面会议助手（Windows，Tauri 2）
 <a id="macos-版即将上线"></a>
 
 > **关于 macOS 版**：目前**只有 Windows 版可以下载**，macOS 版仍在开发中、**尚未提供安装包**。
-> 官网与 Releases 上任何标着 macOS 的入口在正式上线前都不应被当作可用下载；上线后我们会同时更新本 README、[官网](https://voxmin.top) 与 [Releases](https://github.com/Longt-audio/voxminutes-releases/releases)。
+> 官网与 Releases 上任何标着 macOS 的入口在正式上线前都不应被当作可用下载；上线后我们会同时更新本 README、[官网](https://voxmin.top) 与 [Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)。
 
 **安装与首次使用：**
 
-1. 从**官网**下载 Windows 安装包（约 65 MB）并双击安装；也可以从 [Releases](https://github.com/Longt-audio/voxminutes-releases/releases) 下载
+1. 从**官网**下载 Windows 安装包（约 66 MB）并双击安装；也可以从 [Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest) 下载
 2. 启动后**新手指引**会自动弹出，引导你下载或导入 ASR 模型（必装）、翻译与总结模型（可选），或直接选云端模型跳过下载
 3. 选好麦克风与系统声音，点录音——文字实时出现，随时开启翻译与桌面字幕
 4. 结束后一键生成 AI 纪要；历史记录里可全文搜索、编辑、重新识别，导出 TXT / SRT / Markdown / PDF
@@ -256,7 +258,7 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 | 版本 | 目标 |
 |------|------|
 | v0.1.0 | 实时/离线转写、双引擎翻译、本地会议总结、历史与导出、模型下载/导入、首启引导 |
-| **v0.2.2（当前）** | **云端优质模型（可选）、桌面悬浮字幕、语音朗读、导入音频 / 合并录音、积分体系与新手指引重做** |
+| **v0.2.3（当前）** | 停止录音后先看文字稿，音频在后台保存。新增五种主题和千问云端模型，升级保留积分。 |
 | v0.3.0 | 划词翻译、按键实时传译、实时摘要、本地说话人分离 |
 | 未来 | macOS / Linux 版、团队协作 |
 
