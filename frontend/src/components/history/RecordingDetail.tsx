@@ -28,6 +28,9 @@ import {
   parseMissingRanges,
   recoveryFailureMessageKey,
   selectDetailRecoveryJob,
+  classifyQueueActionError,
+  queueActionErrorMessageKey,
+  requestStartupRecoveryRefresh,
 } from '@/lib/retranscriptionQueue'
 import { RecordingAudioPlayer, type RecordingAudioPlayerHandle } from './RecordingAudioPlayer'
 
@@ -333,7 +336,8 @@ export function RecordingDetail({
     } catch (e) {
       // A recovery_conflict keeps the sidecar entry visible (official draft
       // changed/user edits preserved); stale entries disappear on refresh.
-      toast.error(t[recoveryFailureMessageKey(e)])
+      toast.error(t[classifyQueueActionError(e) ? queueActionErrorMessageKey(e) : recoveryFailureMessageKey(e)])
+      requestStartupRecoveryRefresh(e)
       setRecoveryRefreshTick((v) => v + 1)
       onChanged()
     } finally {

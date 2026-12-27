@@ -65,7 +65,7 @@ interface RetranscriptionState {
   partialComplete: (r: RetranscriptionPartialComplete) => void
   /** Queue recovery/abandon action changed persisted results; refresh history. */
   notifyQueueChanged: (recordingId?: string) => void
-  /** 传 id 时仅清理匹配任务；不传为调用方明确要求强制复位 */
+  /** 传 id 时仅清理当前仍在进行的同 id 任务（其他任务或已复位状态不动）；不传为强制复位 */
   conclude: (meetingId?: string) => void
   /** 批量取消只清理命中的当前任务，由调用方统一展示一次 toast */
   concludeMany: (meetingIds: string[]) => void
@@ -201,7 +201,7 @@ export const useRetranscriptionStore = create<RetranscriptionState>((set) => ({
 
   conclude: (meetingId) =>
     set((s) => {
-      if (meetingId && s.meetingId && s.meetingId !== meetingId) return s
+      if (meetingId && s.meetingId !== meetingId) return s
       return {
         meetingId: null,
         progress: null,

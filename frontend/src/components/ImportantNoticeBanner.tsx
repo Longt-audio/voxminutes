@@ -23,15 +23,39 @@ function hashText(s: string): string {
   return `h${h}`
 }
 
+/**
+ * 公告结果防旧覆盖判定（纯函数，便于单测）：
+ * 1) 只接受最新一代请求（seq === latestSeq）的结果，丢弃慢到的旧请求；
+ * 2) 非空新公告若 updated_at 严格早于当前公告的 updated_at，视为旧快照，不覆盖；
+ * 3) 空 text 代表后台撤回，最新一代请求中始终放行（不被更新时间比较挡住）。
+ */
+export function shouldApplyNoticeUpdate(
+  prev: { text: string; updated_at?: string | null } | null,
+  next: { text: string; updated_at?: string | null },
+  seq: number,
+  latestSeq: number
+): boolean {
+  if (seq !== latestSeq) return false
+  const nextText = next && typeof next.text === 'string' ? next.text.trim() : ''
+  if (!nextText) return true
+  if (!prev || typeof prev.text !== 'string' || !prev.text.trim()) return true
+  const prevAt = Date.parse(prev.updated_at || '')
+  const nextAt = Date.parse(next.updated_at || '')
+  if (Number.isFinite(prevAt) && Number.isFinite(nextAt) && nextAt < prevAt) return false
+  return true
+}
+
 /** 重要信息推送横幅：客户端定时轮询网关 important-notice，text 非空才显示在页面顶部。
- *  关闭 X：按 updated_at（或文本指纹）持久记住，同一条内容不再弹出；
+ *  关闭 X：按 updated_at（或原始文本指纹）持久记住，同一条内容不再弹出；
  *  空 text / 拉取失败 / 网关未配置 → 完全不渲染（不占位）。 */
 export function ImportantNoticeBanner() {
   const t = useMessages()
   const lang = useLanguageStore((s) => s.language)
   const [notice, setNotice] = useState<ImportantNotice | null>(null)
   const [dismissed, setDismissed] = useState<string | null>(null)
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const noticeRef = useRef<ImportantNotice | null>(null)
+  const pollSeqRef = useRef(0)
+  const mountedRef = useRef(true)
 
   useEffect(() => {
     try {
@@ -42,27 +66,47 @@ export function ImportantNoticeBanner() {
   }, [])
 
   const poll = useCallback(async () => {
+    const seq = ++pollSeqRef.current
     try {
-      const res = await fetchImportantNotice(lang)
-      // text 为空串 = 后台撤下，不再显示
-      setNotice(res.text.trim() ? res : null)
+      // 不带 lang 拉取原始五段（或四段）原文，展示时按当前界面语言本地切分：
+      // 切换语言立即生效，不会因某语言请求失败而残留先前单语结果。
+      const res = await fetchImportantNotice()
+      if (!mountedRef.current || seq !== pollSeqRef.current) return
+      if (shouldApplyNoticeUpdate(noticeRef.current, res, seq, pollSeqRef.current)) {
+        // text 为空串 = 后台撤下，不再显示
+        const next = res && typeof res.text === 'string' && res.text.trim() ? res : null
+        noticeRef.current = next
+        setNotice(next)
+      }
     } catch {
-      // 网关未配置/不可达：保持现状，静默忽略
+      // 网关未配置/不可达：保持现状（本地仍按新语言切分已有原文），静默忽略
     }
-  }, [lang])
+  }, [])
 
-  // 启动时先拉一次 + 定时轮询（语言切换时以新语言重拉）
   useEffect(() => {
-    void poll()
-    timerRef.current = setInterval(() => void poll(), POLL_INTERVAL_MS)
+    mountedRef.current = true
     return () => {
-      if (timerRef.current) clearInterval(timerRef.current)
+      mountedRef.current = false
+      pollSeqRef.current += 1
+    }
+  }, [])
+
+  // 定时轮询只随挂载建立一次：切换语言不销毁重建定时器，也不遗留旧定时器
+  useEffect(() => {
+    const timer = setInterval(() => void poll(), POLL_INTERVAL_MS)
+    return () => {
+      clearInterval(timer)
     }
   }, [poll])
 
+  // 启动与切换语言时立即校验一次原文（本地切分本身已即时随 lang 更新）
+  useEffect(() => {
+    void poll()
+  }, [lang, poll])
+
   if (!notice) return null
 
-  // 不带 lang 时网关可能返回「中文|English|한국어|日本語[|繁體中文]」，本地兜底切分
+  // 原始「中文|English|한국어|日本語[|繁體中文]」按当前界面语言本地切分；单段原文原样显示
   const text = pickLangSegment(notice.text, lang)
   if (!text) return null
 

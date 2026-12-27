@@ -16,6 +16,11 @@ import {
   snapshotMergeSources,
   type MergeArchiveSource,
 } from '@/lib/mergeArchive'
+import {
+  classifyQueueActionError,
+  queueActionErrorMessageKey,
+  requestStartupRecoveryRefresh,
+} from '@/lib/retranscriptionQueue'
 
 interface MergeDialogProps {
   open: boolean
@@ -85,7 +90,13 @@ export function MergeDialog({ open, onOpenChange, recordings, onMerged }: MergeD
       onOpenChange(false)
       onMerged(result.id)
     } catch (e) {
-      toast.error(t.histMergeFailed.replace('{error}', e instanceof Error ? e.message : String(e)))
+      if (classifyQueueActionError(e)) {
+        // Source recordings may be isolated/busy or queue recovering; never dump raw paths.
+        toast.error(t[queueActionErrorMessageKey(e, 'histQueueActionFailed')])
+        requestStartupRecoveryRefresh(e)
+      } else {
+        toast.error(t.histMergeFailed.replace('{error}', e instanceof Error ? e.message : String(e)))
+      }
     } finally {
       setMerging(false)
     }

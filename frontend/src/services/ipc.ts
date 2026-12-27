@@ -47,6 +47,9 @@ import type {
   TtsSynthesisResult,
   MergedRecordingResult,
 } from '@/types'
+import type { StartupRecoveryStatus } from '@/lib/retranscriptionQueue'
+
+export type { StartupRecoveryStatus } from '@/lib/retranscriptionQueue'
 
 // ── 事件监听安全包装 ──────────────────────────────────────────────────────────
 // Tauri 的 listen 返回的 unlisten 是 async 函数，重复调用（React StrictMode 双
@@ -707,6 +710,16 @@ export async function getRetranscriptionQueue(): Promise<RetranscriptionQueueJob
   return invoke<RetranscriptionQueueJob[]>('get_retranscription_queue')
 }
 
+/** 启动队列恢复状态：checking / recovering / ready / failed（未 ready 前端不得显示空闲）。 */
+export async function getStartupRecoveryStatus(): Promise<StartupRecoveryStatus> {
+  return invoke<StartupRecoveryStatus>('get_startup_recovery_status')
+}
+
+/** 启动恢复失败后手动重试（无参数）。 */
+export async function retryStartupRecovery(): Promise<void> {
+  return invoke('retry_startup_recovery')
+}
+
 export function onRetranscriptionQueueUpdated(
   callback: (update: RetranscriptionQueueUpdate) => void
 ): Promise<UnlistenFn> {
@@ -733,12 +746,14 @@ export async function enqueueSelectedRetranscriptions(
   })
 }
 
+/** 0.2.4 起可能返回 { enqueued, skipped, results? } 以展示跳过原因；兼容旧版仅返回数量。 */
 export async function enqueueUntranscribedRecordings(
   model?: string | null,
   provider?: string | null,
   language?: string | null
-): Promise<number> {
-  return invoke<number>('enqueue_untranscribed_recordings', {
+): Promise<number | RetranscriptionEnqueueResult> {
+  return invoke<number | RetranscriptionEnqueueResult>('enqueue_untranscribed_recordings', {
+    detailed: true,
     model: model ?? null,
     provider: provider ?? null,
     language: language && language !== '' ? language : 'auto',

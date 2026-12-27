@@ -12,6 +12,9 @@ pub struct OrphanRecoveryOutcome {
     pub title: String,
     pub chunk_count: u32,
     pub audio_recovered: bool,
+    // A validated source can fail to encode or replace a busy output. The
+    // environment can change without any change to the source fingerprint.
+    retryable_output_error: bool,
     pub status: String,
 }
 
@@ -80,62 +83,81 @@ fn record_isolated_issue(
     });
 }
 
-pub async fn recover_orphan_recordings_report<R: Runtime>(
-    app: AppHandle<R>,
-) -> OrphanRecoveryReport {
-    let base = crate::audio::recording_preferences::resolved_recordings_folder(&app).await;
+/// Resolve the recordings root and DB pool shared by startup scans. Returns
+/// `Ok(None)` when the root does not exist yet (normal first-run "no work"
+/// state) and `Err(message)` for GLOBAL preconditions (root IO / AppState).
+async fn orphan_scan_context<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Option<(SqlitePool, PathBuf)>, String> {
+    let base = crate::audio::recording_preferences::resolved_recordings_folder(app).await;
     match std::fs::metadata(&base) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
             let message = format!("recordings root is not a directory: {}", base.display());
             warn!("孤儿录音恢复：{}", message);
-            let mut report = OrphanRecoveryReport::default();
-            push_global_transient(&mut report, message);
-            return report;
+            return Err(message);
         }
         // 首次启动/尚未录音时目录可能不存在：这是正常的“无工作”状态。
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return OrphanRecoveryReport::default()
+            return Ok(None);
         }
         Err(error) => {
             let message = format!("cannot stat recordings root {}: {error}", base.display());
             warn!("孤儿录音恢复：{}", message);
-            let mut report = OrphanRecoveryReport::default();
-            push_global_transient(&mut report, message);
-            return report;
+            return Err(message);
         }
     }
     // 数据库/AppState 尚未就绪时不得猜测或改写任何完成状态；保留材料下次再试。
     let Some(state) = app.try_state::<crate::state::AppState>() else {
         warn!("孤儿录音恢复：数据库尚未就绪，保留全部恢复材料等待下次启动");
-        let mut report = OrphanRecoveryReport::default();
-        push_global_transient(
-            &mut report,
-            "database state is not ready for orphan recording recovery".to_string(),
-        );
-        return report;
+        return Err("database state is not ready for orphan recording recovery".to_string());
     };
-    let pool = state.db_manager.pool().clone();
-    let report = recover_orphan_recordings_report_in(&pool, &base).await;
-    if !report.outcomes.is_empty() {
-        info!(
-            "🧩 孤儿录音恢复扫描：{} 条待处理记录",
-            report.outcomes.len()
-        );
-        let payload = serde_json::json!({
-            "count": report.outcomes.len(),
-            "recordings": report.outcomes
-                .iter()
-                .map(|o| serde_json::json!({
-                    "title": o.title,
-                    "folder_path": o.folder,
-                    "status": o.status,
-                    "audio_recovered": o.audio_recovered,
-                }))
-                .collect::<Vec<_>>(),
-        });
-        let _ = app.emit("orphan-recordings-recovered", payload);
+    Ok(Some((state.db_manager.pool().clone(), base)))
+}
+
+/// Emit the existing recovery event shape so UI history listeners refresh
+/// identically whether items were recovered in the legacy full scan or in the
+/// phased per-item startup worker. No-op when `outcomes` is empty.
+pub(crate) fn emit_orphan_recovered_event<R: Runtime>(
+    app: &AppHandle<R>,
+    outcomes: &[OrphanRecoveryOutcome],
+) {
+    if outcomes.is_empty() {
+        return;
     }
+    info!(
+        "🧩 孤儿录音恢复扫描：{} 条待处理记录",
+        outcomes.len()
+    );
+    let payload = serde_json::json!({
+        "count": outcomes.len(),
+        "recordings": outcomes
+            .iter()
+            .map(|o| serde_json::json!({
+                "title": o.title,
+                "folder_path": o.folder,
+                "status": o.status,
+                "audio_recovered": o.audio_recovered,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let _ = app.emit("orphan-recordings-recovered", payload);
+}
+
+pub async fn recover_orphan_recordings_report<R: Runtime>(
+    app: AppHandle<R>,
+) -> OrphanRecoveryReport {
+    let (pool, base) = match orphan_scan_context(&app).await {
+        Ok(Some(context)) => context,
+        Ok(None) => return OrphanRecoveryReport::default(),
+        Err(message) => {
+            let mut report = OrphanRecoveryReport::default();
+            push_global_transient(&mut report, message);
+            return report;
+        }
+    };
+    let report = recover_orphan_recordings_report_in(&pool, &base).await;
+    emit_orphan_recovered_event(&app, &report.outcomes);
     report
 }
 
@@ -170,30 +192,8 @@ pub(crate) async fn recover_orphan_recordings_report_in(
     };
 
     for folder in dirs {
-        match try_recover_one(pool, &folder).await {
-            Ok(Some(outcome)) => {
-                if outcome.status != "completed" {
-                    let reason = format!(
-                        "{}: recovery inputs incomplete, corrupt or conflicting; kept recoverable",
-                        outcome.folder
-                    );
-                    report.hard_failures.push(reason.clone());
-                    record_isolated_issue(&mut report, &outcome.folder, reason, true);
-                }
-                report.outcomes.push(outcome);
-            }
-            Ok(None) => {}
-            Err(RecoveryFailure::Transient(e)) => {
-                report.transient_errors.push(e.clone());
-                report.item_transient_errors.push(e.clone());
-                record_isolated_issue(&mut report, &folder.to_string_lossy(), e, false);
-            }
-            Err(RecoveryFailure::Global(e)) => push_global_transient(&mut report, e),
-            Err(RecoveryFailure::Hard(e)) => {
-                report.hard_failures.push(e.clone());
-                record_isolated_issue(&mut report, &folder.to_string_lossy(), e, true);
-            }
-        }
+        let result = try_recover_one(pool, &folder).await;
+        record_single_folder_result(&mut report, &folder, result);
     }
     if report.outcomes.is_empty()
         && report.transient_errors.is_empty()
@@ -214,6 +214,294 @@ pub(crate) async fn recover_orphan_recordings_in(
         .outcomes
 }
 
+fn record_single_folder_result(
+    report: &mut OrphanRecoveryReport,
+    folder: &Path,
+    result: Result<Option<OrphanRecoveryOutcome>, RecoveryFailure>,
+) {
+    match result {
+        Ok(Some(outcome)) => {
+            if outcome.retryable_output_error {
+                let reason = format!("{}: output temporarily unavailable after source validation", outcome.folder);
+                report.transient_errors.push(reason.clone());
+                report.item_transient_errors.push(reason.clone());
+                record_isolated_issue(report, &outcome.folder, reason, false);
+            } else if outcome.status != "completed" {
+                let reason = format!(
+                    "{}: recovery inputs incomplete, corrupt or conflicting; kept recoverable",
+                    outcome.folder
+                );
+                report.hard_failures.push(reason.clone());
+                record_isolated_issue(report, &outcome.folder, reason, true);
+            }
+            report.outcomes.push(outcome);
+        }
+        Ok(None) => {}
+        Err(RecoveryFailure::Transient(e)) => {
+            report.transient_errors.push(e.clone());
+            report.item_transient_errors.push(e.clone());
+            record_isolated_issue(report, &folder.to_string_lossy(), e, false);
+        }
+        Err(RecoveryFailure::Global(e)) => push_global_transient(report, e),
+        Err(RecoveryFailure::Hard(e)) => {
+            report.hard_failures.push(e.clone());
+            record_isolated_issue(report, &folder.to_string_lossy(), e, true);
+        }
+    }
+}
+
+/// Run `try_recover_one` for exactly ONE folder (used by the phased startup
+/// worker after queue init). Classification and error semantics are shared
+/// verbatim with the legacy full scan; other folders are never touched.
+pub(crate) async fn recover_single_orphan_folder(
+    pool: &SqlitePool,
+    folder: &Path,
+) -> OrphanRecoveryReport {
+    let mut report = OrphanRecoveryReport::default();
+    let result = try_recover_one(pool, folder).await;
+    record_single_folder_result(&mut report, folder, result);
+    report
+}
+
+/// Lightweight metadata for a candidate directory identified before any
+/// `try_recover_one` synthesis runs.
+#[derive(Debug, Clone)]
+pub(crate) struct OrphanRecoveryCandidate {
+    pub folder: PathBuf,
+    pub folder_key: String,
+}
+
+/// Read-only pre-inventory result for phased startup.
+///
+/// * `candidates`: folders that need a recovery attempt and have no unchanged
+///   prior failure fingerprint; isolate temporarily, then attempt serially in
+///   the background after queue init.
+/// * `known_failed`: previously failed permanently with identical recovery
+///   inputs; isolate as failed and do NOT re-synthesize on this startup.
+/// * `intake_failed`: intake hard / item-transient failures (e.g. malformed
+///   `metadata.json`); isolate immediately, count as failed, no synthesis.
+/// * `global_transient_errors`: root / DB lookup failures; caller applies the
+///   existing bounded global retry before queue init.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OrphanInventoryReport {
+    pub candidates: Vec<OrphanRecoveryCandidate>,
+    pub known_failed: Vec<OrphanRecoveryCandidate>,
+    pub intake_failed: Vec<OrphanRecoveryCandidate>,
+    pub hard_failures: Vec<String>,
+    pub item_transient_errors: Vec<String>,
+    pub global_transient_errors: Vec<String>,
+}
+
+/// App-level pre-inventory (read-only; never synthesizes audio or writes files).
+pub(crate) async fn inventory_orphan_recovery_for_app<R: Runtime>(
+    app: &AppHandle<R>,
+) -> OrphanInventoryReport {
+    match orphan_scan_context(app).await {
+        Ok(Some((pool, base))) => inventory_orphan_recovery_in(&pool, &base).await,
+        Ok(None) => OrphanInventoryReport::default(),
+        Err(message) => OrphanInventoryReport {
+            global_transient_errors: vec![message],
+            ..Default::default()
+        },
+    }
+}
+
+// A user can start recording before startup inventory finishes. Never treat a
+// recording created by this process as an orphan during that scan.
+static NEW_FOLDERS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn exclude_new_recording(folder: &Path) {
+    if !super::retranscription_queue::is_queue_ready() {
+        NEW_FOLDERS.lock().unwrap_or_else(|e| e.into_inner()).push(folder.to_owned());
+    }
+}
+
+pub(crate) async fn inventory_orphan_recovery_in(
+    pool: &SqlitePool,
+    base: &Path,
+) -> OrphanInventoryReport {
+    let mut report = OrphanInventoryReport::default();
+    let mut dirs = Vec::new();
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.global_transient_errors.push(format!("recordings directory unavailable: {e}"));
+            return report;
+        }
+    };
+    for entry in entries {
+        match entry.and_then(|entry| Ok((entry.file_type()?, entry))) {
+            Ok((kind, entry)) if kind.is_dir() && entry.file_name() != ".archive" => dirs.push(entry.path()),
+            Ok(_) => {}
+            Err(e) => report.global_transient_errors.push(format!("recording entry unavailable: {e}")),
+        }
+    }
+    let mut cleanup = Vec::new();
+    dirs.sort();
+
+    for folder in dirs {
+        let folder_key = folder.to_string_lossy().to_string();
+        let candidate = OrphanRecoveryCandidate {
+            folder: folder.clone(),
+            folder_key: folder_key.clone(),
+        };
+        let intake = inspect_recovery_intake(pool, &folder).await;
+        if NEW_FOLDERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&folder) {
+            continue;
+        }
+        match intake {
+            Ok(RecoveryIntake::Skip) => {}
+            Ok(RecoveryIntake::Candidate(info)) => {
+                let fingerprint = recovery_input_fingerprint(&folder, &info.meta);
+                let stored = info
+                    .meta
+                    .get(STARTUP_RECOVERY_FINGERPRINT_KEY)
+                    .and_then(|v| v.as_str());
+                if stored == Some(fingerprint.as_str()) {
+                    report.known_failed.push(candidate);
+                } else if info.cleanup_only {
+                    // Residual checkpoints still need validation before cleanup.
+                    // Resolve these before long orphan audio synthesis.
+                    cleanup.push(candidate);
+                } else {
+                    report.candidates.push(candidate);
+                }
+            }
+            Err(RecoveryFailure::Hard(message)) => {
+                report.hard_failures.push(message);
+                report.intake_failed.push(candidate);
+            }
+            Err(RecoveryFailure::Transient(message)) => {
+                report.item_transient_errors.push(message);
+                report.intake_failed.push(candidate);
+            }
+            Err(RecoveryFailure::Global(message)) => {
+                report.global_transient_errors.push(message);
+            }
+        }
+    }
+    cleanup.append(&mut report.candidates);
+    report.candidates = cleanup;
+    report
+}
+
+pub(crate) const STARTUP_RECOVERY_FINGERPRINT_KEY: &str =
+    "startup_recovery_failure_fingerprint";
+
+fn file_stamp(path: &Path) -> (u64, u128) {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (meta.len(), mtime)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Fingerprint of recovery-relevant inputs at rest. Excludes volatile metadata
+/// fields written by the recovery attempt itself (`recovery_error`, timestamps,
+/// `history_commit_state`) and excludes `metadata.json` mtime, so a failed
+/// attempt leaves a stable fingerprint that matches the next startup inventory.
+fn recovery_input_fingerprint(folder: &Path, meta: &serde_json::Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "orphan-startup-fingerprint-v2".hash(&mut hasher);
+    folder.file_name().map(|n| n.to_string_lossy()).hash(&mut hasher);
+    for key in [
+        "status",
+        "audio_mode",
+        "has_audio",
+        "audio_file",
+        "audio_samples",
+        "sample_rate",
+        "duration_source",
+        "duration_seconds",
+        "transcript_file",
+    ] {
+        key.hash(&mut hasher);
+        meta.get(key)
+            .unwrap_or(&serde_json::Value::Null)
+            .to_string()
+            .hash(&mut hasher);
+    }
+    file_stamp(&folder.join("transcripts.json")).hash(&mut hasher);
+    file_stamp(&folder.join("audio.mp4")).hash(&mut hasher);
+    let checkpoints_dir = folder.join(".checkpoints");
+    let mut entries: Vec<(String, bool, u64, u128)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&checkpoints_dir) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let len = entry.metadata().ok().map(|m| m.len()).unwrap_or(0);
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            entries.push((
+                entry.file_name().to_string_lossy().to_string(),
+                path.is_dir(),
+                len,
+                mtime,
+            ));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Persist the failure fingerprint into an existing valid `metadata.json` so
+/// the next startup can isolate the unchanged failed folder without repeating
+/// long audio synthesis. Best-effort: never creates `metadata.json` and never
+/// touches malformed metadata; all recovery materials are left intact.
+pub(crate) fn remember_startup_failure_fingerprint(folder: &Path) {
+    let metadata_path = folder.join("metadata.json");
+    let Ok(raw) = std::fs::read_to_string(&metadata_path) else {
+        return;
+    };
+    let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    if !meta.is_object() {
+        return;
+    }
+    // Checkpoint readers may report a sharing violation as invalid data.
+    // Never memoize such a failure based on size/mtime alone.
+    match std::fs::read_dir(folder.join(".checkpoints")) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else { return };
+                let Ok(kind) = entry.file_type() else { return };
+                if kind.is_file() && std::fs::File::open(entry.path()).is_err() {
+                    return;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let fingerprint = recovery_input_fingerprint(folder, &meta);
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert(
+            STARTUP_RECOVERY_FINGERPRINT_KEY.to_string(),
+            serde_json::Value::String(fingerprint),
+        );
+    }
+    if let Err(e) = write_metadata_atomic(folder, &meta) {
+        warn!(
+            "孤儿恢复：记录失败指纹失败（不影响隔离与原件保留）: {}",
+            e
+        );
+    }
+}
+
 fn metadata_deleted(meta: &serde_json::Value) -> bool {
     matches!(
         meta.get("status").and_then(|s| s.as_str()),
@@ -229,13 +517,34 @@ async fn history_row_count(pool: &SqlitePool, folder_path: &str) -> Result<i64, 
         .await
 }
 
-async fn try_recover_one(
+struct RecoveryIntakeInfo {
+    meta: serde_json::Value,
+    folder_str: String,
+    chunk_count: u32,
+    audio_path: PathBuf,
+    audio_exists: bool,
+    is_completed: bool,
+    text_only: bool,
+    audio_mode_text_only: bool,
+    cleanup_only: bool,
+}
+
+enum RecoveryIntake {
+    Skip,
+    Candidate(RecoveryIntakeInfo),
+}
+
+/// Cheap, side-effect-free pre-check shared by pre-inventory and
+/// `try_recover_one`. Mirrors every early `Ok(None)` return and intake error of
+/// `try_recover_one` so inventory never isolates or defers a folder that legacy
+/// recovery would leave untouched, and never misses one it would process.
+async fn inspect_recovery_intake(
     pool: &SqlitePool,
     folder: &Path,
-) -> Result<Option<OrphanRecoveryOutcome>, RecoveryFailure> {
+) -> Result<RecoveryIntake, RecoveryFailure> {
     let metadata_path = folder.join("metadata.json");
-    if !metadata_path.exists() {
-        return Ok(None);
+    if !metadata_path.try_exists().map_err(|e| RecoveryFailure::Transient(format!("metadata inaccessible: {e}")))? {
+        return Ok(RecoveryIntake::Skip);
     }
     let raw = std::fs::read_to_string(&metadata_path).map_err(|e| {
         RecoveryFailure::Hard(format!(
@@ -243,14 +552,14 @@ async fn try_recover_one(
             folder.display()
         ))
     })?;
-    let mut meta: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+    let meta: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
         RecoveryFailure::Hard(format!(
             "解析 metadata.json 失败（{}）: {e}",
             folder.display()
         ))
     })?;
     if metadata_deleted(&meta) {
-        return Ok(None);
+        return Ok(RecoveryIntake::Skip);
     }
     let previous_status = meta
         .get("status")
@@ -262,7 +571,7 @@ async fn try_recover_one(
         Some("recording" | "recoverable" | "error")
     );
     if !is_completed && !is_incomplete {
-        return Ok(None);
+        return Ok(RecoveryIntake::Skip);
     }
 
     let checkpoints_dir = folder.join(".checkpoints");
@@ -270,7 +579,9 @@ async fn try_recover_one(
     let has_inputs = chunk_count > 0;
     let folder_str = folder.to_string_lossy().to_string();
     let audio_path = folder.join("audio.mp4");
-    let audio_exists = audio_path.exists();
+    let audio_exists = audio_path.try_exists().map_err(|e| {
+        RecoveryFailure::Transient(format!("audio path unavailable ({:?})", e.kind()))
+    })?;
     let audio_file_empty = meta
         .get("audio_file")
         .and_then(|v| v.as_str())
@@ -305,25 +616,57 @@ async fn try_recover_one(
     if text_only {
         // 历史已存在且无 pending：已收敛，无需每次启动改写。
         if history_exists && !pending {
-            return Ok(None);
+            return Ok(RecoveryIntake::Skip);
         }
     } else if is_completed {
         if !audio_exists && !has_inputs {
             // completed 声称有音频，却没有成品也没有检查点：不确定状态，保持原样。
-            return Ok(None);
+            return Ok(RecoveryIntake::Skip);
         }
         // 已完成目录只在三种未收敛情形下继续处理：
         // 待写库标记、残留检查点（清理重试）、历史行缺失。
         if !pending && !has_inputs && history_exists {
-            return Ok(None);
+            return Ok(RecoveryIntake::Skip);
         }
     } else if !has_inputs {
         // recoverable/recording 且无任何检查点输入：不确定，保持原状态和证据。
-        return Ok(None);
+        return Ok(RecoveryIntake::Skip);
     }
     // 已完成、历史已存在、无 pending：只剩清理重试。若残余检查点无法验证，
     // 保持原 completed 状态不变（只推迟清理），不要把用户看到的完成录音降级。
     let cleanup_only = is_completed && !pending && history_exists && audio_exists;
+
+    Ok(RecoveryIntake::Candidate(RecoveryIntakeInfo {
+        meta,
+        folder_str,
+        chunk_count,
+        audio_path,
+        audio_exists,
+        is_completed,
+        text_only,
+        audio_mode_text_only,
+        cleanup_only,
+    }))
+}
+
+async fn try_recover_one(
+    pool: &SqlitePool,
+    folder: &Path,
+) -> Result<Option<OrphanRecoveryOutcome>, RecoveryFailure> {
+    let RecoveryIntakeInfo {
+        mut meta,
+        folder_str,
+        chunk_count,
+        audio_path,
+        audio_exists,
+        is_completed,
+        text_only,
+        audio_mode_text_only,
+        cleanup_only,
+    } = match inspect_recovery_intake(pool, folder).await? {
+        RecoveryIntake::Skip => return Ok(None),
+        RecoveryIntake::Candidate(info) => info,
+    };
 
     let title = meta
         .get("meeting_name")
@@ -387,6 +730,7 @@ async fn try_recover_one(
             obj.insert("recovered_at".to_string(), serde_json::json!(now));
             obj.insert("completed_at".to_string(), serde_json::json!(now));
             obj.remove("recovery_error");
+            obj.remove(STARTUP_RECOVERY_FINGERPRINT_KEY);
         }
         write_metadata_atomic(folder, &meta).map_err(|e| RecoveryFailure::Transient(e))?;
         let duration_ms = text_duration.map(|secs| (secs * 1000.0).round() as i64);
@@ -417,6 +761,7 @@ async fn try_recover_one(
             title,
             chunk_count,
             audio_recovered: false,
+            retryable_output_error: false,
             status: "completed".to_string(),
         }));
     }
@@ -428,11 +773,19 @@ async fn try_recover_one(
     let mut audio_samples: Option<u64> = None;
     let mut sample_rate: Option<u32> = None;
     let mut recovery_error = None;
+    let mut retryable_output_error = false;
 
     // 旧版 metadata.duration_seconds 可能是转写末句估算；仅当下界提示使用。
     let mut evidence =
         crate::audio::incremental_saver::audio_duration_evidence_from_metadata_value(&meta);
     evidence.add_lower_bound_hint(text_hint);
+    // An exclusive lock can affect a finished output even if there are no
+    // WAV inputs. Preserve the pending marker and the original DB state.
+    if audio_exists {
+        std::fs::File::open(&audio_path).map_err(|e| {
+            RecoveryFailure::Transient(format!("existing audio inaccessible ({:?})", e.kind()))
+        })?;
+    }
     let checkpoint_state =
         crate::audio::incremental_saver::verified_checkpoint_sample_evidence(folder);
 
@@ -526,8 +879,14 @@ async fn try_recover_one(
                                 }
                             }
                         }
-                        Ok(status) => recovery_error = Some(status.message),
-                        Err(e) => recovery_error = Some(e.to_string()),
+                        Ok(status) => {
+                            retryable_output_error = true;
+                            recovery_error = Some(status.message);
+                        }
+                        Err(e) => {
+                            retryable_output_error = true;
+                            recovery_error = Some(e.to_string());
+                        }
                     }
                 }
             }
@@ -559,10 +918,12 @@ async fn try_recover_one(
                             );
                         }
                     },
-                    Err(e) => {
-                        recovery_error = Some(format!("existing audio.mp4 is invalid: {e}"));
-                        warn!("孤儿恢复：已有成品损坏，将尝试从分片重建：{}", e);
-                    }
+                    // Validation may race a new file lock or a temporary
+                    // decoder failure. No alternate input exists. Downgrading
+                    // to recoverable here would skip the next startup scan.
+                    Err(_) => return Err(RecoveryFailure::Transient(
+                        "finished audio could not be read or decoded; pending history retained".into(),
+                    )),
                 }
             } else {
                 recovery_error =
@@ -572,6 +933,11 @@ async fn try_recover_one(
     }
 
     if !audio_recovered && cleanup_only {
+        if retryable_output_error {
+            return Err(RecoveryFailure::Transient(
+                "validated checkpoints retained; output unavailable during cleanup".into(),
+            ));
+        }
         return Err(RecoveryFailure::Hard(format!(
             "{}: completed recording's audio could not be verified for cleanup; state preserved: {}",
             folder.display(),
@@ -593,6 +959,7 @@ async fn try_recover_one(
     };
 
     if let Some(obj) = meta.as_object_mut() {
+        obj.remove(STARTUP_RECOVERY_FINGERPRINT_KEY);
         obj.insert("status".to_string(), serde_json::json!(save_status));
         if audio_recovered {
             obj.insert(
@@ -621,6 +988,7 @@ async fn try_recover_one(
             obj.insert("recovered_at".to_string(), serde_json::json!(now));
             obj.insert("completed_at".to_string(), serde_json::json!(now));
             obj.remove("recovery_error");
+            obj.remove(STARTUP_RECOVERY_FINGERPRINT_KEY);
         } else {
             // 失败分支只更新 status / recovery_error。绝不移除
             // audio_samples / duration_source / sample_rate / duration_seconds /
@@ -690,6 +1058,7 @@ async fn try_recover_one(
         title,
         chunk_count,
         audio_recovered,
+        retryable_output_error,
         status: save_status.to_string(),
     }))
 }
@@ -1390,6 +1759,40 @@ mod tests {
 
         // restart twice: no second history row / segment, nothing left to do.
         assert!(recover_orphan_recordings_in(&pool, &base).await.is_empty());
+        assert_eq!(row_counts(&pool).await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn pending_output_without_checkpoints_retries_after_decode_becomes_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = open_pool(&temp.path().join("history.sqlite")).await;
+        let base = temp.path().join("recordings");
+        let folder = base.join("Rec_pending_only");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_transcripts(&folder, &[segment("seg_0", "synthetic", 0.0, 1.0, "")]);
+        let meta = serde_json::json!({
+            "status": "completed", "history_commit_state": "pending",
+            "audio_file": "audio.mp4", "duration_seconds": 1.0, "sample_rate": 48000
+        });
+        write_metadata(&folder, meta.clone());
+        let audio = folder.join("audio.mp4");
+        std::fs::write(&audio, b"not yet decodable").unwrap();
+        let report = recover_single_orphan_folder(&pool, &folder).await;
+        assert_eq!(report.item_transient_errors.len(), 1);
+        assert!(report.hard_failures.is_empty());
+        assert_eq!(report.isolated_folders.len(), 1);
+        assert_eq!(read_metadata(&folder), meta);
+        assert_eq!(row_counts(&pool).await, (0, 0));
+        assert_eq!(std::fs::read(&audio).unwrap(), b"not yet decodable");
+
+        std::fs::remove_file(&audio).unwrap();
+        encode_fixture_audio(&folder, 1.0).await;
+        let inv = inventory_orphan_recovery_in(&pool, &base).await;
+        assert_eq!(inv.candidates.len(), 1);
+        let report = recover_single_orphan_folder(&pool, &folder).await;
+        assert_eq!(report.outcomes[0].status, "completed");
+        assert_eq!(read_metadata(&folder)["history_commit_state"], "committed");
+        assert!(inventory_orphan_recovery_in(&pool, &base).await.candidates.is_empty());
         assert_eq!(row_counts(&pool).await, (1, 1));
     }
 
@@ -2634,5 +3037,176 @@ mod tests {
         assert!(restored.isolated_folders.is_empty());
         assert_eq!(row_counts(&pool).await, (1, 1));
         assert_eq!(read_metadata(&folder)["history_commit_state"], "committed");
+    }
+
+    #[test]
+    fn verified_source_with_busy_output_is_isolated_but_not_parked_across_restarts() {
+        let folder = Path::new("Rec_busy_output");
+        let mut report = OrphanRecoveryReport::default();
+        record_single_folder_result(&mut report, folder, Ok(Some(OrphanRecoveryOutcome {
+            folder: folder.to_string_lossy().into_owned(),
+            chunk_count: 2,
+            title: "synthetic".into(),
+            audio_recovered: false,
+            retryable_output_error: true,
+            status: "recoverable".into(),
+        })));
+        assert_eq!(report.item_transient_errors.len(), 1);
+        assert_eq!(report.isolated_folders.len(), 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert!(report.global_transient_errors.is_empty());
+        assert!(report.hard_failures.is_empty());
+    }
+
+    #[tokio::test]
+    async fn phased_inventory_and_failure_fingerprint_skip_unchanged_failed_on_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = open_pool(&temp.path().join("history.sqlite")).await;
+        let base = temp.path().join("recordings");
+
+        // Gap in checkpoint sequence -> Invalid sample evidence -> recoverable
+        // failure BEFORE any FFmpeg synthesis; inputs are preserved.
+        let gap = recording_dir(&base, "Rec_gap_fp");
+        let wav0 = write_checkpoint(&gap, "audio_chunk_000.recovery.wav", 1.0, 0.1).await;
+        let wav2 = write_checkpoint(&gap, "audio_chunk_002.recovery.wav", 1.0, 0.2).await;
+        write_transcripts(&gap, &[segment("seg_0", "缺片", 0.0, 1.0, "")]);
+        write_metadata(
+            &gap,
+            serde_json::json!({"status": "recoverable", "meeting_name": "缺片指纹"}),
+        );
+        let gap_key = gap.to_string_lossy().to_string();
+
+        let bad_meta = recording_dir(&base, "Rec_bad_meta_fp");
+        std::fs::write(bad_meta.join("metadata.json"), b"{not json").unwrap();
+        let bad_key = bad_meta.to_string_lossy().to_string();
+
+        let inv1 = inventory_orphan_recovery_in(&pool, &base).await;
+        assert!(inv1.global_transient_errors.is_empty());
+        assert_eq!(inv1.candidates.len(), 1, "{inv1:?}");
+        assert_eq!(inv1.candidates[0].folder_key, gap_key);
+        assert!(inv1.known_failed.is_empty());
+        assert_eq!(inv1.intake_failed.len(), 1);
+        assert_eq!(inv1.intake_failed[0].folder_key, bad_key);
+        assert_eq!(inv1.hard_failures.len(), 1);
+
+        let first = recover_single_orphan_folder(&pool, &gap).await;
+        assert_eq!(first.outcomes.len(), 1);
+        assert_eq!(first.outcomes[0].status, "recoverable");
+        assert!(!first.outcomes[0].audio_recovered);
+        assert_eq!(first.hard_failures.len(), 1);
+        assert_eq!(first.isolated_folders, vec![gap_key.clone()]);
+        assert_eq!(row_counts(&pool).await, (1, 1));
+
+        remember_startup_failure_fingerprint(&gap);
+        assert!(read_metadata(&gap)[STARTUP_RECOVERY_FINGERPRINT_KEY].is_string());
+        remember_startup_failure_fingerprint(&bad_meta);
+        assert_eq!(
+            std::fs::read_to_string(bad_meta.join("metadata.json")).unwrap(),
+            "{not json",
+            "malformed metadata must never be rewritten by fingerprint bookkeeping"
+        );
+
+        // Simulated restart: unchanged failed folder is known-failed (isolate
+        // without re-synthesizing), intake hard failure is isolated directly.
+        let inv2 = inventory_orphan_recovery_in(&pool, &base).await;
+        assert!(inv2.candidates.is_empty(), "{inv2:?}");
+        assert_eq!(inv2.known_failed.len(), 1);
+        assert_eq!(inv2.known_failed[0].folder_key, gap_key);
+        assert_eq!(inv2.intake_failed.len(), 1);
+        assert_eq!(inv2.intake_failed[0].folder_key, bad_key);
+
+        // Explicit retry still re-attempts the failed folder and is idempotent
+        // in history; materials stay untouched on repeated failure.
+        let retry = recover_single_orphan_folder(&pool, &gap).await;
+        assert_eq!(retry.outcomes.len(), 1);
+        assert_eq!(retry.outcomes[0].status, "recoverable");
+        assert_eq!(row_counts(&pool).await, (1, 1), "no duplicate history row/segment");
+        assert!(wav0.is_file() && wav2.is_file());
+        assert_eq!(read_metadata(&gap)["status"], "recoverable");
+
+        // Non-startup legacy full scan is unaffected by startup fingerprints.
+        let legacy = recover_orphan_recordings_report_in(&pool, &base).await;
+        assert_eq!(legacy.hard_failures.len(), 2, "{:?}", legacy.hard_failures);
+        assert_eq!(legacy.isolated_folders.len(), 2);
+        assert!(legacy.global_transient_errors.is_empty());
+
+        // Changing recovery inputs invalidates the failure fingerprint so the
+        // next automatic startup tries the folder again.
+        write_checkpoint(&gap, "audio_chunk_001.recovery.wav", 1.0, 0.15).await;
+        let inv3 = inventory_orphan_recovery_in(&pool, &base).await;
+        assert_eq!(inv3.candidates.len(), 1, "{inv3:?}");
+        assert_eq!(inv3.candidates[0].folder_key, gap_key);
+        assert!(inv3.known_failed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recover_single_orphan_folder_recovers_only_target_text_only_without_audio_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = open_pool(&temp.path().join("history.sqlite")).await;
+        let base = temp.path().join("recordings");
+
+        let make_pending_text = |name: &str| {
+            let folder = base.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            write_transcripts(&folder, &[segment("seg_0", name, 0.0, 2.0, "")]);
+            write_metadata(
+                &folder,
+                serde_json::json!({
+                    "status": "completed",
+                    "audio_file": "",
+                    "history_commit_state": "pending"
+                }),
+            );
+            folder
+        };
+        let p1 = make_pending_text("Rec_p1");
+        let p2 = make_pending_text("Rec_p2");
+        let p2_key = p2.to_string_lossy().to_string();
+
+        let healthy = base.join("Rec_converged_text");
+        std::fs::create_dir_all(&healthy).unwrap();
+        write_transcripts(&healthy, &[segment("seg_0", "健康", 0.0, 1.0, "")]);
+        write_metadata(
+            &healthy,
+            serde_json::json!({"status": "completed", "audio_file": "", "history_commit_state": "committed"}),
+        );
+        seed_history(&pool, &healthy, "健康录音", &[]).await;
+
+        let inv1 = inventory_orphan_recovery_in(&pool, &base).await;
+        let mut candidate_keys: Vec<String> = inv1
+            .candidates
+            .iter()
+            .map(|c| c.folder_key.clone())
+            .collect();
+        candidate_keys.sort();
+        let mut expected = vec![
+            p1.to_string_lossy().to_string(),
+            p2_key.clone(),
+        ];
+        expected.sort();
+        assert_eq!(candidate_keys, expected, "converged folder must not be a candidate");
+        assert!(inv1.known_failed.is_empty() && inv1.intake_failed.is_empty());
+
+        let report = recover_single_orphan_folder(&pool, &p1).await;
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].status, "completed");
+        assert!(report.isolated_folders.is_empty() && report.hard_failures.is_empty());
+        assert_eq!(read_metadata(&p1)["history_commit_state"], "committed");
+        assert!(read_metadata(&p1)
+            .get(STARTUP_RECOVERY_FINGERPRINT_KEY)
+            .is_none());
+        assert_eq!(
+            read_metadata(&p2)["history_commit_state"], "pending",
+            "other folder must remain untouched"
+        );
+        assert!(RecordingsRepository::get_by_folder_path(&pool, &p2_key)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(row_counts(&pool).await.0, 2);
+
+        let inv2 = inventory_orphan_recovery_in(&pool, &base).await;
+        assert_eq!(inv2.candidates.len(), 1);
+        assert_eq!(inv2.candidates[0].folder_key, p2_key);
     }
 }

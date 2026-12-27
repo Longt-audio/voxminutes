@@ -17,6 +17,12 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { useMessages } from '@/i18n/useMessages'
 import { useHistoryFormat } from './format'
+import {
+  formatEnqueueSkipReasons,
+  queueActionErrorMessageKey,
+  requestStartupRecoveryRefresh,
+  summarizeEnqueueResult,
+} from '@/lib/retranscriptionQueue'
 
 export type QueueDialogMode = 'selected' | 'bulk'
 
@@ -67,7 +73,8 @@ export function QueueDialog({ open, onOpenChange, mode, recordings = [], onSucce
         })
         .catch((error) => {
           if (!active) return
-          toast.error(String(error))
+          toast.error(t[queueActionErrorMessageKey(error, 'histQueueEnqueueFailed')])
+          requestStartupRecoveryRefresh(error)
           onOpenChange(false)
         })
     } else if (mode === 'selected') {
@@ -105,22 +112,36 @@ export function QueueDialog({ open, onOpenChange, mode, recordings = [], onSucce
 
     setSubmitting(true)
     try {
-      if (mode === 'selected') {
-        const result = await enqueueSelectedRetranscriptions(sorted.map((recording) => recording.id), model, provider, language)
+      const summary = mode === 'selected'
+        ? summarizeEnqueueResult(
+            await enqueueSelectedRetranscriptions(sorted.map((recording) => recording.id), model, provider, language)
+          )
+        : summarizeEnqueueResult(await enqueueUntranscribedRecordings(model, provider, language))
+      const reasonsText = summary.skipped > 0 ? formatEnqueueSkipReasons(t, summary.reasons) : ''
+      const skipDescription = reasonsText
+        ? { description: t.histQueueSkipReasonsLabel.replace('{reasons}', reasonsText) }
+        : undefined
+
+      if (summary.enqueued === 0 && summary.skipped === 0) {
+        if (mode === 'bulk') toast.info(t.histQueueBatchNone)
+        else toast.info(t.histQueueEnqueueResult.replace('{enqueued}', '0').replace('{skipped}', '0'))
+      } else if (summary.skipped > 0) {
+        // Partial/total skip: report both counts and localized reason breakdown.
         const message = t.histQueueEnqueueResult
-          .replace('{enqueued}', String(result.enqueued))
-          .replace('{skipped}', String(result.skipped))
-        if (result.enqueued > 0) toast.success(message)
-        else toast.info(message)
+          .replace('{enqueued}', String(summary.enqueued))
+          .replace('{skipped}', String(summary.skipped))
+        if (summary.enqueued > 0) toast.warning(message, skipDescription)
+        else toast.info(message, skipDescription)
+      } else if (mode === 'selected') {
+        toast.success(t.histQueueEnqueueResult.replace('{enqueued}', String(summary.enqueued)).replace('{skipped}', '0'))
       } else {
-        const count = await enqueueUntranscribedRecordings(model, provider, language)
-        if (count === 0) toast.info(t.histQueueBatchNone)
-        else toast.success(t.histQueueBatchStarted.replace('{n}', String(count)))
+        toast.success(t.histQueueBatchStarted.replace('{n}', String(summary.enqueued)))
       }
       onOpenChange(false)
       onSuccess?.()
     } catch (error) {
-      toast.error(String(error))
+      toast.error(t[queueActionErrorMessageKey(error, 'histQueueEnqueueFailed')])
+      requestStartupRecoveryRefresh(error)
     } finally {
       setSubmitting(false)
     }

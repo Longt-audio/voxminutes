@@ -91,6 +91,8 @@ pub struct QueueEnqueueResult {
     pub enqueued: usize,
     pub skipped: usize,
     pub job_ids: Vec<String>,
+    #[serde(default)]
+    pub skip_reasons: std::collections::BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,6 +108,9 @@ pub struct QueueBatchPreview {
 enum CancellationReason {
     User,
     Recording,
+    /// Recording folder entered isolation recovery: pause back to pending,
+    /// never mark cancelled or failed and never touch its checkpoints.
+    Isolation,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +122,7 @@ enum JobCompletion {
         partial_result_path: Option<String>,
     },
     Cancelled,
+    Isolated,
     AwaitingConfirmation(String),
     /// Full result could not be finalized to canonical files/DB, but a durable
     /// recovery sidecar exists. Queue status is failed, result_status is
@@ -287,25 +293,63 @@ static PERSIST_LOCK: once_cell::sync::Lazy<Mutex<()>> =
 static GLOBAL_QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// P1-3 fourth-round isolation registry. Deliberately independent of QueueState
-/// so lifecycle can register isolated (corrupt/unhealthy) recording folders
-/// BEFORE queue init and init never clears it. Each setter call replaces both
-/// sets (empty vecs = clear). Unrelated healthy jobs continue normally.
-static ISOLATED_RECORDINGS: once_cell::sync::Lazy<Mutex<HashSet<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
-static ISOLATED_FOLDERS: once_cell::sync::Lazy<Mutex<HashSet<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
+/// so lifecycle can register isolated (corrupt/unhealthy or currently-recovering)
+/// recording folders BEFORE queue init and init never clears it. Both id and
+/// folder sets live behind ONE mutex so replace-all is atomic (never a torn
+/// new-ids/old-folders pair). Lock order when nested: PERSIST -> QUEUE -> ISOLATION
+/// (never lock QUEUE or PERSIST while holding ISOLATION).
+#[derive(Default)]
+struct IsolationRegistry {
+    recording_ids: HashSet<String>,
+    folders: HashSet<String>,
+}
 
-fn normalize_isolation_folder(folder: &str) -> String {
+static ISOLATION: once_cell::sync::Lazy<Mutex<IsolationRegistry>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(IsolationRegistry::default()));
+
+fn isolation_guard() -> std::sync::MutexGuard<'static, IsolationRegistry> {
+    // A poisoned registry still holds the last known isolation sets; keeping
+    // enforcing them is safer than treating a panic as "nothing is isolated".
+    ISOLATION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn normalize_isolation_folder(folder: &str) -> String {
     let mut s = folder.trim().replace('\\', "/");
+    // Windows verbatim canonical paths (`\\?\C:\...`) must match plain DB paths.
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
     while s.len() > 1 && s.ends_with('/') {
         s.pop();
+    }
+    if cfg!(windows) {
+        if let Some(unc) = s.strip_prefix("UNC/") {
+            s = format!("//{unc}");
+        }
+        return s.to_lowercase();
     }
     s
 }
 
-/// Replace both isolation sets. Callable before/after queue init; init never
-/// clears the registry. Lifecycle calls this with the current scan result on
-/// every startup (empty vecs when all folders are healthy).
+fn isolation_contains(
+    reg: &IsolationRegistry,
+    recording_id: &str,
+    folder_path: Option<&str>,
+) -> bool {
+    if !recording_id.trim().is_empty() && reg.recording_ids.contains(recording_id.trim()) {
+        return true;
+    }
+    if let Some(folder) = folder_path {
+        let folder = normalize_isolation_folder(folder);
+        if !folder.is_empty() && reg.folders.contains(&folder) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Replace both isolation sets atomically. Signature intentionally unchanged:
+/// staged background recovery pairs this with `kick_retranscription_worker`.
 pub fn set_isolated_recordings(recording_ids: Vec<String>, folder_paths: Vec<String>) {
     let ids: HashSet<String> = recording_ids
         .into_iter()
@@ -317,12 +361,9 @@ pub fn set_isolated_recordings(recording_ids: Vec<String>, folder_paths: Vec<Str
         .map(|folder| normalize_isolation_folder(&folder))
         .filter(|folder| !folder.is_empty())
         .collect();
-    if let Ok(mut guard) = ISOLATED_RECORDINGS.lock() {
-        *guard = ids;
-    }
-    if let Ok(mut guard) = ISOLATED_FOLDERS.lock() {
-        *guard = folders;
-    }
+    let mut reg = isolation_guard();
+    reg.recording_ids = ids;
+    reg.folders = folders;
 }
 
 /// Convenience for callers that only have folder paths. Preserves any
@@ -333,35 +374,23 @@ pub fn set_isolated_recording_folders(folder_paths: Vec<String>) {
         .map(|folder| normalize_isolation_folder(&folder))
         .filter(|folder| !folder.is_empty())
         .collect();
-    if let Ok(mut guard) = ISOLATED_FOLDERS.lock() {
-        *guard = folders;
-    }
+    isolation_guard().folders = folders;
 }
 
-/// True when an unresolved recording is isolated by id or by normalized folder.
+/// True when a recording is isolated by id or by normalized folder path.
 pub fn is_recording_isolated(recording_id: &str, folder_path: Option<&str>) -> bool {
-    if !recording_id.trim().is_empty() {
-        if let Ok(ids) = ISOLATED_RECORDINGS.lock() {
-            if ids.contains(recording_id.trim()) {
-                return true;
-            }
-        }
-    }
-    if let Some(folder) = folder_path {
-        let folder = normalize_isolation_folder(folder);
-        if !folder.is_empty() {
-            if let Ok(folders) = ISOLATED_FOLDERS.lock() {
-                if folders.contains(&folder) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let reg = isolation_guard();
+    isolation_contains(&reg, recording_id, folder_path)
 }
 
+fn job_is_isolated_in(reg: &IsolationRegistry, job: &RetranscriptionJob) -> bool {
+    isolation_contains(reg, &job.recording_id, Some(&job.folder_path))
+}
+
+/// Caller must NOT already hold the ISOLATION lock.
 fn job_is_isolated(job: &RetranscriptionJob) -> bool {
-    is_recording_isolated(&job.recording_id, Some(&job.folder_path))
+    let reg = isolation_guard();
+    job_is_isolated_in(&reg, job)
 }
 
 /// Wake the serial worker after clearing/changing the isolation registry in the
@@ -919,81 +948,48 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Insert requests while holding the state lock. Kept separate from Tauri so
-/// deduplication and insertion order can be tested without an AppHandle.
-fn enqueue_into_state(
-    state: &mut QueueState,
-    requests: Vec<RetranscriptionRequest>,
-) -> QueueEnqueueResult {
-    let requested = requests.len();
-    let mut job_ids = Vec::new();
-    for request in requests {
-        let source = request
-            .source
-            .clone()
-            .unwrap_or_else(|| "manual".to_string());
-        if is_recording_isolated(&request.recording_id, Some(&request.folder_path)) {
-            info!(
-                "转写队列入队跳过：recording={} source={} reason=recording_isolated",
-                request.recording_id, source
-            );
-            continue;
-        }
-        let already_active = state
-            .jobs
-            .iter()
-            .any(|job| job.recording_id == request.recording_id && is_unresolved_job(job));
-        if already_active {
-            info!(
-                "转写队列入队去重：recording={} source={} reason=already_unresolved_job",
-                request.recording_id, source
-            );
-            continue;
-        }
-        if state.archive_claims.contains(&request.recording_id) {
-            info!(
-                "转写队列入队跳过：recording={} source={} reason=recording_claimed_for_archive",
-                request.recording_id, source
-            );
-            continue;
-        }
-        let (account_binding, service_binding) =
-            crate::audio::retranscription::capture_job_bindings_for_request(
-                request.language.as_deref(),
-                request.model.as_deref(),
-                request.provider.as_deref(),
-            );
-        let id = Uuid::new_v4().to_string();
-        let timestamp = now();
-        state.jobs.push_back(RetranscriptionJob {
-            id: id.clone(),
-            recording_id: request.recording_id,
-            folder_path: request.folder_path,
-            language: request.language,
-            model: request.model,
-            provider: request.provider,
-            estimated_rtf: request.estimated_rtf,
-            source,
-            status: "pending".to_string(),
-            error: None,
-            pause_reason: None,
-            resume_version: crate::audio::retranscription::RETRANSCRIPTION_RESUME_VERSION,
-            resume_epoch: 0,
-            cancel_requested: false,
-            failed_chunks: Vec::new(),
-            missing_ranges: Vec::new(),
-            partial_result_path: None,
-            result_status: None,
-            redo_scope: None,
-            result_id: None,
-            attempt_started: false,
-            account_binding,
-            service_binding,
-            created_at: timestamp.clone(),
-            updated_at: timestamp,
-        });
-        job_ids.push(id);
+fn build_pending_job(request: RetranscriptionRequest) -> RetranscriptionJob {
+    let source = request
+        .source
+        .clone()
+        .unwrap_or_else(|| "manual".to_string());
+    let (account_binding, service_binding) =
+        crate::audio::retranscription::capture_job_bindings_for_request(
+            request.language.as_deref(),
+            request.model.as_deref(),
+            request.provider.as_deref(),
+        );
+    let timestamp = now();
+    RetranscriptionJob {
+        id: Uuid::new_v4().to_string(),
+        recording_id: request.recording_id,
+        folder_path: request.folder_path,
+        language: request.language,
+        model: request.model,
+        provider: request.provider,
+        estimated_rtf: request.estimated_rtf,
+        source,
+        status: "pending".to_string(),
+        error: None,
+        pause_reason: None,
+        resume_version: crate::audio::retranscription::RETRANSCRIPTION_RESUME_VERSION,
+        resume_epoch: 0,
+        cancel_requested: false,
+        failed_chunks: Vec::new(),
+        missing_ranges: Vec::new(),
+        partial_result_path: None,
+        result_status: None,
+        redo_scope: None,
+        result_id: None,
+        attempt_started: false,
+        account_binding,
+        service_binding,
+        created_at: timestamp.clone(),
+        updated_at: timestamp,
     }
+}
+
+fn prune_terminal_jobs(state: &mut QueueState) {
     // Keep the persisted queue bounded; completed/failed history is only
     // for UI feedback, not an audit log.
     while state.jobs.len() > 200 {
@@ -1005,10 +1001,61 @@ fn enqueue_into_state(
         };
         state.jobs.remove(index);
     }
+}
+
+/// Insert requests while holding the state lock. Kept separate from Tauri so
+/// deduplication and insertion order can be tested without an AppHandle.
+/// Batch/auto callers keep best-effort skip semantics (never Err on skips).
+fn enqueue_into_state(
+    state: &mut QueueState,
+    requests: Vec<RetranscriptionRequest>,
+) -> QueueEnqueueResult {
+    let requested = requests.len();
+    let mut skip_reasons = std::collections::BTreeMap::new();
+    let mut job_ids = Vec::new();
+    for request in requests {
+        let source = request
+            .source
+            .clone()
+            .unwrap_or_else(|| "manual".to_string());
+        if is_recording_isolated(&request.recording_id, Some(&request.folder_path)) {
+            info!(
+                "转写队列入队跳过：recording={} source={} reason=recording_isolated",
+                request.recording_id, source
+            );
+            *skip_reasons.entry("recording_isolated".to_owned()).or_default() += 1;
+            continue;
+        }
+        let already_active = state
+            .jobs
+            .iter()
+            .any(|job| job.recording_id == request.recording_id && is_unresolved_job(job));
+        if already_active {
+            info!(
+                "转写队列入队去重：recording={} source={} reason=already_unresolved_job",
+                request.recording_id, source
+            );
+            *skip_reasons.entry("recording_busy".to_owned()).or_default() += 1;
+            continue;
+        }
+        if state.archive_claims.contains(&request.recording_id) {
+            info!(
+                "转写队列入队跳过：recording={} source={} reason=recording_claimed_for_archive",
+                request.recording_id, source
+            );
+            *skip_reasons.entry("recording_claimed".to_owned()).or_default() += 1;
+            continue;
+        }
+        let job = build_pending_job(request);
+        job_ids.push(job.id.clone());
+        state.jobs.push_back(job);
+    }
+    prune_terminal_jobs(state);
     QueueEnqueueResult {
         enqueued: job_ids.len(),
         skipped: requested.saturating_sub(job_ids.len()),
         job_ids,
+        skip_reasons,
     }
 }
 
@@ -1043,6 +1090,104 @@ pub fn enqueue<R: Runtime>(
     requests: Vec<RetranscriptionRequest>,
 ) -> Result<Vec<String>, String> {
     enqueue_detailed(app, requests, "manual").map(|result| result.job_ids)
+}
+
+fn single_enqueue_readiness(readiness: &QueueReadiness) -> Result<(), String> {
+    match readiness {
+        QueueReadiness::Ready => Ok(()),
+        QueueReadiness::Uninitialized => Err("queue_not_ready".to_string()),
+        QueueReadiness::Failed(reason) => {
+            warn!(
+                "单条入队拒绝：队列初始化失败 reason_len={}",
+                reason.len()
+            );
+            Err("queue_failed".to_string())
+        }
+    }
+}
+
+/// Pure single-item state transition (called with QUEUE + ISOLATION held by the
+/// durable wrapper, or local instances in tests). Never skips silently: either
+/// returns a fresh real job id or one of the stable machine codes.
+fn enqueue_single_into_state(
+    state: &mut QueueState,
+    request: RetranscriptionRequest,
+    isolation: &IsolationRegistry,
+) -> Result<String, String> {
+    single_enqueue_readiness(&state.readiness)?;
+    if request.recording_id.trim().is_empty() {
+        return Err("recording_id_empty".to_string());
+    }
+    let isolated_by_id_or_folder =
+        isolation_contains(isolation, &request.recording_id, Some(&request.folder_path));
+    // Also check folder paths already recorded on jobs of this recording so a
+    // folder-only isolation still matches when the caller passed an alias path.
+    let isolated_by_job_folder = state
+        .jobs
+        .iter()
+        .any(|job| job.recording_id == request.recording_id && job_is_isolated_in(isolation, job));
+    if isolated_by_id_or_folder || isolated_by_job_folder {
+        return Err("recording_isolated".to_string());
+    }
+    if state
+        .jobs
+        .iter()
+        .any(|job| job.recording_id == request.recording_id && is_unresolved_job(job))
+    {
+        return Err("recording_busy".to_string());
+    }
+    if state.archive_claims.contains(&request.recording_id) {
+        return Err("recording_claimed".to_string());
+    }
+    let job = build_pending_job(request);
+    let job_id = job.id.clone();
+    state.jobs.push_back(job);
+    prune_terminal_jobs(state);
+    debug_assert!(!job_id.is_empty());
+    Ok(job_id)
+}
+
+/// Durable part of single enqueue (PERSIST -> QUEUE -> ISOLATION). State is
+/// only swapped into memory after `write_queue_atomic` succeeds, so a failed
+/// write never leaves a phantom in-memory job or returns a fake job id.
+fn enqueue_single_durable(request: RetranscriptionRequest) -> Result<String, String> {
+    let _persist_guard = PERSIST_LOCK
+        .lock()
+        .map_err(|_| "queue_failed".to_string())?;
+    let mut state = QUEUE.lock().map_err(|_| "queue_failed".to_string())?;
+    single_enqueue_readiness(&state.readiness)?;
+    let path = state
+        .queue_file
+        .clone()
+        .ok_or_else(|| "queue_not_ready".to_string())?;
+    let mut candidate = state.clone();
+    let job_id = {
+        let isolation = isolation_guard();
+        enqueue_single_into_state(&mut candidate, request, &isolation)?
+    };
+    write_queue_atomic(&path, &candidate.jobs).map_err(|e| {
+        warn!(
+            "单条入队持久化失败，未接受任务: error_category=queue_persist_failed reason_len={}",
+            e.len()
+        );
+        "queue_failed".to_string()
+    })?;
+    *state = candidate;
+    Ok(job_id)
+}
+
+/// Single-recording enqueue: atomically returns a real persisted `job_id` or a
+/// stable error code (`recording_isolated`, `recording_busy`,
+/// `recording_claimed`, `queue_not_ready`, `queue_failed`). Batch/auto APIs
+/// (`enqueue`, `enqueue_*` commands) intentionally keep their existing shape.
+pub fn enqueue_single<R: Runtime>(
+    app: &AppHandle<R>,
+    request: RetranscriptionRequest,
+) -> Result<String, String> {
+    let job_id = enqueue_single_durable(request)?;
+    emit_queue(app);
+    ensure_worker(app);
+    Ok(job_id)
 }
 
 fn ensure_worker<R: Runtime>(app: &AppHandle<R>) {
@@ -1108,6 +1253,10 @@ fn finish_running_job(
             job.pause_reason = None;
             job.result_status = Some("cancelled".to_string());
         } else {
+            let completion = match completion {
+                JobCompletion::Cancelled if reason == Some(CancellationReason::Isolation) || job_is_isolated(job) => JobCompletion::Isolated,
+                other => other,
+            };
             match completion {
                 JobCompletion::Success => {
                     job.status = "completed".to_string();
@@ -1147,6 +1296,14 @@ fn finish_running_job(
                     job.status = "pending".to_string();
                     job.error = None;
                     job.pause_reason = Some("recording".to_string());
+                    job.result_status = None;
+                }
+                JobCompletion::Isolated => {
+                    // Became isolated before committing outputs: leave the job
+                    // pending for after staged recovery, never cancelled/failed.
+                    job.status = "pending".to_string();
+                    job.error = None;
+                    job.pause_reason = Some("recording_isolated".to_string());
                     job.result_status = None;
                 }
                 JobCompletion::Cancelled => {
@@ -1243,14 +1400,17 @@ fn updater_blocks_work() -> bool {
 /// persist error the in-memory state is unchanged (nothing is dispatched).
 fn promote_next_pending_job() -> Result<Option<(RetranscriptionJob, PathBuf, bool)>, String> {
     mutate_and_persist(|state| {
-        let Some(index) = state
-            .jobs
-            .iter()
-            .position(|job| job.status == "pending" && !job_is_isolated(job))
-        else {
-            state.worker_running = false;
-            state.running_id = None;
-            state.active_cancel_reason = None;
+        let index = {
+            let iso = isolation_guard();
+            state.jobs.iter().position(|job| {
+                job.status == "pending"
+                    && !job_is_isolated_in(&iso, job)
+                    && !state.archive_claims.contains(&job.recording_id)
+            })
+        };
+        let Some(index) = index else {
+            // Keep `worker_running = true` until `stop_worker_if_idle` re-checks
+            // runnable jobs atomically with clearing the flag (no missed kick).
             return Ok(None);
         };
         let job_id = state.jobs[index].id.clone();
@@ -1279,6 +1439,118 @@ fn promote_next_pending_job() -> Result<Option<(RetranscriptionJob, PathBuf, boo
         let snapshot = state.jobs[index].clone();
         Ok(Some((snapshot, checkpoint_root, had_prior_attempt)))
     })
+}
+
+/// Pure helper: undo a pre-dispatch promotion whose recording became isolated
+/// (or archive-claimed) before the executor started. Restores `attempt_started`
+/// so a brand-new job is not misclassified as `checkpoint_missing` on restart.
+fn requeue_promoted_job_in_state(
+    state: &mut QueueState,
+    job_id: &str,
+    prior_attempt_started: bool,
+) -> bool {
+    let mut changed = false;
+    for job in state.jobs.iter_mut().filter(|j| j.id == job_id) {
+        if job.status != "running" {
+            continue;
+        }
+        if job.cancel_requested {
+            job.status = "cancelled".to_string();
+            job.cancel_requested = false;
+            job.pause_reason = None;
+            job.result_status = Some("cancelled".to_string());
+        } else {
+            job.status = "pending".to_string();
+            job.attempt_started = prior_attempt_started;
+            job.pause_reason = None;
+            job.updated_at = now();
+        }
+        changed = true;
+    }
+    if state.running_id.as_deref() == Some(job_id) {
+        state.running_id = None;
+    }
+    state.active_cancel_reason = None;
+    changed
+}
+
+async fn requeue_promoted_job_durable(job_id: &str, prior_attempt_started: bool) {
+    loop {
+        let result = mutate_and_persist(|state| {
+            Ok(requeue_promoted_job_in_state(
+                state,
+                job_id,
+                prior_attempt_started,
+            ))
+        });
+        match result {
+            Ok(_) => break,
+            Err(e) => {
+                warn!(
+                    "隔离任务回退 pending 写盘失败，重试且不调度: error_category=queue_persist_failed reason_len={}",
+                    e.len()
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+/// Atomically decide whether the worker may exit. `worker_running` remains true
+/// while checking under QUEUE, so a concurrent `kick_retranscription_worker`
+/// either sees a live worker that re-checks runnable jobs or spawns a new one.
+fn stop_worker_if_idle() -> bool {
+    let Ok(mut state) = QUEUE.lock() else {
+        return true;
+    };
+    let has_runnable = {
+        let iso = isolation_guard();
+        state.jobs.iter().any(|job| {
+            job.status == "pending"
+                && !job_is_isolated_in(&iso, job)
+                && !state.archive_claims.contains(&job.recording_id)
+        })
+    };
+    if has_runnable {
+        false
+    } else {
+        state.worker_running = false;
+        true
+    }
+}
+
+/// Pause the running job back to pending when its recording/folder just became
+/// isolated by staged recovery. User cancellation always takes precedence.
+fn pause_running_job_for_isolation<R: Runtime>(app: &AppHandle<R>, job: &RetranscriptionJob) {
+    if !is_recording_isolated(&job.recording_id, Some(&job.folder_path)) {
+        return;
+    }
+    let should_cancel = QUEUE
+        .lock()
+        .map(|mut state| {
+            if state.active_cancel_reason == Some(CancellationReason::User) {
+                return false;
+            }
+            let is_running = state
+                .jobs
+                .iter()
+                .any(|j| j.id == job.id && j.status == "running");
+            if !is_running {
+                return false;
+            }
+            let first_request = state.active_cancel_reason != Some(CancellationReason::Isolation);
+            state.active_cancel_reason = Some(CancellationReason::Isolation);
+            first_request
+        })
+        .unwrap_or(false);
+    if should_cancel {
+        info!(
+            "转写队列请求暂停当前隔离任务：recording={} reason=recording_isolated",
+            job.recording_id
+        );
+        crate::audio::retranscription::cancel_retranscription_for_job(&job.id);
+        emit_queue(app);
+    }
 }
 
 /// Persist the finish/pause transition. We do NOT emit terminal events nor
@@ -1332,7 +1604,12 @@ async fn worker_loop<R: Runtime>(app: AppHandle<R>) {
         // Durable promotion (running + attempt_started written before dispatch).
         let promoted = match promote_next_pending_job() {
             Ok(Some(value)) => value,
-            Ok(None) => break,
+            Ok(None) => {
+                if stop_worker_if_idle() {
+                    break;
+                }
+                continue;
+            }
             Err(e) => {
                 warn!("转写队列取任务写盘失败，暂不调度: error_category=queue_persist_failed");
                 let _ = e;
@@ -1341,6 +1618,18 @@ async fn worker_loop<R: Runtime>(app: AppHandle<R>) {
             }
         };
         let (job, checkpoint_root, prior_attempt_started) = promoted;
+        // Re-check isolation AFTER promotion and BEFORE scoping cancel flags or
+        // emitting attempt-started: an isolated job is never dispatched and is
+        // durably restored to pending (preserving prior attempt_started).
+        if is_recording_isolated(&job.recording_id, Some(&job.folder_path)) {
+            info!(
+                "转写队列任务提升后被隔离，回退 pending 且不执行：recording={}",
+                job.recording_id
+            );
+            requeue_promoted_job_durable(&job.id, prior_attempt_started).await;
+            emit_queue(&app);
+            continue;
+        }
         // Scope the cancel flag AFTER the durable promotion snapshot. A cancel
         // that raced into the candidate state is handled just below before any
         // dispatch happens.
@@ -1437,12 +1726,14 @@ async fn worker_loop<R: Runtime>(app: AppHandle<R>) {
         tokio::pin!(retranscription);
         // Recording may have started while the running snapshot was emitted or
         // persisted. Check once more before the future's first poll.
+        pause_running_job_for_isolation(&app, &job);
         pause_running_job_for_recording(&app, &job).await;
         let result = loop {
             tokio::select! {
                 biased;
                 result = &mut retranscription => break result,
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    pause_running_job_for_isolation(&app, &job);
                     pause_running_job_for_recording(&app, &job).await;
                 }
             }
@@ -1550,6 +1841,7 @@ fn classify_completion(
         },
         Ok(_) => JobCompletion::Success,
         Err(e) if crate::audio::retranscription::is_cancelled_error(e) => JobCompletion::Cancelled,
+        Err(e) if e.to_string().starts_with("recording_isolated") => JobCompletion::Isolated,
         Err(e) => {
             if let Some(code) = crate::audio::retranscription::resume_block_reason(e) {
                 JobCompletion::AwaitingConfirmation(code.to_string())
@@ -1989,6 +2281,17 @@ pub async fn retry_failed_retranscription_job<R: Runtime>(
     let root = checkpoint_dir.ok_or_else(|| "Checkpoint directory unavailable".to_string())?;
     crate::audio::retranscription::require_readable_retranscription_checkpoint(&root, &job_id)?;
     mutate_and_persist(|state| {
+        let job_folder = state
+            .jobs
+            .iter()
+            .find(|job| job.id == job_id)
+            .map(|job| job.folder_path.clone())
+            .ok_or_else(|| "Job disappeared from queue".to_string())?;
+        // Re-check isolation inside the durable mutation, not only in the
+        // pre-check above, so retry cannot race staged recovery isolation.
+        if is_recording_isolated(&recording_id, Some(&job_folder)) {
+            return Err(format!("recording_isolated:{recording_id}"));
+        }
         if state.archive_claims.contains(&recording_id) {
             return Err(format!("recording_claimed:{recording_id}"));
         }
@@ -2146,6 +2449,7 @@ impl Drop for ArchiveClaim {
 
 /// Atomically claim recordings for archive/delete under the same QUEUE lock as
 /// enqueue/confirm/retry. Fails (non-blocking) with `queue_not_ready:`,
+/// `recording_isolated:<id>` (id or known folder isolated),
 /// `recording_busy:<id>` (unresolved retranscription job) or
 /// `recording_claimed:<id>` (another live claim). Inserting nothing on failure.
 pub fn try_claim_recordings_for_archive(ids: &[String]) -> Result<ArchiveClaim, String> {
@@ -2164,8 +2468,17 @@ pub fn try_claim_recordings_for_archive(ids: &[String]) -> Result<ArchiveClaim, 
         .lock()
         .map_err(|_| "queue lock poisoned".to_string())?;
     ensure_queue_ready(&state)?;
+    // Hold ISOLATION across check + claim insertion so staged recovery cannot
+    // interleave between an id check and the claim becoming visible.
+    let iso = isolation_guard();
     for id in &unique {
-        if is_recording_isolated(id, None) {
+        // Id isolation, plus folder-only isolation on a folder already known to
+        // belong to this recording via queue jobs. Unrelated folder-only
+        // isolation never blocks a healthy recording.
+        let folder_isolated = state.jobs.iter().any(|job| {
+            job.recording_id == *id && isolation_contains(&iso, "", Some(&job.folder_path))
+        });
+        if isolation_contains(&iso, id, None) || folder_isolated {
             return Err(format!("recording_isolated:{id}"));
         }
         if state.archive_claims.contains(id) {
@@ -2182,6 +2495,7 @@ pub fn try_claim_recordings_for_archive(ids: &[String]) -> Result<ArchiveClaim, 
     for id in &unique {
         state.archive_claims.insert(id.clone());
     }
+    drop(iso);
     Ok(ArchiveClaim { ids: unique })
 }
 
@@ -2229,6 +2543,7 @@ pub(crate) fn try_claim_recording_for_recovery(
         .lock()
         .map_err(|_| "queue lock poisoned".to_string())?;
     ensure_queue_ready(&state)?;
+    let iso = isolation_guard();
     if state.archive_claims.contains(recording_id) {
         return Err(format!("recording_claimed:{recording_id}"));
     }
@@ -2240,7 +2555,7 @@ pub(crate) fn try_claim_recording_for_recovery(
     if job.recording_id != recording_id {
         return Err("recovery_job_recording_mismatch".to_string());
     }
-    if job_is_isolated(job) {
+    if job_is_isolated_in(&iso, job) {
         return Err(format!("recording_isolated:{}", job.recording_id));
     }
     let candidate =
@@ -2261,6 +2576,7 @@ pub(crate) fn try_claim_recording_for_recovery(
         return Err("recovery_job_stale_newer_job".to_string());
     }
     state.archive_claims.insert(recording_id.to_string());
+    drop(iso);
     Ok(ArchiveClaim {
         ids: vec![recording_id.to_string()],
     })
@@ -2359,12 +2675,7 @@ impl Drop for TestQueueGuard {
         if let Ok(mut state) = QUEUE.lock() {
             *state = QueueState::default();
         }
-        if let Ok(mut ids) = ISOLATED_RECORDINGS.lock() {
-            ids.clear();
-        }
-        if let Ok(mut folders) = ISOLATED_FOLDERS.lock() {
-            folders.clear();
-        }
+        *isolation_guard() = IsolationRegistry::default();
     }
 }
 
@@ -2472,6 +2783,38 @@ pub(crate) fn install_test_queue_ready(
         readiness: QueueReadiness::Ready,
         ..Default::default()
     };
+    drop(state);
+    *isolation_guard() = IsolationRegistry::default();
+    Ok(TestQueueGuard { _lock: lock })
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_queue_uninitialized() -> Result<TestQueueGuard, String> {
+    install_test_queue_not_ready(QueueReadiness::Uninitialized)
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_queue_init_failed(
+    reason: &str,
+) -> Result<TestQueueGuard, String> {
+    install_test_queue_not_ready(QueueReadiness::Failed(reason.to_string()))
+}
+
+#[cfg(test)]
+fn install_test_queue_not_ready(readiness: QueueReadiness) -> Result<TestQueueGuard, String> {
+    let lock = GLOBAL_QUEUE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    {
+        let mut state = QUEUE
+            .lock()
+            .map_err(|_| "queue lock poisoned".to_string())?;
+        *state = QueueState {
+            readiness,
+            ..Default::default()
+        };
+    }
+    *isolation_guard() = IsolationRegistry::default();
     Ok(TestQueueGuard { _lock: lock })
 }
 
@@ -2687,7 +3030,9 @@ pub async fn preview_untranscribed_recordings(
         .unwrap_or_default();
     let mut enqueueable = 0usize;
     for row in &rows {
-        if active.contains(&row.id) {
+        if active.contains(&row.id)
+            || is_recording_isolated(&row.id, row.folder_path.as_deref())
+        {
             continue;
         }
         let has_audio = row
@@ -2728,6 +3073,7 @@ pub async fn enqueue_selected_retranscriptions<R: Runtime>(
     estimated_rtf: Option<f64>,
 ) -> Result<QueueEnqueueResult, String> {
     let mut skipped = 0usize;
+    let mut isolated = 0usize;
     let mut selected = HashSet::new();
     for id in &recording_ids {
         if !selected.insert(id.clone()) {
@@ -2774,6 +3120,11 @@ pub async fn enqueue_selected_retranscriptions<R: Runtime>(
             );
             continue;
         };
+        if is_recording_isolated(&row.id, Some(&folder_path)) {
+            isolated += 1;
+            info!("选中入队跳过：recording={} reason=recording_isolated", row.id);
+            continue;
+        }
         if let Err(error) = crate::audio::retranscription::find_audio_file(Path::new(&folder_path))
         {
             skipped += 1;
@@ -2795,7 +3146,9 @@ pub async fn enqueue_selected_retranscriptions<R: Runtime>(
     }
 
     let mut result = enqueue_detailed(&app, requests, "selected")?;
-    result.skipped += skipped;
+    result.skipped += skipped + isolated;
+    if isolated > 0 { *result.skip_reasons.entry("recording_isolated".into()).or_default() += isolated; }
+    if skipped > 0 { result.skip_reasons.insert("other".into(), skipped); }
     info!(
         "选中入队完成：requested={} enqueued={} skipped={}",
         recording_ids.len(),
@@ -2813,15 +3166,22 @@ pub async fn enqueue_untranscribed_recordings<R: Runtime>(
     language: Option<String>,
     provider: Option<String>,
     estimated_rtf: Option<f64>,
-) -> Result<usize, String> {
+    detailed: Option<bool>,
+) -> Result<serde_json::Value, String> {
     let rows = untranscribed_recordings(state.db_manager.pool()).await?;
     let candidates = rows.len();
+    let mut isolated = 0usize;
     let mut missing_audio = 0usize;
     let mut requests = Vec::new();
     for row in rows {
         let Some(folder_path) = row.folder_path.filter(|path| !path.trim().is_empty()) else {
             continue;
         };
+        if is_recording_isolated(&row.id, Some(&folder_path)) {
+            isolated += 1;
+            info!("批量入队跳过：recording={} reason=recording_isolated", row.id);
+            continue;
+        }
         if let Err(error) = crate::audio::retranscription::find_audio_file(Path::new(&folder_path))
         {
             missing_audio += 1;
@@ -2841,12 +3201,20 @@ pub async fn enqueue_untranscribed_recordings<R: Runtime>(
             source: Some("bulk".to_string()),
         });
     }
-    let result = enqueue_detailed(&app, requests, "bulk")?;
+    let skipped = candidates - requests.len();
+    let mut result = enqueue_detailed(&app, requests, "bulk")?;
+    result.skipped += skipped;
+    if isolated > 0 { *result.skip_reasons.entry("recording_isolated".into()).or_default() += isolated; }
+    if skipped > isolated { result.skip_reasons.insert("other".into(), skipped - isolated); }
     info!(
         "批量入队完成：candidates={} enqueued={} deduplicated={} missing_audio={}",
         candidates, result.enqueued, result.skipped, missing_audio
     );
-    Ok(result.enqueued)
+    if detailed.unwrap_or(false) {
+        Ok(serde_json::json!(result))
+    } else {
+        Ok(serde_json::json!(result.enqueued))
+    }
 }
 
 #[cfg(test)]
@@ -2922,6 +3290,7 @@ mod tests {
 
         assert_eq!(result.enqueued, 2);
         assert_eq!(result.skipped, 3);
+        assert_eq!(result.skip_reasons["recording_busy"], 3);
         assert_eq!(result.job_ids.len(), 2);
         let added: Vec<_> = state
             .jobs
@@ -4174,5 +4543,349 @@ mod tests {
         assert!(promote_next_pending_job().unwrap().is_none());
         set_isolated_recordings(vec![], vec![]);
         assert!(!is_recording_isolated("rec-iso", Some("/recordings/rec-iso")));
+    }
+
+    #[test]
+    fn single_enqueue_state_returns_real_job_or_stable_codes() {
+        let iso = IsolationRegistry::default();
+        let mut uninit = QueueState::default();
+        assert_eq!(
+            enqueue_single_into_state(&mut uninit, request("rec-a", "manual"), &iso),
+            Err("queue_not_ready".to_string())
+        );
+        assert!(uninit.jobs.is_empty());
+        uninit.readiness = QueueReadiness::Failed("corrupt".to_string());
+        assert_eq!(
+            enqueue_single_into_state(&mut uninit, request("rec-a", "manual"), &iso),
+            Err("queue_failed".to_string())
+        );
+        assert!(uninit.jobs.is_empty());
+
+        let mut state = QueueState {
+            readiness: QueueReadiness::Ready,
+            ..Default::default()
+        };
+        // Positive: real, non-empty job id backed by an actual pending job.
+        let first_id = enqueue_single_into_state(&mut state, request("rec-ok", "manual"), &iso)
+            .expect("healthy single enqueue succeeds");
+        assert!(!first_id.is_empty());
+        assert!(state
+            .jobs
+            .iter()
+            .any(|j| j.id == first_id && j.recording_id == "rec-ok" && j.status == "pending"));
+        let count_after_first = state.jobs.len();
+
+        // Unresolved existing jobs -> recording_busy; completed history does not block.
+        for status in ["pending", "running", "awaiting_confirmation", "partial"] {
+            let mut s = QueueState {
+                readiness: QueueReadiness::Ready,
+                ..Default::default()
+            };
+            s.jobs.push_back(job("j1", "rec-busy", status));
+            assert_eq!(
+                enqueue_single_into_state(&mut s, request("rec-busy", "manual"), &iso),
+                Err("recording_busy".to_string()),
+                "status={status} must report recording_busy"
+            );
+            assert_eq!(s.jobs.len(), 1, "busy rejection must not insert a job");
+        }
+        let mut rec_failed = job("j-rec-fail", "rec-rec-fail", "failed");
+        rec_failed.result_status = Some("recoverable".to_string());
+        rec_failed.partial_result_path = Some("partial_recovery/j-rec-fail.json".to_string());
+        let mut s = QueueState {
+            readiness: QueueReadiness::Ready,
+            ..Default::default()
+        };
+        s.jobs.push_back(rec_failed);
+        assert_eq!(
+            enqueue_single_into_state(&mut s, request("rec-rec-fail", "manual"), &iso),
+            Err("recording_busy".to_string())
+        );
+        state.jobs.push_back(job("done-ok", "rec-done", "completed"));
+        assert!(enqueue_single_into_state(&mut state, request("rec-done", "manual"), &iso).is_ok());
+
+        // Archive claim -> recording_claimed.
+        state.archive_claims.insert("rec-claimed".to_string());
+        assert_eq!(
+            enqueue_single_into_state(&mut state, request("rec-claimed", "manual"), &iso),
+            Err("recording_claimed".to_string())
+        );
+        assert!(!state
+            .jobs
+            .iter()
+            .any(|j| j.recording_id == "rec-claimed"));
+
+        // Isolated by id or normalized folder -> recording_isolated (never skipped silently).
+        let mut folders_only = HashSet::new();
+        folders_only.insert("/recordings/rec-folder-iso".to_string());
+        folders_only.insert("/recordings/rec-via-job".to_string());
+        let custom_iso = IsolationRegistry {
+            recording_ids: HashSet::from(["rec-id-iso".to_string()]),
+            folders: folders_only,
+        };
+        assert_eq!(
+            enqueue_single_into_state(&mut state, request("rec-id-iso", "manual"), &custom_iso),
+            Err("recording_isolated".to_string())
+        );
+        assert_eq!(
+            enqueue_single_into_state(&mut state, request("rec-folder-iso", "manual"), &custom_iso),
+            Err("recording_isolated".to_string())
+        );
+        // Existing completed job carries the isolated folder even when caller passed an alias.
+        let mut alias_job = job("j-alias", "rec-via-job", "completed");
+        alias_job.folder_path = "/recordings/rec-via-job".to_string();
+        state.jobs.push_back(alias_job);
+        let mut alias_req = request("rec-via-job", "manual");
+        alias_req.folder_path = "/somewhere/else/alias".to_string();
+        assert_eq!(
+            enqueue_single_into_state(&mut state, alias_req, &custom_iso),
+            Err("recording_isolated".to_string())
+        );
+        assert!(!state
+            .jobs
+            .iter()
+            .any(|j| j.id != "j-alias" && j.recording_id == "rec-via-job"));
+        assert!(state.jobs.len() >= count_after_first);
+    }
+
+    #[test]
+    fn enqueue_single_durable_persists_and_never_fakes_success_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let queue_path = tmp.path().join("queue.json");
+        let _q = install_test_queue_ready(queue_path.clone(), vec![]).unwrap();
+
+        let job_id = enqueue_single_durable(request("rec-real", "manual"))
+            .expect("durable single enqueue succeeds");
+        assert!(!job_id.trim().is_empty());
+        assert!(jobs().iter().any(|j| j.id == job_id));
+        let disk: Vec<RetranscriptionJob> =
+            serde_json::from_slice(&std::fs::read(&queue_path).unwrap()).unwrap();
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk[0].id, job_id, "returned job_id must be durably persisted");
+
+        // Folder-only isolation rejects without adding to memory or disk.
+        set_isolated_recordings(vec![], vec!["/recordings/rec-folder-iso/".to_string()]);
+        assert_eq!(
+            enqueue_single_durable(request("rec-folder-iso", "manual")),
+            Err("recording_isolated".to_string())
+        );
+        assert_eq!(
+            enqueue_single_durable(request("rec-real", "manual")),
+            Err("recording_busy".to_string())
+        );
+        let claim = try_claim_recordings_for_archive(&["rec-claimed".to_string()]).unwrap();
+        assert_eq!(
+            enqueue_single_durable(request("rec-claimed", "manual")),
+            Err("recording_claimed".to_string())
+        );
+        drop(claim);
+        let disk_after_rejects: Vec<RetranscriptionJob> =
+            serde_json::from_slice(&std::fs::read(&queue_path).unwrap()).unwrap();
+        assert_eq!(disk_after_rejects.len(), 1);
+
+        // Persist failure -> queue_failed, and NO phantom in-memory job is left behind.
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        set_test_queue_file_path(blocker.join("queue.json"));
+        assert_eq!(
+            enqueue_single_durable(request("rec-persist-fail", "manual")),
+            Err("queue_failed".to_string())
+        );
+        assert_eq!(jobs().len(), 1, "failed persist must not publish job in memory");
+        assert!(!jobs().iter().any(|j| j.recording_id == "rec-persist-fail"));
+        let disk_unchanged: Vec<RetranscriptionJob> =
+            serde_json::from_slice(&std::fs::read(&queue_path).unwrap()).unwrap();
+        assert_eq!(disk_unchanged.len(), 1);
+        assert_eq!(disk_unchanged[0].id, job_id);
+    }
+
+    #[test]
+    fn enqueue_single_public_command_paths_report_queue_not_ready_and_queue_failed() {
+        let app = tauri::test::mock_app();
+        {
+            let _q = install_test_queue_uninitialized().unwrap();
+            let err = enqueue_single(app.handle(), request("rec-a", "manual")).unwrap_err();
+            assert_eq!(err, "queue_not_ready");
+            assert!(jobs().is_empty());
+        }
+        {
+            let _q = install_test_queue_init_failed("queue file is invalid JSON").unwrap();
+            let err = enqueue_single(app.handle(), request("rec-a", "manual")).unwrap_err();
+            assert_eq!(err, "queue_failed");
+            assert!(jobs().is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_isolation_requeue_and_pause_never_fail_or_cancel_isolated_job() {
+        // Pure finish path: isolation-triggered cancel intent parks back to pending.
+        let mut q = QueueState {
+            readiness: QueueReadiness::Ready,
+            ..Default::default()
+        };
+        let mut running = job("j-run", "rec-iso-finish", "running");
+        running.attempt_started = true;
+        q.jobs.push_back(running);
+        q.running_id = Some("j-run".to_string());
+        q.active_cancel_reason = Some(CancellationReason::Isolation);
+        let final_status = finish_running_job(&mut q, "j-run", JobCompletion::Cancelled);
+        assert_eq!(final_status.as_deref(), Some("pending"));
+        assert_eq!(q.jobs[0].status, "pending");
+        assert!(q.running_id.is_none());
+
+        // An isolation error can arrive after the registry has been released.
+        q.jobs[0].status = "running".into();
+        q.running_id = Some("j-run".into());
+        q.active_cancel_reason = None;
+        let completion = classify_completion(&Err(anyhow::anyhow!("recording_isolated")));
+        assert_eq!(finish_running_job(&mut q, "j-run", completion).as_deref(), Some("pending"));
+
+        // Pre-dispatch requeue restores prior attempt_started (fresh job stays fresh).
+        let mut running2 = job("j-run2", "rec-run2", "running");
+        running2.attempt_started = true;
+        q.jobs.push_back(running2);
+        q.running_id = Some("j-run2".to_string());
+        q.active_cancel_reason = Some(CancellationReason::Isolation);
+        assert!(requeue_promoted_job_in_state(&mut q, "j-run2", false));
+        let j2 = q.jobs.iter().find(|j| j.id == "j-run2").unwrap();
+        assert_eq!(j2.status, "pending");
+        assert!(!j2.attempt_started);
+        assert!(q.running_id.is_none());
+        assert!(q.active_cancel_reason.is_none());
+
+        // Explicit user cancellation still wins over isolation pause.
+        let mut running3 = job("j-user", "rec-user", "running");
+        running3.cancel_requested = true;
+        q.jobs.push_back(running3);
+        assert!(requeue_promoted_job_in_state(&mut q, "j-user", false));
+        assert_eq!(
+            q.jobs.iter().find(|j| j.id == "j-user").unwrap().status,
+            "cancelled"
+        );
+
+        // Global promotion + idle-stop checks: isolated pending stays pending while
+        // healthy pending is promoted; isolated-only queue lets worker stop cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs_init = vec![
+            job("j-iso", "rec-iso", "pending"),
+            job("j-healthy", "rec-healthy", "pending"),
+        ];
+        let _guard = install_test_queue_ready(tmp.path().join("queue.json"), jobs_init).unwrap();
+        // Folder-only isolation (with trailing slash) must match job's folder path.
+        set_isolated_recordings(vec![], vec!["/recordings/rec-iso/".to_string()]);
+        {
+            let mut st = QUEUE.lock().unwrap();
+            st.worker_running = true;
+        }
+        let promoted = promote_next_pending_job().unwrap().expect("healthy job promoted");
+        assert_eq!(promoted.0.recording_id, "rec-healthy");
+        assert_eq!(
+            jobs().iter().find(|j| j.id == "j-iso").unwrap().status,
+            "pending"
+        );
+        // Even if caller forgets to re-kick, stop_worker_if_idle sees remaining state:
+        // with only isolated pending left (rec-healthy is now running), worker can stop.
+        assert!(stop_worker_if_idle());
+        assert!(!QUEUE.lock().unwrap().worker_running);
+
+        // Runnable pending job prevents idle exit and keeps worker_running true.
+        mutate_and_persist(|st| {
+            if let Some(j) = st.jobs.iter_mut().find(|j| j.id == "j-healthy") {
+                j.status = "pending".to_string();
+            }
+            Ok(())
+        })
+        .unwrap();
+        set_isolated_recordings(vec![], vec![]);
+        QUEUE.lock().unwrap().worker_running = true;
+        assert!(
+            !stop_worker_if_idle(),
+            "runnable pending job must keep worker alive"
+        );
+        assert!(QUEUE.lock().unwrap().worker_running);
+        // Archive claim on a pending recording prevents worker promotion.
+        set_isolated_recordings(vec!["rec-iso".to_string()], vec![]);
+        QUEUE.lock()
+            .unwrap()
+            .archive_claims
+            .insert("rec-healthy".to_string());
+        assert!(promote_next_pending_job().unwrap().is_none());
+        assert!(stop_worker_if_idle());
+        assert_eq!(
+            jobs().iter().find(|j| j.id == "j-healthy").unwrap().status,
+            "pending"
+        );
+        QUEUE.lock().unwrap().archive_claims.clear();
+        let after_claim = promote_next_pending_job().unwrap().expect("promotable once unclaimed");
+        assert_eq!(after_claim.0.recording_id, "rec-healthy");
+    }
+
+    #[tokio::test]
+    async fn retry_and_recovery_claim_and_archive_claim_respect_folder_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut part = job("j-part", "rec-part", "partial");
+        part.result_status = Some("recoverable".to_string());
+        part.partial_result_path = Some("partial_recovery/j-part.json".to_string());
+        let _guard =
+            install_test_queue_ready(tmp.path().join("queue.json"), vec![part]).unwrap();
+        // Register ONLY folder path (no recording id), as staged recovery does
+        // for folders whose identity is not yet resolved.
+        set_isolated_recordings(vec![], vec!["/recordings/rec-part/".to_string()]);
+
+        let app = tauri::test::mock_app();
+        let retry_err = retry_failed_retranscription_job(app.handle().clone(), "j-part".to_string())
+            .await
+            .expect_err("isolated partial job retry must be rejected");
+        assert!(retry_err.starts_with("recording_isolated"), "{retry_err}");
+        assert_eq!(jobs()[0].status, "partial");
+
+        let rec_err = try_claim_recording_for_recovery("rec-part", "j-part")
+            .expect_err("isolated folder recovery claim must be rejected");
+        assert!(rec_err.starts_with("recording_isolated"), "{rec_err}");
+        assert!(!QUEUE.lock().unwrap().archive_claims.contains("rec-part"));
+
+        // Once isolation is cleared, both recovery claim and enqueue single succeed.
+        set_isolated_recordings(vec![], vec![]);
+        let claim = try_claim_recording_for_recovery("rec-part", "j-part")
+            .expect("healthy partial recovery claim succeeds after release");
+        drop(claim);
+        // Retry now fails only because synthetic checkpoint file is absent, not isolation.
+        let err_after = retry_failed_retranscription_job(app.handle().clone(), "j-part".to_string())
+            .await
+            .expect_err("no checkpoint file on disk");
+        assert!(!err_after.starts_with("recording_isolated"), "{err_after}");
+        assert_eq!(jobs()[0].status, "partial");
+    }
+
+    #[test]
+    fn isolation_registry_concurrent_replace_all_is_never_torn() {
+        let _global = global_queue_lock();
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..150 {
+                    let id = format!("gen-{tid}-{iter}");
+                    let folder = format!("/iso/{id}");
+                    set_isolated_recordings(vec![id], vec![folder]);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        {
+            let reg = isolation_guard();
+            assert_eq!(reg.recording_ids.len(), reg.folders.len());
+            for id in &reg.recording_ids {
+                assert!(reg.folders.contains(&format!("/iso/{id}")));
+            }
+            for folder in &reg.folders {
+                let id = folder.strip_prefix("/iso/").unwrap();
+                assert!(reg.recording_ids.contains(id));
+            }
+        }
+        set_isolated_recordings(vec![], vec![]);
+        assert!(!is_recording_isolated("gen-0-0", Some("/iso/gen-0-0")));
+        *QUEUE.lock().unwrap() = QueueState::default();
     }
 }

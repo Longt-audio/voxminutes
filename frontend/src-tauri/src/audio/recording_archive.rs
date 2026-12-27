@@ -1404,6 +1404,13 @@ async fn archive_and_delete_recordings_inner(
         let Some((folder,)) = row else {
             return Err(format!("Recording not found: {}", id));
         };
+        // Reject isolated recordings/folders by registered DB path before any
+        // directory creation, journal write, rename or DB change. This covers
+        // folder-only isolation (where claim-by-id alone cannot see the path)
+        // and both direct delete and merge source deletion.
+        if crate::audio::retranscription_queue::is_recording_isolated(id, folder.as_deref()) {
+            return Err(format!("recording_isolated:{id}"));
+        }
         rows.push((id.clone(), folder));
     }
 
@@ -1465,6 +1472,12 @@ async fn archive_and_delete_recordings_inner(
         let canon_folder = fs
             .canonicalize(&folder_path)
             .map_err(|e| format!("无法解析录音目录 {}: {}", folder_path.display(), e))?;
+        if crate::audio::retranscription_queue::is_recording_isolated(
+            id,
+            Some(&canon_folder.to_string_lossy()),
+        ) {
+            return Err(format!("recording_isolated:{id}"));
+        }
         let Some(parent) = canon_folder.parent() else {
             return Err(format!("录音目录没有父目录: {}", canon_folder.display()));
         };
@@ -1542,6 +1555,15 @@ async fn archive_and_delete_recordings_inner(
     let mut done: Vec<ArchivedFolder> = Vec::new();
     let mut failure: Option<String> = None;
     for (index, plan) in plans.iter().enumerate() {
+        // Re-check isolation synchronously right before moving each folder; on
+        // failure the normal rollback path below restores any earlier renames.
+        if crate::audio::retranscription_queue::is_recording_isolated(
+            &plan.recording_id,
+            Some(&plan.source.to_string_lossy()),
+        ) {
+            failure = Some(format!("recording_isolated:{}", plan.recording_id));
+            break;
+        }
         // Re-check right before the rename: the folder must still be a real
         // directory, not a symlink swapped in after planning.
         match fs.symlink_metadata(&plan.source) {
@@ -1673,8 +1695,10 @@ pub async fn delete_recording_safely(
 
 /// Production entry point for the delete command: atomically claims the
 /// recording under the queue lock, then runs the journaled archive+delete flow
-/// while the guard is held.  A busy/claimed recording fails here before any
-/// file or DB mutation.
+/// while the guard is held.  Failures propagate their real reason/code
+/// (`recording_isolated:*`, `recording_busy:*`, `recording_claimed:*`,
+/// `queue_not_ready:*`, or the concrete archive/DB error) instead of wrapping
+/// every failure as "recording in use by transcription queue".
 pub async fn delete_recording_with_queue_claim(
     pool: &SqlitePool,
     current_root: &Path,
@@ -1682,8 +1706,7 @@ pub async fn delete_recording_with_queue_claim(
     fs: &dyn ArchiveFs,
 ) -> Result<ArchiveDeleteOutcome, String> {
     let ids = [recording_id.to_string()];
-    let claim = crate::audio::retranscription_queue::try_claim_recordings_for_archive(&ids)
-        .map_err(|e| format!("录音正在转写队列中使用，未归档也未删除：{}", e))?;
+    let claim = crate::audio::retranscription_queue::try_claim_recordings_for_archive(&ids)?;
     delete_recording_safely(pool, current_root, recording_id, fs, &claim).await
 }
 
@@ -2999,5 +3022,131 @@ mod tests {
         assert_eq!(report.rolled_back_journals.len(), 1);
         assert!(folder.join("summary.md").exists());
         assert_eq!(recording_count(&pool, "rec-merge-journal").await, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_queue_not_ready_and_claimed_keep_real_codes_without_busy_wrapper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recordings");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let folder = make_app_folder(&root, "Rec_notready");
+        insert_recording(&pool, "rec-nr", &folder).await;
+
+        {
+            let _q = crate::audio::retranscription_queue::install_test_queue_uninitialized().unwrap();
+            let err = delete_recording_with_queue_claim(&pool, &root, "rec-nr", &RealArchiveFs)
+                .await
+                .expect_err("uninitialized queue must reject delete");
+            assert!(err.starts_with("queue_not_ready"), "{err}");
+            assert!(
+                !err.contains("正在转写队列"),
+                "queue_not_ready must not be wrapped as busy: {err}"
+            );
+            assert!(folder.join("summary.md").exists());
+            assert_eq!(recording_count(&pool, "rec-nr").await, 1);
+            assert!(!root.join(".archive").exists());
+        }
+
+        {
+            let _q = crate::audio::retranscription_queue::install_test_queue_ready(
+                tmp.path().join("retranscription_queue.json"),
+                Vec::new(),
+            )
+            .unwrap();
+            let ids = vec!["rec-nr".to_string()];
+            let existing_claim =
+                crate::audio::retranscription_queue::try_claim_recordings_for_archive(&ids)
+                    .unwrap();
+            let err = delete_recording_with_queue_claim(&pool, &root, "rec-nr", &RealArchiveFs)
+                .await
+                .expect_err("concurrent claim must reject delete");
+            assert!(err.starts_with("recording_claimed"), "{err}");
+            assert!(
+                !err.contains("正在转写队列"),
+                "recording_claimed must not be wrapped as busy: {err}"
+            );
+            drop(existing_claim);
+            assert!(folder.join("summary.md").exists());
+            assert_eq!(recording_count(&pool, "rec-nr").await, 1);
+            assert!(!root.join(".archive").exists());
+            assert!(journal_files(&root).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_only_isolation_blocks_delete_and_merge_archive_but_not_healthy_recording() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("recordings");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let folder_a = make_app_folder(&root, "Rec_iso_a");
+        let folder_c = make_app_folder(&root, "Rec_ok_c");
+        insert_recording(&pool, "rec-iso-a", &folder_a).await;
+        insert_recording(&pool, "rec-ok-c", &folder_c).await;
+
+        let _q = crate::audio::retranscription_queue::install_test_queue_ready(
+            tmp.path().join("retranscription_queue.json"),
+            Vec::new(),
+        )
+        .unwrap();
+
+        // Register ONLY folder path (with trailing slash, no recording id), as
+        // staged background recovery does before resolving folder identity.
+        crate::audio::retranscription_queue::set_isolated_recordings(
+            vec![],
+            vec![format!("{}/", folder_a.to_string_lossy())],
+        );
+
+        // 1. Single delete refuses A with recording_isolated and changes nothing.
+        let err = delete_recording_with_queue_claim(&pool, &root, "rec-iso-a", &RealArchiveFs)
+            .await
+            .expect_err("isolated folder must not be deleted");
+        assert!(err.starts_with("recording_isolated"), "{err}");
+        assert!(!err.contains("正在转写队列"), "{err}");
+        assert!(folder_a.join("audio.mp4").exists());
+        assert!(folder_a.join("summary.md").exists());
+        assert_eq!(recording_count(&pool, "rec-iso-a").await, 1);
+        assert!(!root.join(".archive").exists(), "no archive dir for refused delete");
+        assert!(journal_files(&root).is_empty());
+        // Failed claim was released (no archive_claims leak).
+        let probe = crate::audio::retranscription_queue::try_claim_recordings_for_archive(&[
+            "rec-iso-a".to_string(),
+        ])
+        .expect("failed isolated delete must release its claim guard");
+        drop(probe);
+
+        // 2. Merge source-archive helper (archive_and_delete_recordings_with_operation)
+        // also refuses isolated folder even with a covering claim token.
+        let merge_err = archive_and_delete_recordings_with_operation(
+            &pool,
+            &root,
+            &["rec-iso-a".to_string()],
+            &RealArchiveFs,
+            &AllowAllClaim,
+            "merge_delete_sources",
+        )
+        .await
+        .expect_err("merge source archive must refuse isolated folder");
+        assert!(merge_err.contains("recording_isolated"), "{merge_err}");
+        assert!(folder_a.join("audio.mp4").exists());
+        assert_eq!(recording_count(&pool, "rec-iso-a").await, 1);
+
+        // 3. Healthy C is NOT blocked by A's folder-only isolation (B/C don't wait on A).
+        let outcome_c = delete_recording_with_queue_claim(&pool, &root, "rec-ok-c", &RealArchiveFs)
+            .await
+            .expect("healthy recording delete must not wait on unrelated recovery");
+        assert_eq!(outcome_c.deleted_recording_ids, vec!["rec-ok-c".to_string()]);
+        assert_eq!(recording_count(&pool, "rec-ok-c").await, 0);
+        assert_eq!(recording_count(&pool, "rec-iso-a").await, 1);
+        assert!(folder_a.join("audio.mp4").exists());
+
+        // 4. Once staged recovery releases A's folder from isolation, A can be deleted.
+        crate::audio::retranscription_queue::set_isolated_recordings(vec![], vec![]);
+        let outcome_a = delete_recording_with_queue_claim(&pool, &root, "rec-iso-a", &RealArchiveFs)
+            .await
+            .expect("released recording can be deleted normally");
+        assert_eq!(outcome_a.deleted_recording_ids, vec!["rec-iso-a".to_string()]);
+        assert_eq!(recording_count(&pool, "rec-iso-a").await, 0);
     }
 }

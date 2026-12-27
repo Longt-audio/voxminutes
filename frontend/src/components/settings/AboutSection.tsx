@@ -37,6 +37,8 @@ export function AboutSection() {
   // 任何环节失败都能退回到「下载完整安装包」与「去官网」，不会让用户卡死。
   const updater = useAppUpdater()
   const { phase } = updater
+  // 清单 notes 可能是「中|英|韩|日」四段或含繁中的五段，也可能是单段：本地切分（四段时繁中回退简体）
+  const notes = phase.kind === 'available' && phase.notes ? pickLangSegment(phase.notes, lang) : ''
 
   const handleVisitWebsite = useCallback(() => {
     if (OFFICIAL_WEBSITE_URL) {
@@ -88,7 +90,7 @@ export function AboutSection() {
           </div>
         </div>
 
-        {/* 本版本新增功能（0.2.1 更新说明，随版本更新） */}
+        {/* 本版本更新说明与历史回顾（随当前版本更新） */}
         <div className="rounded-md border border-border/60 px-3 py-2.5">
           <div className="text-xs font-medium">{t.setAboutChangelogTitle}</div>
           <p className="mt-1 whitespace-pre-line text-xs leading-relaxed text-muted-foreground">
@@ -130,21 +132,23 @@ export function AboutSection() {
                 </span>
               )}
               {phase.kind === 'error' && (
-                <span className="text-muted-foreground">{t.setAboutCheckFailed}</span>
+                <span className="text-muted-foreground">
+                  {phase.stage === 'check' ? t.setAboutCheckFailed : t.setUpdManualHint}
+                </span>
               )}
             </div>
 
             {(phase.kind === 'available' || phase.kind === 'blocked') && (
-              <Button size="sm" className="shrink-0 gap-1.5" onClick={() => void updater.installNow()}>
+              <Button size="sm" className="shrink-0 gap-1.5" onClick={() => void updater.installNow(phase.version)}>
                 <Download className="h-3.5 w-3.5" />
                 {t.setUpdNow}
               </Button>
             )}
           </div>
 
-          {/* 更新说明 */}
-          {phase.kind === 'available' && phase.notes && (
-            <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-muted-foreground">{phase.notes}</p>
+          {/* 更新说明（本地切分四/五段或单段） */}
+          {phase.kind === 'available' && notes && (
+            <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-muted-foreground">{notes}</p>
           )}
 
           {/* 下载进度条：总长度未知时走不确定动画，不让用户以为卡住 */}
@@ -169,6 +173,16 @@ export function AboutSection() {
                 {t.setUpdFailed.replace('{error}', phase.message.slice(0, 120))}
               </span>
               <span className="text-muted-foreground">{t.setUpdManualHint}</span>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-6 gap-1 px-2 text-xs"
+                onClick={() => {
+                  void updater.checkNow()
+                }}
+              >
+                {t.setUpdRetry}
+              </Button>
               <Button variant="outline" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={updater.downloadFullInstaller}>
                 <Download className="h-3 w-3" />
                 {t.setAboutDownload}

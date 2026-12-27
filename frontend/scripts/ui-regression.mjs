@@ -77,6 +77,7 @@ await page.addInitScript(() => {
   const values = {
     preview_untranscribed_recordings: { candidates: 1, enqueueable: 1, skipped: 0 },
     sherpa_onnx_get_models_directory: 'Models',
+    get_startup_recovery_status: { phase: 'ready', pending: 0, failed: 0, completed: 0 },
     get_retranscription_queue: [],
     get_recording_state: { is_recording: false },
     api_get_settings: { 'welcome.disabled': true, 'onboarding.completed': true },
@@ -101,7 +102,7 @@ await page.addInitScript(() => {
     api_get_recordings: [rec],
     api_get_recording: rec,
     api_get_recording_segments: { segments: [], total: 0, hasMore: false },
-    'plugin:app|version': '0.2.3',
+    'plugin:app|version': '0.2.4',
     'plugin:window|is_maximized': false,
     get_subtitle_segments: [],
   }
@@ -137,7 +138,7 @@ await page.addInitScript(() => {
       }
       if (cmd === 'enqueue_untranscribed_recordings' || cmd === 'start_retranscription_command') {
         window.mockSubmission = { cmd, language: args.language }
-        return cmd === 'enqueue_untranscribed_recordings' ? 1 : { meeting_id: 'sample', message: 'ok' }
+        return cmd === 'enqueue_untranscribed_recordings' ? 1 : { meeting_id: 'sample', job_id: 'mock-job', message: 'ok' }
       }
       if (cmd === 'switch_asr_model') {
         window.lastSwitch = args.remoteAsrModel

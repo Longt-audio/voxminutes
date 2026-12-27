@@ -286,6 +286,16 @@ fn get_app_update_status(owner_token: Option<String>) -> app_lifecycle::AppUpdat
     app_lifecycle::get_update_status(owner_token.as_deref())
 }
 
+#[tauri::command]
+fn get_startup_recovery_status() -> app_lifecycle::StartupRecoveryStatus {
+    app_lifecycle::startup_recovery_status()
+}
+
+#[tauri::command]
+async fn retry_startup_recovery(app: tauri::AppHandle) -> Result<(), String> {
+    app_lifecycle::retry_startup_recovery(app).await
+}
+
 /// Atomically check all busy activities and lock the app against starting a
 /// recording / dispatching paid queue work for the duration of an update
 /// session (download+install).  Exclusive: a second caller gets
@@ -1951,6 +1961,8 @@ pub fn run() {
             switch_asr_model,
             is_recording,
             get_app_update_status,
+            get_startup_recovery_status,
+            retry_startup_recovery,
             begin_app_update_session,
             end_app_update_session,
             get_transcription_status,

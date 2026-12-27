@@ -950,6 +950,18 @@ pub async fn start_retranscription<R: Runtime>(
     estimated_rtf: Option<f64>,
     context: RetranscriptionRunContext,
 ) -> Result<RetranscriptionResult> {
+    // Defense in depth for direct callers; the queue also gates promotion and
+    // re-checks before dispatch. Never acquire the singleton ASR guard for an
+    // isolated folder that staged background recovery is working on.
+    if crate::audio::retranscription_queue::is_recording_isolated(
+        &meeting_id,
+        Some(&meeting_folder_path),
+    ) {
+        return Err(anyhow!(
+            "recording_isolated: recording is isolated for recovery: {}",
+            meeting_id
+        ));
+    }
     let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
 
     // 任务会话（2026-09-22）：一次离线重识别 = 网关侧一个积分任务。
@@ -982,6 +994,27 @@ pub async fn start_retranscription<R: Runtime>(
 }
 
 pub(crate) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
+    // Folder-only isolation must also block folder-consuming callers that do
+    // not pass a recording id or take an archive claim (e.g. merge source
+    // validation calls this before any concat/DB/rename work). Never touch an
+    // isolated folder that staged background recovery is currently rewriting.
+    if crate::audio::retranscription_queue::is_recording_isolated(
+        "",
+        Some(&folder.to_string_lossy()),
+    ) || std::fs::canonicalize(folder)
+        .ok()
+        .is_some_and(|canon| {
+            crate::audio::retranscription_queue::is_recording_isolated(
+                "",
+                Some(&canon.to_string_lossy()),
+            )
+        })
+    {
+        return Err(anyhow!(
+            "recording_isolated: recording folder is isolated for recovery: {}",
+            folder.display()
+        ));
+    }
     let candidates = [
         "audio.mp4",
         "audio.m4a",
@@ -2740,6 +2773,18 @@ async fn run_retranscription<R: Runtime>(
         .and_then(|n| n.to_str())
         .unwrap_or("audio.mp4")
         .to_string();
+    // Never write canonical files / sidecar / DB rows into a folder that entered
+    // isolation recovery during transcription. The queue maps this marker back
+    // to `pending` so the task runs later (or resumes from checkpoint).
+    if crate::audio::retranscription_queue::is_recording_isolated(
+        &meeting_id,
+        Some(&folder_path.to_string_lossy()),
+    ) {
+        return Err(anyhow!(
+            "recording_isolated: recording became isolated before saving outputs: {}",
+            meeting_id
+        ));
+    }
     let elapsed_before_meta = start_time.elapsed().as_secs_f64();
     let save_outcome = save_offline_transcript_result(
         pool,
@@ -4389,6 +4434,8 @@ fn write_offline_transcripts_json(
 pub struct RetranscriptionStarted {
     pub meeting_id: String,
     pub message: String,
+    /// `start_retranscription_command` always returns `Some(non-empty job_id)`
+    /// on `Ok` and `Err(stable_code)` on failure; `Option` stays for wire compat.
     #[serde(default)]
     pub job_id: Option<String>,
 }
@@ -4407,27 +4454,25 @@ pub async fn start_retranscription_command<R: Runtime>(
         return Err("A merge operation is in progress".to_string());
     }
 
-    let job_id = crate::audio::retranscription_queue::enqueue(
+    // Single-item enqueue is atomic: it returns a real persisted job_id or a
+    // stable error code, never `Ok` with a missing/empty job_id.
+    let job_id = crate::audio::retranscription_queue::enqueue_single(
         &app,
-        vec![
-            crate::audio::retranscription_queue::RetranscriptionRequest {
-                recording_id: meeting_id.clone(),
-                folder_path: meeting_folder_path,
-                language,
-                model,
-                provider,
-                estimated_rtf,
-                source: Some("manual".to_string()),
-            },
-        ],
-    )?
-    .into_iter()
-    .next();
+        crate::audio::retranscription_queue::RetranscriptionRequest {
+            recording_id: meeting_id.clone(),
+            folder_path: meeting_folder_path,
+            language,
+            model,
+            provider,
+            estimated_rtf,
+            source: Some("manual".to_string()),
+        },
+    )?;
 
     Ok(RetranscriptionStarted {
         meeting_id,
         message: "Retranscription queued".to_string(),
-        job_id,
+        job_id: Some(job_id),
     })
 }
 
@@ -7742,5 +7787,179 @@ mod tests {
                 assert_eq!(std::fs::read(&primary).unwrap(), b"old");
             }
         }
+    }
+
+    fn single_test_job(id: &str, recording_id: &str, folder: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "recording_id": recording_id,
+            "folder_path": folder,
+            "language": "auto",
+            "model": "sense-voice",
+            "provider": "sherpaonnx",
+            "estimated_rtf": null,
+            "source": "manual",
+            "status": status,
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        })
+    }
+
+    async fn call_single_cmd<R: Runtime>(
+        app: &tauri::AppHandle<R>,
+        meeting_id: &str,
+        folder: &str,
+    ) -> Result<RetranscriptionStarted, String> {
+        start_retranscription_command(
+            app.clone(),
+            meeting_id.to_string(),
+            folder.to_string(),
+            Some("auto".to_string()),
+            Some("sense-voice".to_string()),
+            Some("sherpaonnx".to_string()),
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn start_retranscription_command_never_fakes_success_and_returns_stable_codes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+
+        {
+            let _q = crate::audio::retranscription_queue::install_test_queue_uninitialized().unwrap();
+            let err = call_single_cmd(app.handle(), "rec-a", "/recordings/rec-a")
+                .await
+                .expect_err("uninitialized queue must not return Ok");
+            assert_eq!(err, "queue_not_ready");
+            assert!(crate::audio::retranscription_queue::jobs().is_empty());
+        }
+
+        {
+            let _q = crate::audio::retranscription_queue::install_test_queue_init_failed("bad json")
+                .unwrap();
+            let err = call_single_cmd(app.handle(), "rec-a", "/recordings/rec-a")
+                .await
+                .expect_err("failed init must not return Ok");
+            assert_eq!(err, "queue_failed");
+            assert!(crate::audio::retranscription_queue::jobs().is_empty());
+        }
+
+        let busy_job: crate::audio::retranscription_queue::RetranscriptionJob =
+            serde_json::from_value(single_test_job(
+                "job-busy",
+                "rec-busy",
+                "/recordings/rec-busy",
+                "pending",
+            ))
+            .unwrap();
+        let _q = crate::audio::retranscription_queue::install_test_queue_ready(
+            tmp.path().join("queue.json"),
+            vec![busy_job],
+        )
+        .unwrap();
+
+        // Isolated by recording id.
+        crate::audio::retranscription_queue::set_isolated_recordings(
+            vec!["rec-id-iso".to_string()],
+            vec![],
+        );
+        let err = call_single_cmd(app.handle(), "rec-id-iso", "/recordings/rec-id-iso")
+            .await
+            .expect_err("isolated id must reject");
+        assert_eq!(err, "recording_isolated");
+
+        // Isolated by folder path ONLY (trailing slash / backslash normalization).
+        crate::audio::retranscription_queue::set_isolated_recordings(
+            vec![],
+            vec!["\\recordings\\rec-folder-iso\\".to_string()],
+        );
+        let err = call_single_cmd(app.handle(), "rec-folder-iso", "/recordings/rec-folder-iso")
+            .await
+            .expect_err("isolated folder must reject");
+        assert_eq!(err, "recording_isolated");
+
+        // Healthy sibling is NOT blocked by someone else's isolation.
+        crate::audio::retranscription_queue::set_isolated_recordings(
+            vec![],
+            vec!["/recordings/unrelated-recovering".to_string()],
+        );
+        // Existing pending job -> recording_busy (no duplicate job inserted).
+        let err = call_single_cmd(app.handle(), "rec-busy", "/recordings/rec-busy")
+            .await
+            .expect_err("unresolved existing job must report recording_busy");
+        assert_eq!(err, "recording_busy");
+
+        // Archive claim -> recording_claimed.
+        crate::audio::retranscription_queue::set_isolated_recordings(vec![], vec![]);
+        let claim = crate::audio::retranscription_queue::try_claim_recordings_for_archive(&[
+            "rec-claimed".to_string(),
+        ])
+        .unwrap();
+        let err = call_single_cmd(app.handle(), "rec-claimed", "/recordings/rec-claimed")
+            .await
+            .expect_err("archive claim must report recording_claimed");
+        assert_eq!(err, "recording_claimed");
+        drop(claim);
+
+        // None of the rejected calls may have inserted a phantom job.
+        let jobs = crate::audio::retranscription_queue::jobs();
+        assert_eq!(jobs.len(), 1, "only pre-existing busy job remains: {jobs:?}");
+        assert_eq!(jobs[0].recording_id, "rec-busy");
+    }
+
+    #[tokio::test]
+    async fn isolated_folder_is_blocked_in_audio_lookup_and_executor_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _q = crate::audio::retranscription_queue::install_test_queue_uninitialized().unwrap();
+        let folder_a = tmp.path().join("Rec_iso_src");
+        let folder_b = tmp.path().join("Rec_ok_src");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        std::fs::write(folder_a.join("audio.mp4"), b"audio-a").unwrap();
+        std::fs::write(folder_b.join("audio.mp4"), b"audio-b").unwrap();
+
+        // Folder-only isolation blocks folder consumers such as merge source
+        // validation even though audio.mp4 exists; healthy folder still works.
+        crate::audio::retranscription_queue::set_isolated_recordings(
+            vec![],
+            vec![folder_a.to_string_lossy().to_string()],
+        );
+        let err = find_audio_file(&folder_a).unwrap_err().to_string();
+        assert!(err.starts_with("recording_isolated"), "{err}");
+        let ok_b = find_audio_file(&folder_b).expect("healthy folder audio lookup unaffected");
+        assert_eq!(ok_b, folder_b.join("audio.mp4"));
+
+        // Executor entry refuses before probing files or acquiring engine guard.
+        // Use a nonexistent folder path: the error must be recording_isolated,
+        // proving isolation fired before audio discovery/decoding.
+        let app = tauri::test::mock_app();
+        let nonexistent_folder = tmp.path().join("does-not-exist");
+        crate::audio::retranscription_queue::set_isolated_recordings(
+            vec![],
+            vec![nonexistent_folder.to_string_lossy().to_string()],
+        );
+        let exec_err = start_retranscription(
+            app.handle().clone(),
+            "rec-exec-iso".to_string(),
+            nonexistent_folder.to_string_lossy().to_string(),
+            None,
+            None,
+            None,
+            None,
+            RetranscriptionRunContext {
+                job_id: "job-exec-iso".to_string(),
+                checkpoint_root: tmp.path().join("ckpt"),
+                resume_epoch: 0,
+                prior_attempt_started: false,
+                account_binding: None,
+                service_binding: None,
+            },
+        )
+        .await
+        .expect_err("isolated recording must be rejected by executor entry");
+        assert!(exec_err.to_string().starts_with("recording_isolated"), "{exec_err}");
     }
 }

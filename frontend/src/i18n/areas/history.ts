@@ -208,6 +208,31 @@ export interface HistoryMessages {
   histQueuePauseServiceMismatch: string
   histQueuePauseResultExpired: string
   histQueuePauseOther: string
+  /** 启动队列检查/恢复状态与重试入口 */
+  histStartupRecoveryChecking: string
+  histStartupRecoveryProgress: string
+  histStartupRecoveryFailedCount: string
+  histStartupRecoveryFailed: string
+  histStartupRecoveryHealthyHint: string
+  histStartupRecoveryRetry: string
+  /** 队列未就绪/恢复失败/录音隔离/占用/已有任务的错误映射（不含原始后端文本） */
+  histQueueErrorNotReady: string
+  histQueueErrorQueueFailed: string
+  histQueueErrorIsolated: string
+  histQueueErrorBusy: string
+  histQueueErrorClaimed: string
+  histQueueActionFailed: string
+  histQueueEnqueueFailed: string
+  histRetranscribeNotQueued: string
+  histRetranscribeAlreadyQueued: string
+  histQueueSkipReasonsLabel: string
+  histQueueSkipReasonNotReady: string
+  histQueueSkipReasonFailed: string
+  histQueueSkipReasonIsolated: string
+  histQueueSkipReasonBusy: string
+  histQueueSkipReasonClaimed: string
+  histQueueSkipReasonMissingAudio: string
+  histQueueSkipReasonOther: string
 }
 
 export const HISTORY_MESSAGES: Record<Language, HistoryMessages> = {
@@ -284,6 +309,29 @@ export const HISTORY_MESSAGES: Record<Language, HistoryMessages> = {
     histQueuePauseServiceMismatch: 'Remote service or model configuration changed',
     histQueuePauseResultExpired: 'Cached result expired — confirming may charge again',
     histQueuePauseOther: 'Cannot resume automatically',
+    histStartupRecoveryChecking: 'Checking recordings…',
+    histStartupRecoveryProgress: 'Recovering: {completed} done, {pending} pending',
+    histStartupRecoveryFailedCount: '{n} failed',
+    histStartupRecoveryFailed: 'Recovery failed',
+    histStartupRecoveryHealthyHint: 'Other recordings can still be used',
+    histStartupRecoveryRetry: 'Retry',
+    histQueueErrorNotReady: 'Transcription queue is starting up. Please try again shortly.',
+    histQueueErrorQueueFailed: 'Transcription queue recovery failed. Restart the app to try again.',
+    histQueueErrorIsolated: 'This recording is still being recovered or checked. Try again when it finishes.',
+    histQueueErrorBusy: 'This recording is busy (archiving, merging, or processing). Try again shortly.',
+    histQueueErrorClaimed: 'This recording already has a task in the queue. See the existing task above.',
+    histQueueActionFailed: 'Queue action failed. Please try again later.',
+    histQueueEnqueueFailed: 'Failed to add to the transcription queue',
+    histRetranscribeNotQueued: 'Not added to the queue. The recording may be recovering, busy, or already queued.',
+    histRetranscribeAlreadyQueued: 'Already queued — tracking the existing task.',
+    histQueueSkipReasonsLabel: 'Skipped: {reasons}',
+    histQueueSkipReasonNotReady: '{n} queue not ready',
+    histQueueSkipReasonFailed: '{n} queue failed',
+    histQueueSkipReasonIsolated: '{n} recovering',
+    histQueueSkipReasonBusy: '{n} busy',
+    histQueueSkipReasonClaimed: '{n} already queued',
+    histQueueSkipReasonMissingAudio: '{n} missing audio',
+    histQueueSkipReasonOther: '{n} unavailable',
     histPageSubtitle: 'Manage recordings and transcripts',
     histLoadListFailed: 'Failed to load recordings',
     histLoadDetailFailed: 'Failed to load recording details',
@@ -471,6 +519,29 @@ export const HISTORY_MESSAGES: Record<Language, HistoryMessages> = {
     histQueuePauseServiceMismatch: '远程服务或模型配置已变化',
     histQueuePauseResultExpired: '缓存结果已过期，确认后可能再次收费',
     histQueuePauseOther: '无法自动续跑',
+    histStartupRecoveryChecking: '正在检查录音…',
+    histStartupRecoveryProgress: '恢复中：已完成 {completed}，待恢复 {pending}',
+    histStartupRecoveryFailedCount: '{n} 项失败',
+    histStartupRecoveryFailed: '队列恢复失败',
+    histStartupRecoveryHealthyHint: '其余录音可正常操作',
+    histStartupRecoveryRetry: '重试',
+    histQueueErrorNotReady: '转写队列正在启动或检查中，请稍后重试。',
+    histQueueErrorQueueFailed: '转写队列恢复失败。请重启应用再试。',
+    histQueueErrorIsolated: '该录音正在恢复或检查中，完成后才能操作。',
+    histQueueErrorBusy: '该录音正被归档、合并或处理占用，请稍后重试。',
+    histQueueErrorClaimed: '该录音已有未完成的队列任务，请查看上方现有任务。',
+    histQueueActionFailed: '队列操作失败，请稍后重试。',
+    histQueueEnqueueFailed: '加入转写队列失败',
+    histRetranscribeNotQueued: '未加入队列：该录音可能正在恢复、被占用或已在队列中。',
+    histRetranscribeAlreadyQueued: '该录音已在队列中，正在跟踪现有任务。',
+    histQueueSkipReasonsLabel: '跳过原因：{reasons}',
+    histQueueSkipReasonNotReady: '{n} 条队列未就绪',
+    histQueueSkipReasonFailed: '{n} 条队列恢复失败',
+    histQueueSkipReasonIsolated: '{n} 条恢复中',
+    histQueueSkipReasonBusy: '{n} 条占用中',
+    histQueueSkipReasonClaimed: '{n} 条已在队列',
+    histQueueSkipReasonMissingAudio: '{n} 条缺少音频',
+    histQueueSkipReasonOther: '{n} 条暂不可处理',
     histPageSubtitle: '录音与转写管理',
     histLoadListFailed: '加载录音列表失败',
     histLoadDetailFailed: '加载录音详情失败',
@@ -658,6 +729,29 @@ export const HISTORY_MESSAGES: Record<Language, HistoryMessages> = {
     histQueuePauseServiceMismatch: '遠端服務或模型設定已變更',
     histQueuePauseResultExpired: '快取結果已過期，確認後可能再次收費',
     histQueuePauseOther: '無法自動續跑',
+    histStartupRecoveryChecking: '正在檢查錄音…',
+    histStartupRecoveryProgress: '復原中：已完成 {completed}，待復原 {pending}',
+    histStartupRecoveryFailedCount: '{n} 項失敗',
+    histStartupRecoveryFailed: '佇列復原失敗',
+    histStartupRecoveryHealthyHint: '其餘錄音可正常操作',
+    histStartupRecoveryRetry: '重試',
+    histQueueErrorNotReady: '轉寫佇列正在啟動或檢查中，請稍後重試。',
+    histQueueErrorQueueFailed: '轉寫佇列復原失敗。請重新啟動應用程式。',
+    histQueueErrorIsolated: '此錄音正在復原或檢查中，完成後才能操作。',
+    histQueueErrorBusy: '此錄音正被歸檔、合併或處理占用，請稍後重試。',
+    histQueueErrorClaimed: '此錄音已有未完成的佇列任務，請查看上方現有任務。',
+    histQueueActionFailed: '佇列操作失敗，請稍後重試。',
+    histQueueEnqueueFailed: '加入轉寫佇列失敗',
+    histRetranscribeNotQueued: '未加入佇列：此錄音可能正在復原、被占用或已在佇列中。',
+    histRetranscribeAlreadyQueued: '此錄音已在佇列中，正在追蹤現有任務。',
+    histQueueSkipReasonsLabel: '略過原因：{reasons}',
+    histQueueSkipReasonNotReady: '{n} 筆佇列未就緒',
+    histQueueSkipReasonFailed: '{n} 筆佇列復原失敗',
+    histQueueSkipReasonIsolated: '{n} 筆復原中',
+    histQueueSkipReasonBusy: '{n} 筆占用中',
+    histQueueSkipReasonClaimed: '{n} 筆已在佇列',
+    histQueueSkipReasonMissingAudio: '{n} 筆缺少音訊',
+    histQueueSkipReasonOther: '{n} 筆暫不可處理',
     histPageSubtitle: '錄音與轉寫管理',
     histLoadListFailed: '載入錄音列表失敗',
     histLoadDetailFailed: '載入錄音詳情失敗',
@@ -845,6 +939,29 @@ export const HISTORY_MESSAGES: Record<Language, HistoryMessages> = {
     histQueuePauseServiceMismatch: '원격 서비스 또는 모델 설정이 변경됨',
     histQueuePauseResultExpired: '캐시 결과 만료 — 확인 시 다시 요금이 청구될 수 있음',
     histQueuePauseOther: '자동으로 이어서 실행할 수 없음',
+    histStartupRecoveryChecking: '녹음 확인 중…',
+    histStartupRecoveryProgress: '복구 중: 완료 {completed}, 대기 {pending}',
+    histStartupRecoveryFailedCount: '{n}개 실패',
+    histStartupRecoveryFailed: '대기열 복구 실패',
+    histStartupRecoveryHealthyHint: '다른 녹음은 계속 사용할 수 있습니다',
+    histStartupRecoveryRetry: '다시 시도',
+    histQueueErrorNotReady: '전사 대기열을 시작하거나 확인하는 중입니다. 잠시 후 다시 시도하세요.',
+    histQueueErrorQueueFailed: '전사 대기열 복구에 실패했습니다. 앱을 다시 시작하세요.',
+    histQueueErrorIsolated: '이 녹음은 복구 또는 검사 중입니다. 완료 후 다시 시도하세요.',
+    histQueueErrorBusy: '이 녹음은 아카이브·병합·처리 중입니다. 잠시 후 다시 시도하세요.',
+    histQueueErrorClaimed: '이 녹음에는 이미 대기열 작업이 있습니다. 위의 기존 작업을 확인하세요.',
+    histQueueActionFailed: '대기열 작업에 실패했습니다. 잠시 후 다시 시도하세요.',
+    histQueueEnqueueFailed: '전사 대기열에 추가하지 못했습니다',
+    histRetranscribeNotQueued: '대기열에 추가되지 않았습니다. 복구 중이거나 사용 중이거나 이미 대기열에 있을 수 있습니다.',
+    histRetranscribeAlreadyQueued: '이미 대기열에 있습니다. 기존 작업을 추적합니다.',
+    histQueueSkipReasonsLabel: '사유: {reasons}',
+    histQueueSkipReasonNotReady: '{n}개 대기열 미준비',
+    histQueueSkipReasonFailed: '{n}개 대기열 복구 실패',
+    histQueueSkipReasonIsolated: '{n}개 복구 중',
+    histQueueSkipReasonBusy: '{n}개 사용 중',
+    histQueueSkipReasonClaimed: '{n}개 이미 대기열에 있음',
+    histQueueSkipReasonMissingAudio: '{n}개 오디오 없음',
+    histQueueSkipReasonOther: '{n}개 일시 처리 불가',
     histPageSubtitle: '녹음 및 받아쓰기 관리',
     histLoadListFailed: '녹음 목록을 불러오지 못했습니다',
     histLoadDetailFailed: '녹음 상세 정보를 불러오지 못했습니다',
@@ -1032,6 +1149,29 @@ export const HISTORY_MESSAGES: Record<Language, HistoryMessages> = {
     histQueuePauseServiceMismatch: 'リモートサービスまたはモデルの設定が変更されました',
     histQueuePauseResultExpired: 'キャッシュ結果が期限切れ — 確認すると再課金の可能性',
     histQueuePauseOther: '自動で再開できません',
+    histStartupRecoveryChecking: '録音を確認中…',
+    histStartupRecoveryProgress: '復旧中: 完了 {completed}、残り {pending}',
+    histStartupRecoveryFailedCount: '{n} 件失敗',
+    histStartupRecoveryFailed: 'キューの復旧に失敗',
+    histStartupRecoveryHealthyHint: '他の録音はそのまま操作できます',
+    histStartupRecoveryRetry: '再試行',
+    histQueueErrorNotReady: '文字起こしキューを起動・確認中です。しばらくしてから再試行してください。',
+    histQueueErrorQueueFailed: '文字起こしキューの復旧に失敗しました。アプリを再起動してください。',
+    histQueueErrorIsolated: 'この録音は復旧または確認中です。完了してから再試行してください。',
+    histQueueErrorBusy: 'この録音はアーカイブ・結合・処理中です。しばらくしてから再試行してください。',
+    histQueueErrorClaimed: 'この録音にはすでにキューのタスクがあります。上部の既存タスクをご確認ください。',
+    histQueueActionFailed: 'キュー操作に失敗しました。しばらくしてから再試行してください。',
+    histQueueEnqueueFailed: '文字起こしキューに追加できませんでした',
+    histRetranscribeNotQueued: 'キューに追加されませんでした。復旧中・使用中、またはすでにキューにある可能性があります。',
+    histRetranscribeAlreadyQueued: 'すでにキューにあります。既存のタスクを表示します。',
+    histQueueSkipReasonsLabel: 'スキップ理由: {reasons}',
+    histQueueSkipReasonNotReady: '{n} 件キュー未準備',
+    histQueueSkipReasonFailed: '{n} 件キュー復旧失敗',
+    histQueueSkipReasonIsolated: '{n} 件復旧中',
+    histQueueSkipReasonBusy: '{n} 件使用中',
+    histQueueSkipReasonClaimed: '{n} 件キュー追加済み',
+    histQueueSkipReasonMissingAudio: '{n} 件音声なし',
+    histQueueSkipReasonOther: '{n} 件一時処理不可',
     histPageSubtitle: '録音と文字起こしの管理',
     histLoadListFailed: '録音リストを読み込めませんでした',
     histLoadDetailFailed: '録音の詳細を読み込めませんでした',

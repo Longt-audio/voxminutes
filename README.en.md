@@ -38,9 +38,9 @@
 
 ---
 
-> ## 🚀 v0.2.3 is out · Now Available
+> ## 🚀 v0.2.4 is out · Now Available
 >
-> Review your transcript while audio saves in the background. Five themes and new Qwen cloud models are available. Your credits carry over.
+> Other recordings stay usable while background recovery runs, with clearer status, retry and skip reasons.
 >
 > Core capabilities since 0.2.0: **brings cloud models into the app, floats subtitles onto your desktop, and cleanly separates free from paid.**
 >
@@ -257,7 +257,7 @@ More commands in [docs/DEV_COMMANDS.md](docs/DEV_COMMANDS.md).
 | Version | Goals |
 |------|------|
 | v0.1.0 | Live/offline transcription, two translation engines, local meeting notes, history & export, model download/import, first-run wizard |
-| **v0.2.3 (current)** | Review your transcript while audio saves in the background. Five themes and new Qwen cloud models are available. Your credits carry over. |
+| **v0.2.4 (current)** | Other recordings stay usable while background recovery runs, with clearer status, retry and skip reasons. |
 | v0.3.0 | Select-to-translate, push-to-talk interpretation, live summaries, on-device speaker diarisation |
 | Later | macOS / Linux builds, team collaboration |
 

@@ -21,11 +21,16 @@
 //!    start wins (and the update begin is rejected) or the update session wins
 //!    (and the start-recording command is rejected before doing any work).
 //! 3. **Startup ordering state machine** (`StartupCoordinator`).  Queue init is
-//!    refused until dependencies are ready and orphan-history recovery has
-//!    completed.  `run_ordered_startup` is the production driver.
+//!    refused until dependencies are ready and pre-init recovery checks have
+//!    completed.  `run_ordered_startup` is the production driver: it registers
+//!    candidate/failure isolation and initializes the queue after archive replay
+//!    + read-only inventory, then recovers pending orphan folders serially in
+//!    the background.
 
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1136,6 +1141,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// (`item_transient_errors`) are retried bounded, then the affected folders
 /// are isolated and the healthy queue may proceed.  Per-item hard failures
 /// are likewise isolated; they never loop or block unrelated recordings.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RecoveryScanSummary {
     recovered: usize,
@@ -1159,6 +1165,7 @@ struct RecoveryScanSummary {
 /// (bounded retry, then isolate) and `hard_failures` (isolate; never block
 /// healthy work).  `isolated_folders` comes from the orphan report only
 /// (archive hard failures are journals, not recording folders).
+#[cfg_attr(not(test), allow(dead_code))]
 fn summarize_recovery_reports(
     archive: &crate::audio::recording_archive::ArchiveRecoveryReport,
     orphan: &crate::audio::orphan_recovery::OrphanRecoveryReport,
@@ -1176,39 +1183,60 @@ fn summarize_recovery_reports(
     }
 }
 
-/// Map isolated recovery folders to any existing recording IDs in the local
-/// DB, so archive claims keyed by recording ID are blocked as well as pending
-/// queue jobs keyed by folder path.  Missing rows / missing AppState yield no
-/// IDs (folder-path isolation still applies); DB errors are logged only.
-async fn recording_ids_for_folders<R: Runtime>(
-    app: &AppHandle<R>,
-    folders: &[String],
-) -> Vec<String> {
-    if folders.is_empty() {
-        return Vec::new();
+/// Internal map key matching `retranscription_queue` folder normalization
+/// (trim, backslash -> '/', strip trailing slashes). On Windows the internal
+/// map key is lowercased for case-insensitive matching, but the original path
+/// strings (and DB `folder_path` strings) are always what we register in the
+/// queue isolation registry so queue lookups match literally.
+use crate::audio::retranscription_queue::normalize_isolation_folder as normalize_isolation_key;
+
+/// One-shot lookup of `(recording_id, folder_path)` rows grouped by normalized
+/// folder key. Matching in Rust by normalized `folder_path` avoids missing a DB
+/// row whose stored path differs only by slashes or trailing separator — the
+/// recording ID is what blocks ID-keyed delete / merge / archive claims.
+async fn folder_recording_map_on_pool(
+    pool: &sqlx::SqlitePool,
+) -> Result<HashMap<String, Vec<(String, String)>>, String> {
+    let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT id, folder_path FROM recordings WHERE folder_path IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("failed to load recording folder_path mappings: {e}"))?;
+    let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (id, folder) in rows {
+        let Some(folder) = folder else { continue };
+        if folder.trim().is_empty() || id.trim().is_empty() {
+            continue;
+        }
+        map.entry(normalize_isolation_key(&folder))
+            .or_default()
+            .push((id, folder));
     }
-    let Some(state) = app.try_state::<crate::state::AppState>() else {
-        warn!("Startup ordering: AppState unavailable while mapping isolated folders to recording ids");
-        return Vec::new();
-    };
-    let pool = state.db_manager.pool();
-    let mut ids = Vec::new();
-    for folder in folders {
-        match sqlx::query_scalar::<_, String>("SELECT id FROM recordings WHERE folder_path = ?")
-            .bind(folder)
-            .fetch_all(pool)
-            .await
-        {
-            Ok(found) => ids.extend(found),
-            Err(e) => warn!(
-                "Startup ordering: failed to map isolated folder {} to a recording id: {}",
-                folder, e
-            ),
+    for values in map.values_mut() {
+        values.sort();
+        values.dedup();
+    }
+    Ok(map)
+}
+
+/// Best-effort refresh of DB recording IDs for one folder after an attempt
+/// (a failed attempt may have inserted a new `recoverable` history row).
+async fn recording_ids_for_folder_on_pool(
+    pool: &sqlx::SqlitePool,
+    folder_key: &str,
+) -> Vec<String> {
+    let target = normalize_isolation_key(folder_key);
+    match folder_recording_map_on_pool(pool).await {
+        Ok(map) => map
+            .get(&target)
+            .map(|rows| rows.iter().map(|(id, _)| id.clone()).collect())
+            .unwrap_or_default(),
+        Err(e) => {
+            warn!("Startup ordering: failed to refresh recording ids for isolated folder: {}", e);
+            Vec::new()
         }
     }
-    ids.sort();
-    ids.dedup();
-    ids
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1240,6 +1268,7 @@ fn with_startup_coordinator<T>(
 /// - queue init is invoked exactly once, only after the coordinator allows
 ///   it; the isolation registry is replaced from the FINAL scan right before
 ///   init (empty lists clear previous isolation for a now-fixed recording).
+#[cfg_attr(not(test), allow(dead_code))]
 async fn run_startup_pipeline<F, Fut, I, S>(
     coordinator: &Mutex<StartupCoordinator>,
     mut scan: F,
@@ -1387,25 +1416,813 @@ where
     }
 }
 
-/// Production startup driver. Called only after model dir, database, remote
-/// endpoint+license config and the remote-enabled switch are loaded.  Archive
-/// crash journals are replayed first, then orphan-history recovery; the queue
-/// is initialized (once) only when no GLOBAL transient error remains.  Isolated
-/// per-record failures (hard, or item-transient after bounded retries) are
-/// preserved, registered in the queue isolation registry before init, and do
-/// not block healthy recordings.
+// ============================================================================
+// 0.2.4 phased startup: inventory -> isolate candidates -> queue init -> background per-item recovery
+// ============================================================================
+
+/// Public phase string values for `startup_recovery_status` polling. Serialized
+/// lowercase: `"checking" | "recovering" | "ready" | "failed"`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupRecoveryStatusPhase {
+    Checking,
+    Recovering,
+    Ready,
+    Failed,
+}
+
+/// Path-free status snapshot polled by the frontend. Counts refer to startup
+/// recovery candidates tracked in this process; healthy queue items are never
+/// counted here. `pending + failed + completed` is always internally consistent
+/// because per-folder states are counted from one map.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartupRecoveryStatus {
+    pub phase: StartupRecoveryStatusPhase,
+    pub pending: usize,
+    pub failed: usize,
+    pub completed: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackedRecoveryItemState {
+    Pending,
+    Failed,
+    Completed,
+}
+
+#[derive(Debug, Default)]
+struct StartupRecoveryStatusTracker {
+    queue_initialized: bool,
+    fatal_failed: bool,
+    pass_running: bool,
+    items: BTreeMap<String, TrackedRecoveryItemState>,
+}
+
+impl StartupRecoveryStatusTracker {
+    fn snapshot(&self) -> StartupRecoveryStatus {
+        let mut pending = 0usize;
+        let mut failed = 0usize;
+        let mut completed = 0usize;
+        for state in self.items.values() {
+            match state {
+                TrackedRecoveryItemState::Pending => pending += 1,
+                TrackedRecoveryItemState::Failed => failed += 1,
+                TrackedRecoveryItemState::Completed => completed += 1,
+            }
+        }
+        let phase = if self.fatal_failed {
+            StartupRecoveryStatusPhase::Failed
+        } else if !self.queue_initialized {
+            StartupRecoveryStatusPhase::Checking
+        } else if self.pass_running {
+            StartupRecoveryStatusPhase::Recovering
+        } else if failed > 0 || pending > 0 {
+            StartupRecoveryStatusPhase::Failed
+        } else {
+            StartupRecoveryStatusPhase::Ready
+        };
+        StartupRecoveryStatus {
+            phase,
+            pending,
+            failed,
+            completed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct IsolatedFolderEntry {
+    folder_paths: BTreeSet<String>,
+    recording_ids: BTreeSet<String>,
+}
+
+/// Per-folder isolation mirror so releasing ONE folder (or refreshing its DB
+/// recording IDs) can rebuild the queue's replace-all registry without clearing
+/// other pending/failed folders or non-startup callers' expectations. Lifecycle
+/// is the only production writer of `set_isolated_recordings`.
+#[derive(Debug, Default)]
+struct RecoveryIsolationRegistry {
+    entries: BTreeMap<String, IsolatedFolderEntry>,
+}
+
+impl RecoveryIsolationRegistry {
+    fn entry_from_candidate(candidate: &StartupRecoveryCandidate) -> IsolatedFolderEntry {
+        IsolatedFolderEntry {
+            folder_paths: candidate
+                .folder_paths
+                .iter()
+                .map(|f| f.trim().to_string())
+                .filter(|f| !f.is_empty())
+                .collect(),
+            recording_ids: candidate
+                .recording_ids
+                .iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect(),
+        }
+    }
+
+    /// Fresh inventory sync: replace this folder's entry with current DB ids.
+    fn upsert_fresh(&mut self, candidate: &StartupRecoveryCandidate) {
+        self.entries.insert(
+            candidate.key.clone(),
+            Self::entry_from_candidate(candidate),
+        );
+    }
+
+    fn merge_recording_ids(&mut self, key: &str, ids: &[String]) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            for id in ids {
+                let id = id.trim();
+                if !id.is_empty() {
+                    entry.recording_ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Returns `(recording_ids, folder_paths)` matching
+    /// `retranscription_queue::set_isolated_recordings` argument order.
+    fn lists(&self) -> (Vec<String>, Vec<String>) {
+        let mut ids = Vec::new();
+        let mut folders = Vec::new();
+        for entry in self.entries.values() {
+            ids.extend(entry.recording_ids.iter().cloned());
+            folders.extend(entry.folder_paths.iter().cloned());
+        }
+        ids.sort();
+        ids.dedup();
+        folders.sort();
+        folders.dedup();
+        (ids, folders)
+    }
+}
+
+#[derive(Debug, Default)]
+struct StartupRecoveryRuntime {
+    status: StartupRecoveryStatusTracker,
+    isolation: RecoveryIsolationRegistry,
+}
+
+static STARTUP_RECOVERY_RUNTIME: std::sync::LazyLock<Mutex<StartupRecoveryRuntime>> =
+    std::sync::LazyLock::new(|| Mutex::new(StartupRecoveryRuntime::default()));
+static STARTUP_RECOVERY_PASS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+fn with_recovery_runtime<T>(
+    runtime: &Mutex<StartupRecoveryRuntime>,
+    f: impl FnOnce(&mut StartupRecoveryRuntime) -> T,
+) -> T {
+    let mut guard = runtime.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+/// Path-free startup recovery status for frontend polling. Never contains
+/// folder paths, recording titles or raw error messages.
+pub fn startup_recovery_status() -> StartupRecoveryStatus {
+    let status = with_recovery_runtime(&STARTUP_RECOVERY_RUNTIME, |rt| rt.status.snapshot());
+    if status.phase != StartupRecoveryStatusPhase::Checking
+        && !crate::audio::retranscription_queue::is_queue_ready()
+    {
+        return StartupRecoveryStatus { phase: StartupRecoveryStatusPhase::Failed, pending: 0, failed: 0, completed: status.completed };
+    }
+    status
+}
+
+struct PassRunningGuard<'a> {
+    runtime: &'a Mutex<StartupRecoveryRuntime>,
+}
+
+impl<'a> PassRunningGuard<'a> {
+    fn new(runtime: &'a Mutex<StartupRecoveryRuntime>) -> Self {
+        with_recovery_runtime(runtime, |rt| rt.status.pass_running = true);
+        Self { runtime }
+    }
+}
+
+impl Drop for PassRunningGuard<'_> {
+    fn drop(&mut self) {
+        with_recovery_runtime(self.runtime, |rt| rt.status.pass_running = false);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StartupRecoveryCandidate {
+    /// Normalized internal identity key (never serialized to frontend).
+    key: String,
+    folder: PathBuf,
+    /// Folder strings registered in queue folder isolation (candidate path +
+    /// matched DB `folder_path` strings).
+    folder_paths: Vec<String>,
+    /// Known DB recording IDs (registered in ID isolation so delete / merge /
+    /// archive claims and retry-by-id are blocked too).
+    recording_ids: Vec<String>,
+}
+
+#[derive(Debug)]
+struct PhasedPrecheckReport {
+    summary: RecoveryScanSummary,
+    /// Candidates to attempt serially in the background after queue init.
+    candidates: Vec<StartupRecoveryCandidate>,
+    /// Folders isolated as failed immediately before queue init without an
+    /// automatic startup synthesis pass (known-failed unchanged, intake hard /
+    /// item-transient failures). Explicit retry re-attempts them.
+    pre_isolated_failed: Vec<StartupRecoveryCandidate>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CandidateAttemptResult {
+    completed: bool,
+    recording_ids: Vec<String>,
+    outcomes: Vec<crate::audio::orphan_recovery::OrphanRecoveryOutcome>,
+}
+
+/// Serial per-item pass shared by the post-init startup pass and manual retry.
+/// The caller holds `PassRunningGuard` and the pass lock. `settle` runs AFTER
+/// isolation updates (and worker kick on success) so emitted recovery events
+/// never race UI actions against stale isolation state.
+async fn run_serial_candidate_pass<R, RFut, Reg, K, S, St>(
+    runtime: &Mutex<StartupRecoveryRuntime>,
+    candidates: Vec<StartupRecoveryCandidate>,
+    recover_one: &mut R,
+    register_isolation: &mut Reg,
+    kick_worker: &mut K,
+    should_stop: &mut S,
+    settle: &mut St,
+) where
+    R: FnMut(StartupRecoveryCandidate) -> RFut,
+    RFut: std::future::Future<Output = CandidateAttemptResult>,
+    Reg: FnMut(Vec<String>, Vec<String>),
+    K: FnMut(),
+    S: FnMut() -> bool,
+    St: FnMut(&CandidateAttemptResult),
+{
+    use futures_util::FutureExt;
+    for candidate in candidates {
+        if should_stop() {
+            info!(
+                "Startup ordering: serial recovery pass paused before remaining items; unprocessed items stay isolated"
+            );
+            break;
+        }
+        // Recovery guard covers ONLY real recovery work: installation and
+        // recovery are mutually exclusive, and an update session can still
+        // begin between items (which then defers the remaining items below).
+        let guard = match try_begin_recovery() {
+            Some(guard) => guard,
+            None => {
+                info!(
+                    "Startup ordering: update session or another recovery is active; deferring remaining candidates (still isolated)"
+                );
+                break;
+            }
+        };
+        let result = std::panic::AssertUnwindSafe(recover_one(candidate.clone()))
+            .catch_unwind()
+            .await;
+        drop(guard);
+
+        match result {
+            Ok(outcome) if outcome.completed => {
+                with_recovery_runtime(runtime, |rt| {
+                    rt.isolation.remove(&candidate.key);
+                    rt.status
+                        .items
+                        .insert(candidate.key.clone(), TrackedRecoveryItemState::Completed);
+                });
+                let (ids, folders) =
+                    with_recovery_runtime(runtime, |rt| rt.isolation.lists());
+                register_isolation(ids, folders);
+                kick_worker();
+                settle(&outcome);
+            }
+            Ok(outcome) => {
+                with_recovery_runtime(runtime, |rt| {
+                    rt.isolation
+                        .merge_recording_ids(&candidate.key, &outcome.recording_ids);
+                    rt.status
+                        .items
+                        .insert(candidate.key.clone(), TrackedRecoveryItemState::Failed);
+                });
+                let (ids, folders) =
+                    with_recovery_runtime(runtime, |rt| rt.isolation.lists());
+                register_isolation(ids, folders);
+                settle(&outcome);
+            }
+            Err(payload) => {
+                warn!(
+                    "Startup ordering: per-item recovery panicked (folder kept isolated): {}",
+                    panic_payload_message(payload.as_ref())
+                );
+                with_recovery_runtime(runtime, |rt| {
+                    rt.status
+                        .items
+                        .insert(candidate.key.clone(), TrackedRecoveryItemState::Failed);
+                });
+            }
+        }
+    }
+}
+
+/// Phased startup pipeline: bounded pre-check (archive replay + read-only
+/// inventory) under `StartupCoordinator` retry/global rules -> register merged
+/// isolation -> initialize queue once -> serial background recovery of
+/// candidates while healthy queue jobs run.
+///
+/// `run_startup_pipeline` is kept unchanged for its original contract/tests.
+async fn run_phased_startup_pipeline<P, PFut, I, Reg, R, RFut, K, S, St>(
+    coordinator: &Mutex<StartupCoordinator>,
+    runtime: &Mutex<StartupRecoveryRuntime>,
+    pass_lock: &tokio::sync::Mutex<()>,
+    mut precheck: P,
+    mut init_queue: I,
+    mut register_isolation: Reg,
+    mut recover_one: R,
+    mut kick_worker: K,
+    mut should_stop: S,
+    mut settle: St,
+) -> StartupPipelineOutcome
+where
+    P: FnMut() -> PFut,
+    PFut: std::future::Future<Output = Result<PhasedPrecheckReport, String>>,
+    I: FnMut(),
+    Reg: FnMut(Vec<String>, Vec<String>),
+    R: FnMut(StartupRecoveryCandidate) -> RFut,
+    RFut: std::future::Future<Output = CandidateAttemptResult>,
+    K: FnMut(),
+    S: FnMut() -> bool,
+    St: FnMut(&CandidateAttemptResult),
+{
+    use futures_util::FutureExt;
+    let _pass_guard = pass_lock.lock().await;
+    with_recovery_runtime(runtime, |rt| {
+        rt.status = StartupRecoveryStatusTracker::default();
+        rt.isolation.clear();
+    });
+
+    let accepted = loop {
+        let entered = with_startup_coordinator(coordinator, |c| c.begin_recovery().is_ok());
+        if !entered {
+            error!(
+                "Startup ordering: cannot enter phased pre-check (coordinator phase={:?}); queue init stays blocked",
+                with_startup_coordinator(coordinator, |c| c.phase())
+            );
+            with_recovery_runtime(runtime, |rt| rt.status.fatal_failed = true);
+            return StartupPipelineOutcome::RecoveryFailed;
+        }
+        // Waiting on an update is not a failed inventory. A long download
+        // must not consume the retry budget and strand the queue until restart.
+        let guard = loop {
+            if let Some(guard) = try_begin_recovery() {
+                break guard;
+            }
+            if exit_in_progress() {
+                return StartupPipelineOutcome::RecoveryFailed;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let outcome = std::panic::AssertUnwindSafe(precheck()).catch_unwind().await;
+        drop(guard);
+
+        match outcome {
+            Ok(Ok(report)) => {
+                let summary = &report.summary;
+                if summary.global_transient_errors > 0 {
+                    warn!(
+                        "Startup ordering: phased pre-check saw {} global transient error(s); queue init blocked pending bounded retry",
+                        summary.global_transient_errors
+                    );
+                }
+                if summary.hard_failures > 0 {
+                    warn!(
+                        "Startup ordering: phased pre-check saw {} isolated per-item hard failure(s); originals preserved",
+                        summary.hard_failures
+                    );
+                }
+                if summary.item_transient_errors > 0 {
+                    warn!(
+                        "Startup ordering: phased pre-check saw {} item-scoped transient error(s)",
+                        summary.item_transient_errors
+                    );
+                }
+                let disposition = with_startup_coordinator(coordinator, |c| {
+                    c.recovery_scan(
+                        summary.global_transient_errors,
+                        summary.item_transient_errors,
+                    )
+                    .unwrap_or(RecoveryScanOutcome::Failed)
+                });
+                match disposition {
+                    RecoveryScanOutcome::ReadyForQueue => break report,
+                    RecoveryScanOutcome::RetryPending => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    RecoveryScanOutcome::Failed => {
+                        error!(
+                            "Startup ordering: global errors persisted through bounded pre-check retries; queue init deferred to next start"
+                        );
+                        with_recovery_runtime(runtime, |rt| rt.status.fatal_failed = true);
+                        return StartupPipelineOutcome::RecoveryFailed;
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                warn!(
+                    "Startup ordering: phased pre-check returned ordinary error (treated as global, bounded retry): {}",
+                    error
+                );
+                let disposition = with_startup_coordinator(coordinator, |c| {
+                    c.recovery_scan(1, 0).unwrap_or(RecoveryScanOutcome::Failed)
+                });
+                match disposition {
+                    RecoveryScanOutcome::RetryPending => continue,
+                    _ => {
+                        with_recovery_runtime(runtime, |rt| rt.status.fatal_failed = true);
+                        return StartupPipelineOutcome::RecoveryFailed;
+                    }
+                }
+            }
+            Err(payload) => {
+                error!(
+                    "Startup ordering: phased pre-check panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                );
+                let retry =
+                    with_startup_coordinator(coordinator, |c| c.recovery_failed().unwrap_or(false));
+                if retry {
+                    continue;
+                }
+                with_recovery_runtime(runtime, |rt| rt.status.fatal_failed = true);
+                return StartupPipelineOutcome::RecoveryFailed;
+            }
+        }
+    };
+
+    // Merge temporary candidate occupancy with failed/corruption isolation and
+    // register BEFORE queue init (replace-all via our complete mirror).
+    with_recovery_runtime(runtime, |rt| {
+        rt.isolation.clear();
+        rt.status.items.clear();
+        for candidate in &accepted.candidates {
+            rt.isolation.upsert_fresh(candidate);
+            rt.status
+                .items
+                .insert(candidate.key.clone(), TrackedRecoveryItemState::Pending);
+        }
+        for candidate in &accepted.pre_isolated_failed {
+            rt.isolation.upsert_fresh(candidate);
+            rt.status
+                .items
+                .entry(candidate.key.clone())
+                .or_insert(TrackedRecoveryItemState::Failed);
+        }
+    });
+    let (ids, folders) = with_recovery_runtime(runtime, |rt| rt.isolation.lists());
+    register_isolation(ids, folders);
+
+    if !with_startup_coordinator(coordinator, |c| c.begin_queue_init().is_ok()) {
+        error!(
+            "Startup ordering: coordinator refused phased queue init (phase={:?})",
+            with_startup_coordinator(coordinator, |c| c.phase())
+        );
+        with_recovery_runtime(runtime, |rt| rt.status.fatal_failed = true);
+        return StartupPipelineOutcome::RecoveryFailed;
+    }
+    init_queue();
+    with_recovery_runtime(runtime, |rt| rt.status.queue_initialized = true);
+    info!(
+        "Startup ordering: queue initialized after dependency/archive/inventory pre-check and isolation registration; healthy jobs unblocked"
+    );
+
+    if !accepted.candidates.is_empty() {
+        let _running_guard = PassRunningGuard::new(runtime);
+        run_serial_candidate_pass(
+            runtime,
+            accepted.candidates,
+            &mut recover_one,
+            &mut register_isolation,
+            &mut kick_worker,
+            &mut should_stop,
+            &mut settle,
+        )
+        .await;
+    }
+    StartupPipelineOutcome::QueueInitialized
+}
+
+/// Manual retry pass (caller holds pass lock and has verified queue readiness).
+/// Re-inventories current candidates on disk (including previously failed ones
+/// regardless of unchanged failure fingerprints). Only retry existing isolated
+/// folders. A missing mount or changed save root must not remove protection.
+async fn run_phased_retry<In, InFut, Reg, R, RFut, K, S, St>(
+    runtime: &Mutex<StartupRecoveryRuntime>,
+    mut inventory: In,
+    mut register_isolation: Reg,
+    mut recover_one: R,
+    mut kick_worker: K,
+    mut should_stop: S,
+    mut settle: St,
+) -> Result<(), String>
+where
+    In: FnMut() -> InFut,
+    InFut: std::future::Future<Output = Result<PhasedPrecheckReport, String>>,
+    Reg: FnMut(Vec<String>, Vec<String>),
+    R: FnMut(StartupRecoveryCandidate) -> RFut,
+    RFut: std::future::Future<Output = CandidateAttemptResult>,
+    K: FnMut(),
+    S: FnMut() -> bool,
+    St: FnMut(&CandidateAttemptResult),
+{
+    use futures_util::FutureExt;
+    let running_guard = PassRunningGuard::new(runtime);
+    let inventory_result = std::panic::AssertUnwindSafe(inventory()).catch_unwind().await;
+    let report = match inventory_result {
+        Ok(Ok(report)) if report.summary.global_transient_errors == 0 => report,
+        Ok(Ok(report)) => {
+            warn!(
+                "Startup ordering: manual retry inventory saw {} global transient error(s); keeping existing isolation",
+                report.summary.global_transient_errors
+            );
+            drop(running_guard);
+            return Err("startup_recovery_check_failed".to_string());
+        }
+        Ok(Err(error)) => {
+            warn!("Startup ordering: manual retry inventory failed: {}", error);
+            drop(running_guard);
+            return Err("startup_recovery_check_failed".to_string());
+        }
+        Err(payload) => {
+            error!(
+                "Startup ordering: manual retry inventory panicked: {}",
+                panic_payload_message(payload.as_ref())
+            );
+            drop(running_guard);
+            return Err("startup_recovery_check_failed".to_string());
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    let allowed = with_recovery_runtime(runtime, |rt| rt.isolation.entries.keys().cloned().collect::<BTreeSet<_>>());
+    for candidate in report
+        .candidates
+        .into_iter()
+        .chain(report.pre_isolated_failed)
+    {
+        if allowed.contains(&candidate.key) && seen.insert(candidate.key.clone()) {
+            targets.push(candidate);
+        }
+    }
+    if targets.is_empty() && !allowed.is_empty() {
+        return Err("startup_recovery_check_failed".to_string());
+    }
+
+    with_recovery_runtime(runtime, |rt| {
+        for candidate in &targets {
+            rt.isolation.merge_recording_ids(&candidate.key, &candidate.recording_ids);
+        }
+        for candidate in &targets {
+            rt.status
+                .items
+                .insert(candidate.key.clone(), TrackedRecoveryItemState::Pending);
+        }
+    });
+    let (ids, folders) = with_recovery_runtime(runtime, |rt| rt.isolation.lists());
+    register_isolation(ids, folders);
+
+    run_serial_candidate_pass(
+        runtime,
+        targets,
+        &mut recover_one,
+        &mut register_isolation,
+        &mut kick_worker,
+        &mut should_stop,
+        &mut settle,
+    )
+    .await;
+    drop(running_guard);
+    Ok(())
+}
+
+fn startup_retry_precheck_error(
+    exiting: bool,
+    update_active: bool,
+    queue_ready_for_retry: bool,
+) -> Option<&'static str> {
+    if exiting {
+        Some("startup_recovery_exiting")
+    } else if update_active {
+        Some("startup_recovery_update_active")
+    } else if !queue_ready_for_retry {
+        Some("startup_recovery_not_ready")
+    } else {
+        None
+    }
+}
+
+async fn build_phased_precheck_from_inventory<R: Runtime>(
+    app: &AppHandle<R>,
+    inv: crate::audio::orphan_recovery::OrphanInventoryReport,
+    journals_seen: usize,
+    extra_global_errors: usize,
+    extra_hard_failures: usize,
+) -> PhasedPrecheckReport {
+    let mut all_folder_keys: Vec<String> = Vec::new();
+    for c in inv
+        .candidates
+        .iter()
+        .chain(inv.known_failed.iter())
+        .chain(inv.intake_failed.iter())
+    {
+        all_folder_keys.push(c.folder_key.clone());
+    }
+
+    let mut id_resolution_global_errors = 0usize;
+    let mut folder_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if !all_folder_keys.is_empty() {
+        match app.try_state::<crate::state::AppState>() {
+            Some(state) => match folder_recording_map_on_pool(state.db_manager.pool()).await {
+                Ok(map) => folder_map = map,
+                Err(e) => {
+                    id_resolution_global_errors = 1;
+                    warn!(
+                        "Startup ordering: failed to resolve recording ids for isolation; treated as global retryable error: {}",
+                        e
+                    );
+                }
+            },
+            None => {
+                id_resolution_global_errors = 1;
+                warn!(
+                    "Startup ordering: AppState unavailable while resolving candidate recording ids; treated as global retryable error"
+                );
+            }
+        }
+    }
+
+    let to_candidate =
+        |c: crate::audio::orphan_recovery::OrphanRecoveryCandidate| -> StartupRecoveryCandidate {
+            let norm = normalize_isolation_key(&c.folder_key);
+            let mut folder_paths = vec![c.folder_key];
+            let mut recording_ids = Vec::new();
+            if let Some(rows) = folder_map.get(&norm) {
+                for (id, db_folder) in rows {
+                    recording_ids.push(id.clone());
+                    folder_paths.push(db_folder.clone());
+                }
+            }
+            folder_paths.sort();
+            folder_paths.dedup();
+            recording_ids.sort();
+            recording_ids.dedup();
+            StartupRecoveryCandidate {
+                key: norm,
+                folder: c.folder,
+                folder_paths,
+                recording_ids,
+            }
+        };
+
+    let candidates: Vec<StartupRecoveryCandidate> = inv
+        .candidates
+        .into_iter()
+        .map(|c| to_candidate(c))
+        .collect();
+    let mut seen_failed = HashSet::new();
+    let mut pre_isolated_failed = Vec::new();
+    for c in inv.known_failed.into_iter().chain(inv.intake_failed) {
+        let candidate = to_candidate(c);
+        if seen_failed.insert(candidate.key.clone()) {
+            pre_isolated_failed.push(candidate);
+        }
+    }
+
+    let isolated_folders: Vec<String> = candidates
+        .iter()
+        .chain(pre_isolated_failed.iter())
+        .flat_map(|c| c.folder_paths.iter().cloned())
+        .collect();
+    let mut isolated_recording_ids: Vec<String> = candidates
+        .iter()
+        .chain(pre_isolated_failed.iter())
+        .flat_map(|c| c.recording_ids.iter().cloned())
+        .collect();
+    isolated_recording_ids.sort();
+    isolated_recording_ids.dedup();
+
+    PhasedPrecheckReport {
+        summary: RecoveryScanSummary {
+            recovered: 0,
+            journals_seen,
+            global_transient_errors: inv.global_transient_errors.len()
+                + extra_global_errors
+                + id_resolution_global_errors,
+            item_transient_errors: inv.item_transient_errors.len(),
+            hard_failures: inv.hard_failures.len() + extra_hard_failures,
+            isolated_folders,
+            isolated_recording_ids,
+        },
+        candidates,
+        pre_isolated_failed,
+    }
+}
+
+async fn recover_one_startup_candidate<R: Runtime>(
+    app: &AppHandle<R>,
+    candidate: &StartupRecoveryCandidate,
+) -> CandidateAttemptResult {
+    let Some(state) = app.try_state::<crate::state::AppState>() else {
+        warn!("Startup ordering: database state unavailable during candidate recovery; folder stays isolated");
+        return CandidateAttemptResult {
+            completed: false,
+            recording_ids: candidate.recording_ids.clone(),
+            outcomes: Vec::new(),
+        };
+    };
+    let pool = state.db_manager.pool().clone();
+    let report = crate::audio::orphan_recovery::recover_single_orphan_folder(
+        &pool,
+        &candidate.folder,
+    )
+    .await;
+
+    let completed = report.global_transient_errors.is_empty()
+        && report.item_transient_errors.is_empty()
+        && report.isolated_folders.is_empty();
+    if completed {
+        info!("Startup ordering: candidate recovery completed/verified; releasing only its isolation");
+        return CandidateAttemptResult {
+            completed: true,
+            recording_ids: Vec::new(),
+            outcomes: report.outcomes,
+        };
+    }
+
+    // Persist failure fingerprint only for non-global, non-item-transient
+    // (hard / recoverable-input) failures: unchanged folders are isolated as
+    // failed on later restarts instead of repeating long synthesis. Transient
+    // item / DB commit errors stay eligible for automatic retry next start.
+    if report.global_transient_errors.is_empty()
+        && report.item_transient_errors.is_empty()
+        && !report.hard_failures.is_empty()
+    {
+        crate::audio::orphan_recovery::remember_startup_failure_fingerprint(&candidate.folder);
+    }
+    let folder_key = candidate.folder.to_string_lossy().to_string();
+    let recording_ids = recording_ids_for_folder_on_pool(&pool, &folder_key).await;
+    warn!(
+        "Startup ordering: candidate recovery failed ({} isolated folder entries remain); originals preserved, isolation kept",
+        report.isolated_folders.len()
+    );
+    CandidateAttemptResult {
+        completed: false,
+        recording_ids,
+        outcomes: report.outcomes,
+    }
+}
+
+/// Production startup driver, called only after model dir, database, remote
+/// endpoint+license config and remote-enabled switch are loaded.
+///
+/// Order guarantees:
+/// 1. Bounded pre-check under `StartupCoordinator` global error retry rules:
+///    archive crash-journal replay FIRST, then read-only candidate inventory
+///    (no `try_recover_one` synthesis before queue init) + DB recording ID
+///    resolution. Persistent global errors still block queue init.
+/// 2. Candidate temporary occupancy (by normalized folder AND DB recording ID)
+///    is merged with failed/corrupt isolation and registered before init.
+/// 3. Queue init runs once (waking healthy jobs/workers immediately).
+/// 4. Candidates are recovered serially in the background inside this task
+///    (so `lib.rs`'s startup task abort still covers background synthesis on
+///    exit). Success releases ONLY that folder's isolation and kicks the
+///    worker; failure keeps isolation, materials and a failure fingerprint.
 pub async fn run_ordered_startup<R: Runtime>(app: AppHandle<R>) {
-    let scan_app = app.clone();
+    let precheck_app = app.clone();
     let init_app = app.clone();
-    run_startup_pipeline(
+    let recover_app = app.clone();
+    let kick_app = app.clone();
+    let settle_app = app.clone();
+    let outcome = run_phased_startup_pipeline(
         &STARTUP_COORDINATOR,
+        &STARTUP_RECOVERY_RUNTIME,
+        &STARTUP_RECOVERY_PASS_LOCK,
         move || {
-            let scan_app = scan_app.clone();
+            let precheck_app = precheck_app.clone();
             async move {
-                // P1-2/P1-3: replay archive crash journals BEFORE the orphan
-                // scan so completed/rolled-back archives are not re-imported.
+                // Archive crash journals FIRST so completed/rolled-back
+                // archives are never re-imported by orphan recovery.
                 let archive_report =
-                    crate::audio::recording_archive::recover_archive_journals_for_app(&scan_app)
+                    crate::audio::recording_archive::recover_archive_journals_for_app(&precheck_app)
                         .await;
                 if archive_report.journals_seen > 0 {
                     info!(
@@ -1428,73 +2245,141 @@ pub async fn run_ordered_startup<R: Runtime>(app: AppHandle<R>) {
                     );
                 }
 
-                let ids_app = scan_app.clone();
-                let orphan_report =
-                    crate::audio::orphan_recovery::recover_orphan_recordings_report(scan_app)
+                let inv =
+                    crate::audio::orphan_recovery::inventory_orphan_recovery_for_app(&precheck_app)
                         .await;
-                for error in orphan_report.global_transient_errors.iter().take(5) {
+                for error in inv.global_transient_errors.iter().take(5) {
                     warn!(
-                        "Startup ordering: orphan recovery GLOBAL transient error (blocks queue init): {}",
+                        "Startup ordering: orphan pre-inventory GLOBAL transient error (blocks queue init): {}",
                         error
                     );
                 }
-                for error in orphan_report.item_transient_errors.iter().take(5) {
+                for error in inv.item_transient_errors.iter().take(5) {
                     warn!(
-                        "Startup ordering: orphan recovery item-scoped transient error (bounded retry / isolate): {}",
+                        "Startup ordering: orphan pre-inventory item transient error (isolate after bounded retry): {}",
                         error
                     );
                 }
-                for error in orphan_report.hard_failures.iter().take(5) {
+                for error in inv.hard_failures.iter().take(5) {
                     warn!(
-                        "Startup ordering: orphan recovery hard failure (preserved, isolated): {}",
+                        "Startup ordering: orphan pre-inventory hard failure (preserved, isolated): {}",
                         error
                     );
                 }
-                for issue in orphan_report.issues.iter().take(5) {
-                    warn!(
-                        "Startup ordering: orphan recovery issue folder={} persistent={} reason={}",
-                        issue.folder_path, issue.persistent, issue.reason
-                    );
-                }
-                if !orphan_report.isolated_folders.is_empty() {
-                    warn!(
-                        "Startup ordering: orphan recovery isolated folders (this scan): {:?}",
-                        orphan_report.isolated_folders
-                    );
-                }
-
-                // Resolve DB recording ids for isolated folders so archive
-                // claims keyed by id are isolated too.
-                let isolated_recording_ids = recording_ids_for_folders(
-                    &ids_app,
-                    &orphan_report.isolated_folders,
+                info!(
+                    "Startup ordering: pre-inventory candidates={} known_failed_unchanged={} intake_failed={} global_errors={}",
+                    inv.candidates.len(),
+                    inv.known_failed.len(),
+                    inv.intake_failed.len(),
+                    inv.global_transient_errors.len()
+                );
+                Ok(build_phased_precheck_from_inventory(
+                    &precheck_app,
+                    inv,
+                    archive_report.journals_seen,
+                    archive_report.transient_errors.len(),
+                    archive_report.hard_failures.len(),
                 )
-                .await;
-                Ok(summarize_recovery_reports(
-                    &archive_report,
-                    &orphan_report,
-                    isolated_recording_ids,
-                ))
+                .await)
             }
         },
         move || {
             crate::audio::retranscription_queue::init(&init_app);
         },
-        move |summary: &RecoveryScanSummary| {
-            // Replace-all: the final scan's isolation set is authoritative.
-            // Empty lists clear earlier isolation when a broken file is fixed.
-            crate::audio::retranscription_queue::set_isolated_recordings(
-                summary.isolated_recording_ids.clone(),
-                summary.isolated_folders.clone(),
-            );
-            info!(
-                "Startup ordering: queue isolation registry set ({} recording id(s), {} folder(s))",
-                summary.isolated_recording_ids.len(),
-                summary.isolated_folders.len()
-            );
+        move |ids: Vec<String>, folders: Vec<String>| {
+            crate::audio::retranscription_queue::set_isolated_recordings(ids, folders);
+        },
+        move |candidate: StartupRecoveryCandidate| {
+            let recover_app = recover_app.clone();
+            async move { recover_one_startup_candidate(&recover_app, &candidate).await }
+        },
+        move || {
+            crate::audio::retranscription_queue::kick_retranscription_worker(&kick_app);
+        },
+        move || exit_in_progress(),
+        move |result: &CandidateAttemptResult| {
+            crate::audio::orphan_recovery::emit_orphan_recovered_event(&settle_app, &result.outcomes);
         },
     )
     .await;
+    if outcome == StartupPipelineOutcome::RecoveryFailed {
+        warn!("Startup ordering: phased startup ended without queue initialization");
+    }
+}
+
+/// User-triggered retry of failed / deferred startup orphan recovery items.
+///
+/// Runs one serial pass and resolves when the pass finishes (`Ok(())` even if
+/// individual items failed again — inspect `startup_recovery_status()` for
+/// `failed` / `completed` counts; failed items stay isolated with materials
+/// preserved). Returns `Err` with a stable path-free code when the pass could
+/// not run:
+/// - `"startup_recovery_busy"` — another startup/retry pass is running;
+/// - `"startup_recovery_not_ready"` — initial queue init has not succeeded;
+/// - `"startup_recovery_update_active"` — an update session holds the gate;
+/// - `"startup_recovery_exiting"` — graceful exit is in progress;
+/// - `"startup_recovery_check_failed"` — re-inventory hit global IO/DB errors
+///   (existing isolation and materials are left untouched).
+pub async fn retry_startup_recovery<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let update_active = lock_update_gate().update_in_progress
+        || UPDATE_SESSION_ACTIVE.load(Ordering::SeqCst);
+    let queue_ready_for_retry = with_recovery_runtime(&STARTUP_RECOVERY_RUNTIME, |rt| {
+        rt.status.queue_initialized && !rt.status.fatal_failed
+    });
+    if let Some(code) = startup_retry_precheck_error(
+        exit_in_progress(),
+        update_active,
+        queue_ready_for_retry,
+    ) {
+        return Err(code.to_string());
+    }
+    let Ok(_pass_guard) = STARTUP_RECOVERY_PASS_LOCK.try_lock() else {
+        return Err("startup_recovery_busy".to_string());
+    };
+    if let Some(code) = startup_retry_precheck_error(
+        exit_in_progress(),
+        lock_update_gate().update_in_progress || UPDATE_SESSION_ACTIVE.load(Ordering::SeqCst),
+        true,
+    ) {
+        return Err(code.to_string());
+    }
+
+    let inventory_app = app.clone();
+    let recover_app = app.clone();
+    let kick_app = app.clone();
+    let settle_app = app.clone();
+    run_phased_retry(
+        &STARTUP_RECOVERY_RUNTIME,
+        move || {
+            let inventory_app = inventory_app.clone();
+            async move {
+                let inv = crate::audio::orphan_recovery::inventory_orphan_recovery_for_app(
+                    &inventory_app,
+                )
+                .await;
+                Ok(build_phased_precheck_from_inventory(&inventory_app, inv, 0, 0, 0).await)
+            }
+        },
+        move |ids: Vec<String>, folders: Vec<String>| {
+            crate::audio::retranscription_queue::set_isolated_recordings(ids, folders);
+        },
+        move |candidate: StartupRecoveryCandidate| {
+            let recover_app = recover_app.clone();
+            async move { recover_one_startup_candidate(&recover_app, &candidate).await }
+        },
+        move || {
+            crate::audio::retranscription_queue::kick_retranscription_worker(&kick_app);
+        },
+        move || {
+            exit_in_progress()
+                || UPDATE_SESSION_ACTIVE.load(Ordering::SeqCst)
+                || lock_update_gate().update_in_progress
+        },
+        move |result: &CandidateAttemptResult| {
+            crate::audio::orphan_recovery::emit_orphan_recovered_event(&settle_app, &result.outcomes);
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2876,4 +3761,670 @@ mod tests {
         ));
     }
 
+    // ---- 0.2.4 phased startup recovery -------------------------------------
+
+    fn phased_candidate(folder: &str, id: &str) -> StartupRecoveryCandidate {
+        StartupRecoveryCandidate {
+            key: normalize_isolation_key(folder),
+            folder: PathBuf::from(folder),
+            folder_paths: vec![folder.to_string()],
+            recording_ids: if id.is_empty() {
+                Vec::new()
+            } else {
+                vec![id.to_string()]
+            },
+        }
+    }
+
+    fn clean_phased_report(
+        candidates: Vec<StartupRecoveryCandidate>,
+        pre_isolated_failed: Vec<StartupRecoveryCandidate>,
+    ) -> PhasedPrecheckReport {
+        PhasedPrecheckReport {
+            summary: RecoveryScanSummary::default(),
+            candidates,
+            pre_isolated_failed,
+        }
+    }
+
+    fn phased_job_json(
+        id: &str,
+        recording_id: &str,
+        folder: &str,
+    ) -> crate::audio::retranscription_queue::RetranscriptionJob {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "recording_id": recording_id,
+            "folder_path": folder,
+            "language": null,
+            "model": "sense-voice",
+            "provider": "sherpaonnx",
+            "estimated_rtf": null,
+            "source": "manual",
+            "status": "pending",
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("valid pending job fixture")
+    }
+
+    #[tokio::test]
+    async fn phased_startup_delayed_a_leaves_healthy_b_usable_and_releases_only_a() {
+        use crate::audio::retranscription_queue as queue;
+        let _serial = PIPELINE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _queue_guard = queue::install_test_queue_ready(
+            dir.path().join("queue.json"),
+            vec![
+                phased_job_json("job-a", "rec-a", "/recordings/Rec_A"),
+                phased_job_json("job-b", "rec-b", "/recordings/Rec_B"),
+            ],
+        )
+        .unwrap();
+
+        let coordinator = Arc::new(new_pipeline_coordinator());
+        let runtime = Arc::new(Mutex::new(StartupRecoveryRuntime::default()));
+        let pass_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let a_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let a_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let kick_guard_free = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let task_coordinator = coordinator.clone();
+        let task_runtime = runtime.clone();
+        let task_pass_lock = pass_lock.clone();
+        let handle = tokio::spawn({
+            let events = events.clone();
+            let a_started = a_started.clone();
+            let a_release = a_release.clone();
+            let kicks = kicks.clone();
+            let kick_guard_free = kick_guard_free.clone();
+            async move {
+                run_phased_startup_pipeline(
+                    &task_coordinator,
+                    &task_runtime,
+                    &task_pass_lock,
+                    {
+                        let events = events.clone();
+                        move || {
+                            events.lock().unwrap().push("precheck");
+                            async {
+                                Ok(clean_phased_report(
+                                    vec![phased_candidate("/recordings/Rec_A", "rec-a")],
+                                    Vec::new(),
+                                ))
+                            }
+                        }
+                    },
+                    {
+                        let events = events.clone();
+                        move || {
+                            events.lock().unwrap().push("init");
+                        }
+                    },
+                    {
+                        let events = events.clone();
+                        move |ids: Vec<String>, folders: Vec<String>| {
+                            queue::set_isolated_recordings(ids, folders);
+                            events.lock().unwrap().push("isolate");
+                        }
+                    },
+                    move |_candidate: StartupRecoveryCandidate| {
+                        let a_started = a_started.clone();
+                        let a_release = a_release.clone();
+                        let events = events.clone();
+                        async move {
+                            a_started.store(true, Ordering::SeqCst);
+                            events.lock().unwrap().push("recover_start");
+                            for _ in 0..2000 {
+                                if a_release.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            events.lock().unwrap().push("recover_end");
+                            CandidateAttemptResult {
+                                completed: true,
+                                ..Default::default()
+                            }
+                        }
+                    },
+                    move || {
+                        kick_guard_free.store(!RECOVERING.load(Ordering::SeqCst), Ordering::SeqCst);
+                        kicks.fetch_add(1, Ordering::SeqCst);
+                    },
+                    || false,
+                    |_result: &CandidateAttemptResult| {},
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !a_started.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("delayed A must have entered background recovery");
+
+        // While A is still recovering: queue already initialized, isolation and
+        // order registered before init, healthy B claim/promotion unaffected.
+        {
+            let ev = events.lock().unwrap();
+            let iso_idx = ev.iter().position(|e| *e == "isolate").unwrap();
+            let init_idx = ev.iter().position(|e| *e == "init").unwrap();
+            let rec_idx = ev.iter().position(|e| *e == "recover_start").unwrap();
+            assert!(iso_idx < init_idx && init_idx < rec_idx, "{ev:?}");
+        }
+        assert!(!handle.is_finished());
+        assert!(queue::is_recording_isolated("rec-a", Some("/recordings/Rec_A")));
+        assert!(!queue::is_recording_isolated("rec-b", Some("/recordings/Rec_B")));
+        let a_claim = queue::try_claim_recordings_for_archive(&["rec-a".to_string()]);
+        assert!(
+            a_claim.as_ref().err().map(String::as_str).unwrap_or("").contains("recording_isolated"),
+            "delete/merge/archive claim for isolated A must be rejected: {a_claim:?}"
+        );
+        {
+            // B is already queued and must not be archived. C is healthy and idle.
+            let busy = queue::try_claim_recordings_for_archive(&["rec-b".to_string()]);
+            assert_eq!(busy.unwrap_err(), "recording_busy:rec-b");
+            let idle = queue::try_claim_recordings_for_archive(&["rec-c".to_string()]);
+            assert!(idle.is_ok(), "healthy C must remain claimable: {idle:?}");
+        }
+
+        let request = queue::RetranscriptionRequest {
+            recording_id: "rec-healthy-new".to_string(),
+            folder_path: "/recordings/Rec_healthy_new".to_string(),
+            language: None,
+            model: Some("sense-voice".to_string()),
+            provider: Some("sherpaonnx".to_string()),
+            estimated_rtf: None,
+            source: Some("manual".to_string()),
+        };
+        let promoted = queue::joint_enqueue_and_promote(request)
+            .expect("healthy queue promotion works while A recovers");
+        assert_eq!(
+            promoted.job.recording_id, "rec-b",
+            "promotion must pick healthy pending B and skip isolated A"
+        );
+
+        // Recovery guard covers real recovery: install and other recoveries blocked.
+        assert!(try_begin_recovery().is_none(), "manual recovery must not overlap A");
+        let update_blocked = begin_update_session();
+        assert!(update_blocked.is_err(), "install/update must not start during A recovery");
+        assert!(
+            update_blocked.unwrap_err().contains("recovering"),
+            "blocker must be the recovering guard"
+        );
+        assert!(!UPDATE_SESSION_ACTIVE.load(Ordering::SeqCst));
+        let during = with_recovery_runtime(&runtime, |rt| rt.status.snapshot());
+        assert_eq!(during.phase, StartupRecoveryStatusPhase::Recovering);
+        assert_eq!((during.pending, during.failed, during.completed), (1, 0, 0));
+
+        // Release A -> isolation released only for A, worker kicked, guard freed.
+        a_release.store(true, Ordering::SeqCst);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("phased startup must finish after A completes")
+            .expect("phased task did not panic");
+        assert_eq!(outcome, StartupPipelineOutcome::QueueInitialized);
+        assert!(!RECOVERING.load(Ordering::SeqCst));
+        let other_recovery = try_begin_recovery();
+        assert!(other_recovery.is_some(), "other recovery entry points work again after pass");
+        drop(other_recovery);
+
+        assert!(!queue::is_recording_isolated("rec-a", Some("/recordings/Rec_A")));
+        assert!(!queue::is_recording_isolated("rec-b", Some("/recordings/Rec_B")));
+        assert_eq!(kicks.load(Ordering::SeqCst), 1);
+        assert!(kick_guard_free.load(Ordering::SeqCst), "guard dropped before kick");
+        let after = with_recovery_runtime(&runtime, |rt| rt.status.snapshot());
+        assert_eq!(
+            after,
+            StartupRecoveryStatus {
+                phase: StartupRecoveryStatusPhase::Ready,
+                pending: 0,
+                failed: 0,
+                completed: 1,
+            }
+        );
+        assert!(!get_update_status(None).recovering);
+        queue::set_isolated_recordings(vec![], vec![]);
+    }
+
+    #[tokio::test]
+    async fn phased_failed_items_stay_isolated_and_manual_retry_recovers_incrementally() {
+        let _serial = PIPELINE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let coordinator = new_pipeline_coordinator();
+        let runtime = Mutex::new(StartupRecoveryRuntime::default());
+        let pass_lock = tokio::sync::Mutex::new(());
+        let last_iso: Arc<Mutex<(Vec<String>, Vec<String>)>> =
+            Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let initial_calls = calls.clone();
+        let initial_iso = last_iso.clone();
+        let outcome = run_phased_startup_pipeline(
+            &coordinator,
+            &runtime,
+            &pass_lock,
+            move || {
+                async {
+                    Ok(clean_phased_report(
+                        vec![
+                            phased_candidate("/rec/A", "id-a"),
+                            phased_candidate("/rec/B", "id-b"),
+                        ],
+                        vec![phased_candidate("/rec/C", "id-c")],
+                    ))
+                }
+            },
+            || {},
+            move |ids, folders| {
+                *initial_iso.lock().unwrap() = (ids, folders);
+            },
+            move |candidate: StartupRecoveryCandidate| {
+                let name = if candidate.folder.ends_with("A") {
+                    "A"
+                } else if candidate.folder.ends_with("B") {
+                    "B"
+                } else {
+                    "other"
+                };
+                initial_calls.lock().unwrap().push(name.to_string());
+                async move {
+                    CandidateAttemptResult {
+                        completed: name == "B",
+                        ..Default::default()
+                    }
+                }
+            },
+            || {},
+            || false,
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(outcome, StartupPipelineOutcome::QueueInitialized);
+        assert_eq!(calls.lock().unwrap().as_slice(), &["A", "B"], "C is known-failed: not auto-synthesized");
+        {
+            let (ids, folders) = last_iso.lock().unwrap().clone();
+            assert!(ids.contains(&"id-a".to_string()) && ids.contains(&"id-c".to_string()));
+            assert!(!ids.contains(&"id-b".to_string()), "succeeded B released");
+            assert_eq!(folders.len(), 2);
+        }
+        let s1 = with_recovery_runtime(&runtime, |rt| rt.status.snapshot());
+        assert_eq!(
+            (s1.phase, s1.pending, s1.failed, s1.completed),
+            (StartupRecoveryStatusPhase::Failed, 0, 2, 1)
+        );
+
+        // Explicit retry #1: re-attempts both failed A and pre-isolated failed C.
+        // A fails again (stays isolated), C succeeds (only C released).
+        let calls_before_retry = calls.lock().unwrap().len();
+        let retry_calls = calls.clone();
+        let retry_iso1 = last_iso.clone();
+        let r1 = run_phased_retry(
+            &runtime,
+            || async { Ok(clean_phased_report(vec![phased_candidate("/rec/A", "id-a"), phased_candidate("/rec/Live", "id-live")], vec![phased_candidate("/rec/C", "id-c")])) },
+            move |ids, folders| *retry_iso1.lock().unwrap() = (ids, folders),
+            move |candidate: StartupRecoveryCandidate| {
+                let is_a = candidate.folder.ends_with("A");
+                retry_calls.lock().unwrap().push(if is_a { "retry:A" } else { "retry:C" }.to_string());
+                async move { CandidateAttemptResult { completed: !is_a, ..Default::default() } }
+            },
+            || {},
+            || false,
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(r1, Ok(()));
+        assert_eq!(&calls.lock().unwrap()[calls_before_retry..], &["retry:A", "retry:C"]);
+        {
+            let (ids, _) = last_iso.lock().unwrap().clone();
+            assert_eq!(ids, vec!["id-a".to_string()], "only failed A remains isolated");
+        }
+        let s2 = with_recovery_runtime(&runtime, |rt| rt.status.snapshot());
+        assert_eq!(
+            (s2.phase, s2.pending, s2.failed, s2.completed),
+            (StartupRecoveryStatusPhase::Failed, 0, 1, 2)
+        );
+
+        // Retry #2: A now succeeds -> all isolation cleared, phase ready.
+        let retry_iso2 = last_iso.clone();
+        let r2 = run_phased_retry(
+            &runtime,
+            || async { Ok(clean_phased_report(vec![phased_candidate("/rec/A", "id-a")], Vec::new())) },
+            move |ids, folders| *retry_iso2.lock().unwrap() = (ids, folders),
+            move |_candidate: StartupRecoveryCandidate| async {
+                CandidateAttemptResult { completed: true, ..Default::default() }
+            },
+            || {},
+            || false,
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(r2, Ok(()));
+        assert!(last_iso.lock().unwrap().0.is_empty() && last_iso.lock().unwrap().1.is_empty());
+        let s3 = with_recovery_runtime(&runtime, |rt| rt.status.snapshot());
+        assert_eq!(
+            (s3.phase, s3.pending, s3.failed, s3.completed),
+            (StartupRecoveryStatusPhase::Ready, 0, 0, 3)
+        );
+
+        // Retry inventory global error -> Err code, existing states/isolation untouched.
+        with_recovery_runtime(&runtime, |rt| {
+            rt.status.items.insert("k".into(), TrackedRecoveryItemState::Failed);
+            rt.isolation.upsert_fresh(&phased_candidate("/rec/K", "id-k"));
+        });
+        let recover_calls_on_err = Arc::new(AtomicUsize::new(0));
+        let iso_calls_on_err = Arc::new(AtomicUsize::new(0));
+        let cc = recover_calls_on_err.clone();
+        let ic = iso_calls_on_err.clone();
+        let r3 = run_phased_retry(
+            &runtime,
+            || {
+                async {
+                    let mut rep = clean_phased_report(Vec::new(), Vec::new());
+                    rep.summary.global_transient_errors = 1;
+                    Ok(rep)
+                }
+            },
+            move |_ids, _folders| {
+                ic.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_candidate: StartupRecoveryCandidate| {
+                cc.fetch_add(1, Ordering::SeqCst);
+                async { CandidateAttemptResult { completed: true, ..Default::default() } }
+            },
+            || {},
+            || false,
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(r3, Err("startup_recovery_check_failed".to_string()));
+        assert_eq!(recover_calls_on_err.load(Ordering::SeqCst), 0);
+        assert_eq!(iso_calls_on_err.load(Ordering::SeqCst), 0);
+        with_recovery_runtime(&runtime, |rt| {
+            assert!(!rt.status.pass_running, "pass_running reset after failed inventory");
+            assert_eq!(rt.status.items.get("k"), Some(&TrackedRecoveryItemState::Failed));
+            assert!(rt.isolation.entries.contains_key(&normalize_isolation_key("/rec/K")));
+        });
+    }
+
+    #[tokio::test]
+    async fn phased_global_precheck_errors_retry_and_block_queue_init_like_legacy() {
+        let _serial = PIPELINE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Global error once then clean -> bounded retry, queue init exactly once.
+        let coordinator = new_pipeline_coordinator();
+        let runtime = Mutex::new(StartupRecoveryRuntime::default());
+        let pass_lock = tokio::sync::Mutex::new(());
+        let scans = Arc::new(AtomicUsize::new(0));
+        let inits = Arc::new(AtomicUsize::new(0));
+        let s_for_scan = scans.clone();
+        let i_for_init = inits.clone();
+        let outcome = run_phased_startup_pipeline(
+            &coordinator,
+            &runtime,
+            &pass_lock,
+            move || {
+                let attempt = s_for_scan.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Err("database temporarily locked".to_string())
+                    } else {
+                        Ok(clean_phased_report(Vec::new(), Vec::new()))
+                    }
+                }
+            },
+            move || {
+                i_for_init.fetch_add(1, Ordering::SeqCst);
+            },
+            |_ids, _folders| {},
+            |_candidate: StartupRecoveryCandidate| async {
+                CandidateAttemptResult { completed: true, ..Default::default() }
+            },
+            || {},
+            || false,
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(outcome, StartupPipelineOutcome::QueueInitialized);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert_eq!(inits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            with_recovery_runtime(&runtime, |rt| rt.status.snapshot()),
+            StartupRecoveryStatus {
+                phase: StartupRecoveryStatusPhase::Ready,
+                pending: 0,
+                failed: 0,
+                completed: 0,
+            }
+        );
+
+        // Persistent GLOBAL errors -> retries exhausted, queue init blocked,
+        // isolation never downgraded/registered, status phase failed.
+        let coordinator2 = new_pipeline_coordinator();
+        let runtime2 = Mutex::new(StartupRecoveryRuntime::default());
+        let pass_lock2 = tokio::sync::Mutex::new(());
+        let scans2 = Arc::new(AtomicUsize::new(0));
+        let inits2 = Arc::new(AtomicUsize::new(0));
+        let iso2 = Arc::new(AtomicUsize::new(0));
+        let s2 = scans2.clone();
+        let i2 = inits2.clone();
+        let iso2_c = iso2.clone();
+        let outcome2 = run_phased_startup_pipeline(
+            &coordinator2,
+            &runtime2,
+            &pass_lock2,
+            move || {
+                s2.fetch_add(1, Ordering::SeqCst);
+                async {
+                    let mut rep = clean_phased_report(Vec::new(), Vec::new());
+                    rep.summary.global_transient_errors = 1;
+                    Ok(rep)
+                }
+            },
+            move || {
+                i2.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_ids, _folders| {
+                iso2_c.fetch_add(1, Ordering::SeqCst);
+            },
+            |_candidate: StartupRecoveryCandidate| async {
+                CandidateAttemptResult { completed: true, ..Default::default() }
+            },
+            || {},
+            || false,
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(outcome2, StartupPipelineOutcome::RecoveryFailed);
+        assert_eq!(scans2.load(Ordering::SeqCst), 2, "bounded global retries only");
+        assert_eq!(inits2.load(Ordering::SeqCst), 0);
+        assert_eq!(iso2.load(Ordering::SeqCst), 0);
+        assert!(coordinator2.lock().unwrap().is_failed());
+        let st = with_recovery_runtime(&runtime2, |rt| rt.status.snapshot());
+        assert_eq!(
+            serde_json::to_value(&st).unwrap(),
+            serde_json::json!({"phase": "failed", "pending": 0, "failed": 0, "completed": 0})
+        );
+    }
+
+    #[tokio::test]
+    async fn phased_item_panic_keeps_only_that_item_isolated_and_releases_guard() {
+        let _serial = PIPELINE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let coordinator = new_pipeline_coordinator();
+        let runtime = Mutex::new(StartupRecoveryRuntime::default());
+        let pass_lock = tokio::sync::Mutex::new(());
+        let last_iso: Arc<Mutex<(Vec<String>, Vec<String>)>> =
+            Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let iso_sink = last_iso.clone();
+        let outcome = run_phased_startup_pipeline(
+            &coordinator,
+            &runtime,
+            &pass_lock,
+            || async {
+                Ok(clean_phased_report(
+                    vec![
+                        phased_candidate("/rec/Panic", "id-panic"),
+                        phased_candidate("/rec/Good", "id-good"),
+                    ],
+                    Vec::new(),
+                ))
+            },
+            || {},
+            move |ids, folders| *iso_sink.lock().unwrap() = (ids, folders),
+            move |candidate: StartupRecoveryCandidate| {
+                let panics = candidate.folder.ends_with("Panic");
+                async move {
+                    if panics {
+                        panic!("simulated per-item synthesis panic");
+                    }
+                    CandidateAttemptResult { completed: true, ..Default::default() }
+                }
+            },
+            || {},
+            || false,
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(outcome, StartupPipelineOutcome::QueueInitialized);
+        assert!(!RECOVERING.load(Ordering::SeqCst));
+        let (ids, folders) = last_iso.lock().unwrap().clone();
+        assert_eq!(ids, vec!["id-panic".to_string()]);
+        assert_eq!(folders, vec!["/rec/Panic".to_string()]);
+        let st = with_recovery_runtime(&runtime, |rt| rt.status.snapshot());
+        assert_eq!(
+            (st.phase, st.pending, st.failed, st.completed),
+            (StartupRecoveryStatusPhase::Failed, 0, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn phased_update_between_items_defers_remaining_without_blocking_install() {
+        let _serial = PIPELINE_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _queue_guard = crate::audio::retranscription_queue::install_test_queue_ready(
+            dir.path().join("queue.json"),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let coordinator = new_pipeline_coordinator();
+        let runtime = Mutex::new(StartupRecoveryRuntime::default());
+        let pass_lock = tokio::sync::Mutex::new(());
+        let last_iso: Arc<Mutex<(Vec<String>, Vec<String>)>> =
+            Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let iso_calls = Arc::new(AtomicUsize::new(0));
+        let owner_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let b_calls = Arc::new(AtomicUsize::new(0));
+
+        let iso_sink = last_iso.clone();
+        let b_for_rec = b_calls.clone();
+        let token_for_iso = owner_token.clone();
+        let iso_for_iso = iso_calls.clone();
+        let outcome = run_phased_startup_pipeline(
+            &coordinator,
+            &runtime,
+            &pass_lock,
+            || async {
+                Ok(clean_phased_report(
+                    vec![
+                        phased_candidate("/rec/A", "id-a"),
+                        phased_candidate("/rec/B", "id-b"),
+                    ],
+                    Vec::new(),
+                ))
+            },
+            || {},
+            move |ids, folders| {
+                *iso_sink.lock().unwrap() = (ids, folders);
+                if iso_for_iso.fetch_add(1, Ordering::SeqCst) == 1 {
+                    // Second isolation update = release after A finished. Guard
+                    // must already be free so an update session can begin here.
+                    let status = begin_update_session().expect("update allowed between items");
+                    *token_for_iso.lock().unwrap() = status.owner_token;
+                }
+            },
+            move |candidate: StartupRecoveryCandidate| {
+                if candidate.folder.ends_with("B") {
+                    b_for_rec.fetch_add(1, Ordering::SeqCst);
+                }
+                async { CandidateAttemptResult { completed: true, ..Default::default() } }
+            },
+            || {},
+            move || {
+                UPDATE_SESSION_ACTIVE.load(Ordering::SeqCst) || lock_update_gate().update_in_progress
+            },
+            |_result: &CandidateAttemptResult| {},
+        )
+        .await;
+        assert_eq!(outcome, StartupPipelineOutcome::QueueInitialized);
+        assert_eq!(b_calls.load(Ordering::SeqCst), 0, "B deferred once update session began");
+        assert!(UPDATE_SESSION_ACTIVE.load(Ordering::SeqCst));
+        assert!(!RECOVERING.load(Ordering::SeqCst));
+        {
+            let (ids, _) = last_iso.lock().unwrap().clone();
+            assert_eq!(ids, vec!["id-b".to_string()], "deferred B stays isolated, A released");
+        }
+        let st = with_recovery_runtime(&runtime, |rt| rt.status.snapshot());
+        assert_eq!(
+            (st.phase, st.pending, st.failed, st.completed),
+            (StartupRecoveryStatusPhase::Failed, 1, 0, 1)
+        );
+
+        let token = owner_token.lock().unwrap().take().expect("owner token stored");
+        end_update_session(&token).expect("clean update session release");
+        assert!(!UPDATE_SESSION_ACTIVE.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn startup_recovery_status_json_shape_and_retry_precheck_codes() {
+        for (phase, label) in [
+            (StartupRecoveryStatusPhase::Checking, "checking"),
+            (StartupRecoveryStatusPhase::Recovering, "recovering"),
+            (StartupRecoveryStatusPhase::Ready, "ready"),
+            (StartupRecoveryStatusPhase::Failed, "failed"),
+        ] {
+            let status = StartupRecoveryStatus {
+                phase,
+                pending: 2,
+                failed: 1,
+                completed: 3,
+            };
+            let value = serde_json::to_value(&status).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "phase": label,
+                    "pending": 2,
+                    "failed": 1,
+                    "completed": 3,
+                })
+            );
+            assert_eq!(value.as_object().unwrap().len(), 4);
+        }
+
+        let live = serde_json::to_value(startup_recovery_status()).unwrap();
+        let mut keys: Vec<&str> = live.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["completed", "failed", "pending", "phase"]);
+
+        assert_eq!(
+            startup_retry_precheck_error(true, true, false),
+            Some("startup_recovery_exiting")
+        );
+        assert_eq!(
+            startup_retry_precheck_error(false, true, false),
+            Some("startup_recovery_update_active")
+        );
+        assert_eq!(
+            startup_retry_precheck_error(false, false, false),
+            Some("startup_recovery_not_ready")
+        );
+        assert_eq!(startup_retry_precheck_error(false, false, true), None);
+    }
 }

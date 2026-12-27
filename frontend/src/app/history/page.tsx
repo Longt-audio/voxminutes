@@ -33,6 +33,11 @@ import { AsrModelPicker, useAsrModelOptions, normalizeAsrModelName } from '@/com
 import { useMessages } from '@/i18n/useMessages'
 import { useHistoryFormat } from '@/components/history/format'
 import { useRetranscriptionStore } from '@/stores/retranscriptionStore'
+import {
+  inspectSingleRetranscriptionStart,
+  queueActionErrorMessageKey,
+  requestStartupRecoveryRefresh,
+} from '@/lib/retranscriptionQueue'
 
 export default function HistoryPage() {
   const t = useMessages()
@@ -257,8 +262,10 @@ export default function HistoryPage() {
       toast.success(t.histDeleted)
       setSelectedId(null)
       refresh()
-    } catch {
-      toast.error(t.histDeleteFailed)
+    } catch (e) {
+      // Only show whitelisted localized reasons — raw IPC errors can carry paths.
+      toast.error(t[queueActionErrorMessageKey(e, 'histDeleteFailed')])
+      requestStartupRecoveryRefresh(e)
     }
   }
 
@@ -288,14 +295,28 @@ export default function HistoryPage() {
       return
     }
     const provider = isRemote ? 'remote' : normalized.startsWith('x-asr-') ? 'x-asr' : 'sherpaonnx'
+    const targetId = details.id
+    const folderPath = details.folder_path
 
-    startRetrans(details.id, model, asrOptions.label(modelChoice))
+    // 先置识别中状态再发 IPC，避免极速完成任务先触发 complete 后又被响应覆盖。
+    startRetrans(targetId, model, asrOptions.label(modelChoice))
     setDetailTab('offline')
     try {
-      await startRetranscription(details.id, details.folder_path, model, provider, retransLanguage)
+      const res = await startRetranscription(targetId, folderPath, model, provider, retransLanguage)
+      const inspection = inspectSingleRetranscriptionStart(res)
+      if (!inspection.jobId) {
+        // 后端跳过（隔离/已有未解决任务/归档占用）时可能成功返回空 job_id：
+        // 仅清理本条录音的乐观状态，迟到的响应不能误清其他任务。
+        useRetranscriptionStore.getState().conclude(targetId)
+        toast.warning(t[queueActionErrorMessageKey(inspection.code, 'histRetranscribeNotQueued')])
+        requestStartupRecoveryRefresh(inspection.code)
+      } else if (inspection.alreadyQueued) {
+        toast.info(t.histRetranscribeAlreadyQueued)
+      }
     } catch (e) {
-      useRetranscriptionStore.getState().conclude()
-      toast.error(t.histRetranscribeStartFailed, { description: String(e) })
+      useRetranscriptionStore.getState().conclude(targetId)
+      toast.error(t[queueActionErrorMessageKey(e, 'histRetranscribeStartFailed')])
+      requestStartupRecoveryRefresh(e)
     }
   }
 

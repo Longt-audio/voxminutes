@@ -683,6 +683,8 @@ impl RecordingSaver {
             has_audio: None,
         };
 
+        // Register before metadata becomes visible to the cold-start scan.
+        super::orphan_recovery::exclude_new_recording(&meeting_folder);
         // Write initial metadata.json
         self.write_metadata(&meeting_folder, &metadata)?;
 

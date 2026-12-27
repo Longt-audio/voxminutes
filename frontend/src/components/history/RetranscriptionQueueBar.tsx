@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { toast } from 'sonner'
 import { useMessages } from '@/i18n/useMessages'
+import { Loader2 } from 'lucide-react'
 import {
   abandonRecoveryJob,
   cancelAllRetranscriptions,
@@ -12,10 +13,12 @@ import {
   confirmRetranscriptionJob,
   getRecordingState,
   getRetranscriptionQueue,
+  getStartupRecoveryStatus,
   onRetranscriptionProgress,
   onRetranscriptionQueueUpdated,
   recoverRetranscriptionOutputsLocally,
   retryFailedRetranscriptionJob,
+  retryStartupRecovery,
 } from '@/services/ipc'
 import {
   countFailedChunks,
@@ -25,6 +28,14 @@ import {
   recoveryFailureMessageKey,
   selectPendingRecoveryJobs,
   isSupersededRecovery,
+  classifyQueueActionError,
+  queueActionErrorMessageKey,
+  requestStartupRecoveryRefresh,
+  STARTUP_RECOVERY_REFRESH_EVENT,
+  StartupRecoveryMonitor,
+  startupRecoveryProgressText,
+  startupRecoveryView,
+  type StartupRecoveryStatus,
 } from '@/lib/retranscriptionQueue'
 import { useRetranscriptionStore } from '@/stores/retranscriptionStore'
 import type { RetranscriptionQueueJob } from '@/types'
@@ -43,8 +54,24 @@ export function RetranscriptionQueueBar() {
   const [dialogMode, setDialogMode] = useState<'bulk' | null>(null)
   const [pausedForRecording, setPausedForRecording] = useState(false)
   const [actionJobId, setActionJobId] = useState<string | null>(null)
+  const [recoveryState, setRecoveryState] = useState<{
+    status: StartupRecoveryStatus | null
+    retrying: boolean
+  }>({ status: null, retrying: false })
+  const recoveryMonitorRef = useRef<StartupRecoveryMonitor | null>(null)
   // 初始查询与实时事件共用版本号，旧查询响应不能覆盖较新的 queue event。
   const queueRevisionRef = useRef(0)
+
+  const refreshQueue = async () => {
+    try {
+      const list = await getRetranscriptionQueue()
+      queueRevisionRef.current += 1
+      setJobs(list)
+    } catch (e) {
+      requestStartupRecoveryRefresh(e)
+      // A queue-updated event may still deliver the new state.
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -84,6 +111,33 @@ export function RetranscriptionQueueBar() {
     }
   }, [])
 
+  // 低频轮询启动恢复状态（未 ready 前绝不显示空闲）；进入 ready 时同步一次队列快照。
+  useEffect(() => {
+    let wasReady = false
+    const monitor = new StartupRecoveryMonitor({
+      fetchStatus: () => getStartupRecoveryStatus(),
+      retry: () => retryStartupRecovery(),
+      onChange: (status, retrying) => {
+        setRecoveryState({ status, retrying })
+        const isReady = status?.phase === 'ready'
+        if (isReady && !wasReady) {
+          void refreshQueue()
+        }
+        wasReady = isReady
+      },
+    })
+    recoveryMonitorRef.current = monitor
+    monitor.start()
+    const handleRefresh = () => { void monitor.pollNow() }
+    window.addEventListener(STARTUP_RECOVERY_REFRESH_EVENT, handleRefresh)
+    return () => {
+      window.removeEventListener(STARTUP_RECOVERY_REFRESH_EVENT, handleRefresh)
+      monitor.dispose()
+      recoveryMonitorRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const running = jobs.find((job) => job.status === 'running')
   const pausedJob = jobs.find(
     (job) => job.pause_reason === 'recording' && (job.status === 'pending' || job.status === 'running')
@@ -109,12 +163,20 @@ export function RetranscriptionQueueBar() {
   const isResultExpired = (reason: string | null | undefined) =>
     reason === 'result_expired' || reason === 'idempotency_result_expired'
 
+  const handleRetryRecovery = async () => {
+    const monitor = recoveryMonitorRef.current
+    if (!monitor || recoveryState.retrying) return
+    const ok = await monitor.retry()
+    if (!ok) toast.error(t.histStartupRecoveryFailed)
+  }
+
   const cancelCurrent = async () => {
     if (!current) return
     try {
       await cancelRetranscriptionJob(current.id)
     } catch (e) {
-      toast.error(String(e))
+      toast.error(t[queueActionErrorMessageKey(e, 'histQueueActionFailed')])
+      requestStartupRecoveryRefresh(e)
     }
   }
 
@@ -122,7 +184,8 @@ export function RetranscriptionQueueBar() {
     try {
       await cancelAllRetranscriptions()
     } catch (e) {
-      toast.error(String(e))
+      toast.error(t[queueActionErrorMessageKey(e, 'histQueueActionFailed')])
+      requestStartupRecoveryRefresh(e)
     }
   }
 
@@ -148,14 +211,16 @@ export function RetranscriptionQueueBar() {
             await confirmRetranscriptionJob(jobId, { allowWholeJobRedo: true })
             toast.success(t.histQueueAwaitingConfirmed)
           } catch (retryError) {
-            toast.error(String(retryError))
+            toast.error(t[queueActionErrorMessageKey(retryError, 'histQueueActionFailed')])
+            requestStartupRecoveryRefresh(retryError)
           }
         } else {
           toast.warning(t.histQueueWholeJobRedoRequired)
         }
         await refreshQueue()
       } else {
-        toast.error(String(e))
+        toast.error(t[queueActionErrorMessageKey(e, 'histQueueActionFailed')])
+        requestStartupRecoveryRefresh(e)
         await refreshQueue()
       }
     } finally {
@@ -170,23 +235,14 @@ export function RetranscriptionQueueBar() {
       await retryFailedRetranscriptionJob(jobId)
       toast.success(t.histQueueRetryStarted)
     } catch (e) {
-      toast.error(String(e))
+      toast.error(t[queueActionErrorMessageKey(e, 'histQueueActionFailed')])
+      requestStartupRecoveryRefresh(e)
       // A 409 idempotency_result_expired can park the job as
       // awaiting_confirmation instead of leaving it partial; pull that state
       // in so the row stops offering failed-part retry.
       await refreshQueue()
     } finally {
       setActionJobId(null)
-    }
-  }
-
-  const refreshQueue = async () => {
-    try {
-      const list = await getRetranscriptionQueue()
-      queueRevisionRef.current += 1
-      setJobs(list)
-    } catch {
-      // A queue-updated event may still deliver the new state.
     }
   }
 
@@ -199,7 +255,8 @@ export function RetranscriptionQueueBar() {
       toast.success(t.histQueueCancelled)
       await refreshQueue()
     } catch (e) {
-      toast.error(String(e))
+      toast.error(t[queueActionErrorMessageKey(e, 'histQueueActionFailed')])
+      requestStartupRecoveryRefresh(e)
       await refreshQueue()
     } finally {
       setActionJobId(null)
@@ -219,7 +276,8 @@ export function RetranscriptionQueueBar() {
     } catch (e) {
       // Conflicts keep the recoverable artifact; stale/consumed states are
       // reflected by refresh. Always use friendly copy, never raw error text.
-      toast.error(t[recoveryFailureMessageKey(e)])
+      toast.error(t[classifyQueueActionError(e) ? queueActionErrorMessageKey(e) : recoveryFailureMessageKey(e)])
+      requestStartupRecoveryRefresh(e)
       await refreshQueue()
       useRetranscriptionStore.getState().notifyQueueChanged(recordingId)
     } finally {
@@ -239,7 +297,8 @@ export function RetranscriptionQueueBar() {
       await refreshQueue()
       useRetranscriptionStore.getState().notifyQueueChanged(recordingId)
     } catch (e) {
-      toast.error(String(e))
+      toast.error(t[queueActionErrorMessageKey(e, 'histQueueActionFailed')])
+      requestStartupRecoveryRefresh(e)
       await refreshQueue()
     } finally {
       setActionJobId(null)
@@ -278,13 +337,57 @@ export function RetranscriptionQueueBar() {
     }
   }
 
+  const recovery = startupRecoveryView(recoveryState.status, recoveryState.retrying)
+  const recoveryProgressText = recoveryState.status
+    ? startupRecoveryProgressText(recoveryState.status, {
+        progress: t.histStartupRecoveryProgress,
+        failedCount: t.histStartupRecoveryFailedCount,
+      })
+    : ''
+
   return (
     <div className="max-h-[28vh] overflow-y-auto custom-scrollbar min-w-0 flex-1">
       <div className="flex items-center gap-2 flex-wrap">
-        {(showPaused || running || pending > 0 || awaiting.length > 0 || partial.length > 0) && (
+        {(recovery.phase !== 'ready' || showPaused || running || pending > 0 || awaiting.length > 0 || partial.length > 0) && (
           <span className="text-xs font-medium">{t.histQueueTitle}</span>
         )}
-        {showPaused ? (
+        {recovery.phase !== 'ready' ? (
+          <span role="status" aria-live="polite" className="inline-flex flex-wrap items-center gap-2">
+            {recovery.phase === 'checking' ? (
+              <Badge variant="secondary" className="gap-1">
+                <Loader2 aria-hidden className="h-3 w-3 animate-spin" />
+                {t.histStartupRecoveryChecking}
+              </Badge>
+            ) : recovery.phase === 'recovering' ? (
+              <Badge variant="secondary" className="gap-1">
+                <Loader2 aria-hidden className="h-3 w-3 animate-spin" />
+                <span className="tabular-nums">{recoveryProgressText}</span>
+              </Badge>
+            ) : (
+              <>
+                <Badge variant="destructive">{recovery.showHealthyHint ? t.histStartupRecoveryFailed : t.histQueueErrorQueueFailed}</Badge>
+                {recoveryState.status && recoveryState.status.failed > 0 && (
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    {t.histStartupRecoveryFailedCount.replace('{n}', String(recoveryState.status.failed))}
+                  </span>
+                )}
+                {recovery.showHealthyHint && <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1 px-2 text-xs"
+                  disabled={!recovery.canRetry}
+                  onClick={() => void handleRetryRecovery()}
+                >
+                  {recoveryState.retrying && <Loader2 aria-hidden className="h-3 w-3 animate-spin" />}
+                  {t.histStartupRecoveryRetry}
+                </Button>}
+              </>
+            )}
+            {recovery.showHealthyHint && (
+              <span className="text-xs text-muted-foreground">{t.histStartupRecoveryHealthyHint}</span>
+            )}
+          </span>
+        ) : showPaused ? (
           <Badge variant="warning">{t.histQueuePausedRecording}</Badge>
         ) : running ? (
           <Badge variant="secondary">
@@ -321,10 +424,9 @@ export function RetranscriptionQueueBar() {
           {showPaused ? ` · ${t.histQueuePausedRecording}` : ''}
         </div>
       )}
-      {failed && (
-        <div className="mt-1 text-xs text-destructive truncate" title={failed.error || ''}>
-          {folderName(failed.folder_path)} · {t.histQueueFailed}
-          {failed.error ? `: ${failed.error}` : ''}
+      {recovery.phase === 'ready' && failed && (
+        <div className="mt-1 text-xs text-destructive truncate">
+          {folderName(failed.folder_path)} · {t[queueActionErrorMessageKey(failed.error, 'histQueueFailed')]}
         </div>
       )}
 
