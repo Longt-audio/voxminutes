@@ -1,62 +1,32 @@
 <div align="center">
 
-<img src="docs/assets/readme/icon.png" alt="VoxMinutes" width="96" />
+<img src="docs/assets/readme/icon-024.png" alt="" width="72" />
 
 # VoxMinutes
 
-**로컬 회의 어시스턴트 · 핵심 기능 영구 무료 · 클라우드 모델 선택 지원 · 시스템 오디오와 마이크 동시 녹음 · 실시간 받아쓰기, 13개 언어 번역, 데스크톱 자막, AI 회의록 — 로컬 모드에서는 데이터가 기기 밖으로 나가지 않습니다**
+[简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-<sub>您的本地会议助手 · 核心功能永久免费 · 系统声音与麦克风同步录制 · 实时转写、13 种语言翻译、桌面悬浮字幕与 AI 会议纪要，数据不出设备</sub>
+**Windows에서 시스템 소리와 마이크를 동시에 녹음하고 로컬에서 실시간 받아쓰기, 번역, AI 회의록을 이용하세요.**
 
-<sub>Your local meeting assistant · Core features free forever · Optional cloud models · Records system audio & mic together · Live transcription, translation into 13 languages, floating desktop subtitles & AI meeting notes — your data stays on-device in local mode</sub>
+로컬 무료 · 가입 불필요 · Windows 10 / 11 x64 · AGPL-3.0
 
-<sub>ローカル会議アシスタント · コア機能は永久無料 · クラウドモデルにも対応（任意）· システム音声とマイクを同時録音 · リアルタイム文字起こし・13言語翻訳・デスクトップ字幕・AI議事録。ローカルモードならデータはデバイスの外に出ません</sub>
+### [Windows 다운로드 ↗](https://voxmin.top/ko/#download)
 
-**공식 사이트(다운로드 / 가격 / 자주 묻는 질문): [voxmin.top](https://voxmin.top/ko/)**
+[GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [30초 동영상](https://www.bilibili.com/video/BV1jC2EzUEAa/) · [업데이트](https://voxmin.top/changelog.html) · [모델과 크레딧](https://voxmin.top/ko/#models)
 
-**[English](README.en.md) | [中文](README.md) | 한국어 | [日本語](README.ja.md)**
+<a href="https://www.bilibili.com/video/BV1jC2EzUEAa/"><img src="docs/assets/readme/live-024.gif" alt="VoxMinutes 0.2.4 · 실시간 · EN → 中文" width="840" /></a>
 
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%C2%B7%20macOS%20soon-lightgrey)]()
-[![Models](https://img.shields.io/badge/models-local%20%2B%20optional%20cloud-green)]()
-[![Price](https://img.shields.io/badge/price-local%20free%20forever-brightgreen)]()
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/Longt-audio/voxminutes/pulls)
-
-🎙️ **2채널 녹음** · 📝 **실시간 받아쓰기** · 🌐 **13개 언어 번역** · 💬 **데스크톱 자막** · 🤖 **AI 회의록**
-
-### [⬇️ 공식 사이트에서 다운로드(권장 · 중국 본토에서는 직결이 더 빠름)](https://voxmin.top/ko/#download)
-
-[GitHub Releases(백업 소스)](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS 버전(출시 예정)](#macos-버전-출시-예정) · [소스 보기](https://github.com/Longt-audio/voxminutes)
-
-<sub>**무료 · 로컬 사용은 계정 불필요 · 약 66 MB · AGPL-3.0 오픈소스** &nbsp;|&nbsp; 🪟 Windows 10 / 11(정식 지원) · 🍎 macOS 출시 예정 · 🐧 Linux 계획 중 — [Issue에 투표](https://github.com/Longt-audio/voxminutes/issues)하여 우선순위를 정하는 데 도움을 주세요</sub>
-
-<img src="docs/assets/readme/ko.png" alt="VoxMinutes 실시간 받아쓰기와 번역 데모" width="860" />
-
-*👆 애니메이션 데모: 2채널 녹음, 실시간 받아쓰기, 실시간 번역, AI 회의록. 음성이 포함된 전체 데모를 보고 싶다면 [60초 영상](docs/promotion-v2/videos/voxminutes-v2-horizontal.mp4) 또는 [30초 하이라이트 버전](docs/promotion-v2/videos/voxminutes-v2-horizontal-short.mp4)을 확인하세요.*
+<sub>중국어 화면 · 테스트 환경에서 합성 음성으로 녹화한 예시입니다. 요약은 편집했습니다.</sub>
 
 </div>
 
----
-
-> ## 🚀 v0.2.4 출시 · Now Available
+> **[v0.2.4](https://voxmin.top/changelog.html#v0.2.4) · 2026-12-27**
 >
 > 시작 점검 후 다른 녹음은 바로 사용할 수 있고, 복구는 백그라운드에서 개별적으로 진행됩니다. 상태 표시, 재시도 및 건너뛰기 사유를 더 명확하게 안내합니다.
->
-> 0.2.0부터의 핵심 기능: **클라우드 우수 모델을 앱에 연결하고, 자막을 데스크톱 위로 띄우고, 무료와 유료를 확실히 나눴습니다.**
->
-> - 🪙 **클라우드 우수 모델** — 몇 GB짜리 모델 다운로드를 기다릴 필요 없이 클라우드 대형 모델(豆包 / 千问 / MiMo / Deepgram, 30개 이상 언어)을 바로 호출합니다. 같은 회의를 다른 모델로 다시 인식해 비교할 수도 있습니다
-> - 💬 **데스크톱 자막** — 항상 최상단에 표시되는 독립 자막 창, 드래그로 옮기고 줄 수와 글자 크기를 조절할 수 있어 외국어 회의가 자막 있는 영상처럼 편해집니다
-> - 💰 **로컬은 무료 · 클라우드는 선택** — 로컬 모델은 영구 무료이며 시간·횟수 제한이 없고, 직접 클라우드 모델을 선택했을 때만 실제 사용량만큼 크레딧이 차감됩니다. **구독도, 월정액도, 자동 갱신도 없습니다**
->
-> 👉 **[공식 사이트 다운로드](https://voxmin.top/ko/#download)** · **[GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)** · **[새 버전 하이라이트](https://voxmin.top/ko/#whatsnew)**
-
----
 
 ## 빠른 링크
 
 [이것은 무엇인가](#이것은-무엇인가) · [VoxMinutes를 선택하는 이유](#voxminutes를-선택하는-이유) · [다운로드 및 설치](#다운로드-및-설치) · [로컬인가 클라우드인가](#로컬인가-클라우드인가) · [기능](#기능) · [모델 지원](#모델-지원) · [크레딧 충전](#크레딧-충전선택) · [소스에서 빌드](#소스에서-빌드) · [로드맵](#로드맵) · [개인정보 보호](#개인정보-보호) · [자주 묻는 질문](#자주-묻는-질문) · [기여](#기여)
-
-> 🌐 공식 사이트 **[voxmin.top](https://voxmin.top/ko/)** 에 더 자세한 소개, 가격, 자주 묻는 질문이 있습니다(4개 언어).
 
 ---
 
@@ -68,22 +38,7 @@ VoxMinutes는 **로컬 우선** 데스크톱 회의 어시스턴트(Windows, Tau
 
 첫 실행 시 내장된 시작 가이드가 필요한 모델 다운로드 또는 가져오기를 안내합니다(GitHub, HuggingFace 미러, ModelScope 다중 소스 다운로드, 로컬 압축 파일 / GGUF 파일 가져오기 지원). 클라우드 모델을 바로 선택해 다운로드를 건너뛸 수도 있습니다.
 
-|  |  |
-|---|---|
-| **13개** 실시간 번역 언어 | **2채널** 시스템 오디오 + 마이크 동시 녹음 |
-| **100%** 핵심 기능 영구 무료 | **0 바이트** 로컬 모드 업로드 없음 |
-
 ## VoxMinutes를 선택하는 이유
-
-| 불편한 점 | 일반적인 도구 | VoxMinutes |
-|------|----------|------------|
-| 비용 | Otter.ai, 讯飞听见(Xunfei Tingjian): 분당 과금 | **로컬 기능은 영구 무료**, 시간·횟수 무제한; 클라우드는 선택적 사용량 과금 |
-| 개인정보 | 오디오를 클라우드에 업로드 | **로컬 모드에서는 모든 것이 내 기기에서 실행**, 0 바이트 업로드 |
-| 녹음 | 마이크만, 또는 시스템 오디오만 녹음 가능 | **시스템 오디오 + 마이크 동시 녹음**, 자동 믹싱 |
-| 받아쓰기 | 클라우드 인식만 지원, 오프라인에서는 사용 불가 | **로컬 두 엔진 스트리밍 인식, 완전 오프라인 가능**; 더 강력한 성능이 필요하면 클라우드로 전환 |
-| 번역 | 별도의 번역 앱을 따로 열어야 함 | **13개 언어 문장 단위 실시간 번역** + 데스크톱 자막 |
-| 사용 난이도 | Whisper 계열 도구는 명령줄 / 환경 설정 필요 | **앱 내 모델 관리자 + 시작 가이드**, 터미널 불필요 |
-| 호환성 | 브라우저 확장 프로그램은 오디오 권한 제한 | **시스템 수준 캡처, 모든 회의 앱과 호환** |
 
 > 특정 앱에 의존하지 않고 **시스템 수준**에서 오디오를 수집하므로 Zoom, Tencent Meeting, Feishu, Teams, Google Meet, 온라인 강의, 라이브 방송, 인터뷰를 모두 녹음할 수 있고, 노트북을 회의실에 가져가 대면 토론을 녹음할 수도 있습니다.
 
@@ -107,9 +62,7 @@ VoxMinutes는 **로컬 우선** 데스크톱 회의 어시스턴트(Windows, Tau
 3. 마이크와 시스템 오디오를 선택하고 녹음을 누르면 글이 실시간으로 나타납니다. 번역과 데스크톱 자막은 언제든 켤 수 있습니다
 4. 끝나면 클릭 한 번으로 AI 회의록을 생성합니다. 기록에서 전체 검색, 편집, 재인식이 가능하고 TXT / SRT / Markdown / PDF로 내보낼 수 있습니다
 
-> ⚠️ **보안 안내**: 설치 파일에 아직 코드 서명 인증서가 없어 시스템이 한 번 막을 수 있습니다. 소프트웨어에 문제가 있다는 뜻은 아닙니다(소스가 완전히 공개되어 있고, 아래 설명대로 직접 빌드할 수도 있습니다).
-> **Windows**: SmartScreen 파란 경고가 뜨면 '추가 정보 → 실행'을 누르세요.
-> **macOS**(버전 출시 후): "개발자를 확인할 수 없습니다"가 뜨면 앱을 우클릭해 '열기'를 선택하거나, '시스템 설정 → 개인정보 보호 및 보안'에서 '그래도 열기'를 누르세요.
+> Windows 설치 파일은 코드 서명이 없어 SmartScreen 경고가 표시될 수 있습니다. 출처와 릴리스 페이지의 SHA-256을 확인하세요. [GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)
 
 ## 로컬인가 클라우드인가
 
@@ -120,7 +73,7 @@ VoxMinutes는 **로컬 우선** 데스크톱 회의 어시스턴트(Windows, Tau
 | **비용** | **영구 무료**, 시간·횟수 무제한 | 실제 사용량만큼 크레딧 차감 |
 | **네트워크** | 모델 다운로드 후 **완전 오프라인** | 인터넷 필요, 대부분 지역에서 직결 가능 |
 | **개인정보** | 오디오와 텍스트가 **전 과정에서 컴퓨터를 떠나지 않음** | 직접 선택한 부분만 서버로 전송 |
-| **준비 비용** | 최초 0.5 ~ 2.5 GB 모델 다운로드 필요 | 다운로드 없이 선택 즉시 사용 |
+| **준비 비용** | 최초 113 MB – 2.5 GB 모델 다운로드 필요 | 다운로드 없이 선택 즉시 사용 |
 | **적합한 용도** | 일상 회의, 보안이 중요한 업무, 오프라인 환경 | 다국어 회의, 장시간 회의, 높은 인식 정확도 |
 
 ## 기능
@@ -160,22 +113,29 @@ VoxMinutes는 **로컬 우선** 데스크톱 회의 어시스턴트(Windows, Tau
 
 설명:
 
-- 모든 모델은 Q4/int8 양자화이며 **CPU만으로 실행**됩니다. 그래픽카드가 필요 없고 8스레드 이상을 권장합니다. Hy-MT2 실시간 번역은 문장당 약 2~4초, ASR 실시간 받아쓰기 RTF ≈ 0.25
+- CPU만으로도 실행할 수 있습니다. 속도는 하드웨어와 모델에 따라 달라집니다.
 - 모델 파일은 앱의 모델 디렉터리에 저장되며, 설정 페이지에서 확인, 삭제, 가져오기할 수 있습니다(`.tar.bz2` / `.tar.gz` / `.zip` 압축 파일 또는 `.gguf` 파일)
 - 위 표에 등록된 모델만 지원하며, 사용자 정의 모델은 아직 지원하지 않습니다
 
 ### 클라우드 모델(선택 · 크레딧 과금)
 
-모델을 다운로드할 필요 없이 선택 즉시 사용할 수 있으며, 중·영·일·한 등 **30개 이상 언어**를 지원합니다:
+100 크레딧으로 받아쓰기만 사용하면 Doubao 실시간 약 150분 또는 Qwen 3.1 파일 약 500분입니다.
 
-| 모델 | 적합한 용도 |
-|---|---|
-| Doubao(豆包) | 중국어 회의, 화자 구분 |
-| Qwen(千问) | 여러 언어가 섞인 회의, 화자 구분 |
-| MiMo | 가성비 좋은 일상 환경 |
-| Deepgram | 영어 전용 / 해외 환경 |
+| 모델 | 크레딧 / 분 | ≈ 100 크레딧 |
+|---|---:|---:|
+| 실시간 · Doubao-ASR-Streaming | 0.66672 | 150 분 |
+| 실시간 · Qwen-ASR-Streaming 3.1 | 0.396 | 253 분 |
+| 실시간 · Deepgram-ASR-Streaming | 1.3824 | 72 분 |
+| 파일 · Qwen-ASR 3.1 | 0.2 | 500 분 |
+| 파일 · MiMo-ASR | 0.33336 | 300 분 |
+| 파일 · Doubao-ASR | 0.53328 | 188 분 |
+| 파일 · Deepgram-ASR | 1.2384 | 81 분 |
 
-같은 회의를 다른 모델로 다시 인식해 결과를 바로 비교할 수 있습니다 — 더 정확한 모델을 쓰면 됩니다.
+실시간 번역은 Qwen-flash 또는 Qwen 3.8 Flash, 회의록은 DeepSeek Flash와 Qwen 4 Max 등을 지원합니다. 음성 합성은 MiMo 또는 Supertonic 3 중에서 선택하세요. 중국어는 MiMo를 사용하세요.
+
+받아쓰기는 초 단위로 계산하며 실시간 무음 구간에 따라 달라집니다. 번역과 요약은 입출력 토큰, 음성 합성은 글자 수에 따라 별도 계산합니다. 2026-12-27 기준 추정치입니다. 최신 요금과 실제 차감액은 앱에서 확인하세요.
+
+[모델과 크레딧](https://voxmin.top/ko/#models)
 
 ### 수동 다운로드
 
@@ -193,18 +153,10 @@ VoxMinutes는 **로컬 우선** 데스크톱 회의 어시스턴트(Windows, Tau
 
 **로컬은 영구 무료, 클라우드는 사용량 과금.** 크레딧은 클라우드 모델을 호출할 때만 차감됩니다 — 음성 인식, 실시간 번역, 회의 요약, 음성 읽기가 하나의 잔액을 함께 사용합니다.
 
-| 크레딧 팩 | 가격 | 예상 사용 시간 | 적합한 용도 |
-|---|---|---|---|
-| 체험팩 | **¥10 / 200 크레딧** | 전체 회의 약 4~7시간 | 클라우드 모델을 먼저 써보고 싶다면 |
-| 스탠더드(가장 인기) | **¥30 / 620 크레딧** | 전체 회의 약 11~23시간 | 장시간·다국어 회의에 유리 |
-| 알뜰팩 | **¥50 / 1100 크레딧** | 전체 회의 약 20~40시간 | 크레딧당 가장 저렴 |
-
-- 시간은 '1시간 회의 = 음성 인식 + 실시간 번역 + 회의 요약' 기준으로 추산했습니다. 실시간 스트리밍 모델은 약 **54크레딧/시간**, 더 저렴한 모델은 약 **26크레딧/시간**이므로 **26~54크레딧/시간** 범위로 안내하며, 실제 사용량은 선택한 모델에 따라 다릅니다
+- [200 / 620 / 1100 크레딧](https://voxmin.top/ko/#pricing) · 가격과 결제 수단은 결제 화면에서 확인하세요.
 - **구독도, 월정액도, 자동 갱신도 없습니다.** **충전한 크레딧은 충전일로부터 1년간 유효**하며, 재충전하면 기간이 연장됩니다
-- 신규 가입 시 **100 크레딧**을 무료로 드립니다(전체 회의 약 2~4시간 분량). 증정 크레딧은 수령일로부터 90일간 유효합니다
-- Alipay / WeChat / PayPal을 지원합니다. 결제 후 교환 코드가 자동 발급되며, 앱 '계정 → 충전/교환'에 붙여 넣으면 바로 반영됩니다
-- 잔액은 계정에 연결되어 있어 **PC를 바꾸거나 앱을 재설치해도 사라지지 않습니다**
-- 👉 구매와 최신 가격은 공식 사이트를 기준으로 합니다: **[voxmin.top/ko/#pricing](https://voxmin.top/ko/#pricing)**
+- 대상 신규 사용자에게 100 크레딧 지급 · 받은 날부터 90일 동안 유효합니다.
+- 공식 사이트에서 크레딧을 구매하면 결제 완료 후 교환 코드가 자동으로 표시됩니다. VoxMinutes를 열고 '계정 → 충전/교환'에 코드를 붙여 넣으면 즉시 반영됩니다.
 
 ## 화면 미리보기
 
@@ -262,8 +214,6 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 | v0.3.0 | 드래그 선택 번역, 푸시투토크 실시간 통역, 실시간 요약, 로컬 화자 분리 |
 | 향후 | macOS / Linux 버전, 팀 협업 |
 
-> 💡 macOS / Linux나 화자 분리가 더 빨리 필요하신가요? Issue를 올리거나 기존 Issue에 투표해 주세요 — 로드맵 우선순위는 커뮤니티 수요를 따릅니다.
-
 ## 개인정보 보호
 
 기본적으로 오디오, 받아쓰기, 번역, 요약은 **모두 당신의 기기에서 처리**되며, 로컬 모드에서는 어떤 서버로도 내용을 업로드하지 않습니다.
@@ -277,7 +227,7 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 <details>
 <summary><b>VoxMinutes는 무료인가요?</b></summary>
 
-핵심 기능은 완전히 무료이고 오픈소스(AGPL-3.0)입니다. 로컬 받아쓰기, 번역, 회의 요약, 데스크톱 자막은 모두 시간과 횟수 제한이 없고, 로컬 사용에는 **계정 가입도 필요하지 않습니다**. **클라우드 모델**을 직접 선택했을 때만 실제 사용량만큼 크레딧이 차감되며, 구독도 월정액도 자동 갱신도 없습니다. 신규 가입 시 100 크레딧을 드려 먼저 써볼 수 있습니다.
+핵심 기능은 완전히 무료이고 오픈소스(AGPL-3.0)입니다. 로컬 받아쓰기·번역·회의 요약·데스크톱 자막은 시간과 횟수 제한이 없고 계정 가입도 필요 없습니다.
 </details>
 
 <details>
@@ -289,13 +239,13 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 <details>
 <summary><b>그래픽카드가 필요한가요? 일반 노트북에서도 돌아가나요?</b></summary>
 
-그래픽카드는 필요하지 않습니다. 모든 모델이 양자화 버전이라 **CPU만으로 실행**되며, 8스레드 이상 환경을 권장합니다. 로컬 실시간 받아쓰기 RTF ≈ 0.25, 로컬 실시간 번역은 문장당 약 2~4초입니다.
+CPU만으로도 실행할 수 있습니다. 속도는 하드웨어와 모델에 따라 달라집니다.
 </details>
 
 <details>
 <summary><b>어떤 운영체제를 지원하나요?</b></summary>
 
-현재 **Windows 10 / 11을 정식 지원**합니다. **macOS(Apple 실리콘 버전)는 출시 예정**이고 Linux는 계획 중입니다 — GitHub Issues에서 투표해 주시면 우선순위에 반영합니다.
+Windows 10/11 x64 버전이 출시되었습니다. macOS는 개발 중이며 Linux는 계획 중입니다.
 </details>
 
 <details>
@@ -307,19 +257,17 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 <details>
 <summary><b>설치할 때 시스템이 위험하다고 경고합니다. 어떻게 해야 하나요?</b></summary>
 
-설치 파일에 아직 코드 서명 인증서가 없어서 시스템이 한 번 막는 것입니다 — 소프트웨어에 문제가 있다는 뜻이 아닙니다. 소스는 완전히 공개되어 있고, 위 설명대로 직접 빌드할 수도 있습니다.
-**Windows**: SmartScreen 파란 경고가 뜨면 '추가 정보 → 실행'을 누르세요.
+Windows 설치 파일은 코드 서명이 없어 SmartScreen 경고가 표시될 수 있습니다. 출처와 릴리스 페이지의 SHA-256을 확인하세요. [GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)
+
 </details>
 
 <details>
 <summary><b>100 크레딧이면 얼마나 쓸 수 있나요? 교환 코드는 어디에 입력하나요?</b></summary>
 
-'1시간 회의 = 음성 인식 + 번역 + 요약' 기준으로 약 26~54크레딧(선택한 모델에 따라 다름)이므로 100 크레딧은 **전체 회의 약 2~4시간** 분량입니다. 파일 받아쓰기만 한다면 훨씬 오래 쓸 수 있습니다.
+100 크레딧으로 받아쓰기만 사용하면 Doubao 실시간 약 150분 또는 Qwen 3.1 파일 약 500분입니다. [모델과 크레딧](https://voxmin.top/ko/#models)
 
 [공식 사이트](https://voxmin.top/ko/#pricing)에서 크레딧 팩을 구매하면 결제 후 페이지에 교환 코드가 자동으로 표시됩니다. 앱 → '계정 → 충전/교환'에 붙여 넣으면 바로 반영됩니다. 잔액은 계정에 연결되어 있어 PC를 바꾸거나 앱을 재설치해도 사라지지 않습니다.
 </details>
-
-> 더 많은 질문은 공식 사이트 **[자주 묻는 질문](https://voxmin.top/ko/#faq)**(4개 언어)을 참고하세요.
 
 ## 라이선스
 

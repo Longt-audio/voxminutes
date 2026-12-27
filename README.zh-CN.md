@@ -2,63 +2,33 @@
      改动请先改 README.md，然后复制到本文件。 -->
 <div align="center">
 
-<img src="docs/assets/readme/icon.png" alt="VoxMinutes" width="96" />
+<img src="docs/assets/readme/icon-024.png" alt="" width="72" />
 
 # VoxMinutes
 
-**您的本地会议助手 · 核心功能永久免费 · 支持远程云模型（可选）· 系统声音与麦克风同步录制 · 实时转写、13 种语言翻译、桌面悬浮字幕与 AI 会议纪要，本地模式数据不出设备**
+[简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-<sub>Your local meeting assistant · Core features free forever · Optional cloud models · Records system audio & mic together · Live transcription, translation into 13 languages, floating desktop subtitles & AI meeting notes — your data stays on-device in local mode</sub>
+**在 Windows 上同步录下系统声音和麦克风，实时转写、翻译，会后生成 AI 纪要。**
 
-<sub>로컬 회의 어시스턴트 · 핵심 기능 영구 무료 · 클라우드 모델 선택 지원 · 시스템 오디오와 마이크 동시 녹음 · 실시간 받아쓰기, 13개 언어 번역, 데스크톱 자막, AI 회의록 — 로컬 모드에서는 데이터가 기기 밖으로 나가지 않습니다</sub>
+本地永久免费 · 无需注册 · Windows 10 / 11 x64 · AGPL-3.0
 
-<sub>ローカル会議アシスタント · コア機能は永久無料 · クラウドモデルにも対応（任意）· システム音声とマイクを同時録音 · リアルタイム文字起こし・13言語翻訳・デスクトップ字幕・AI議事録。ローカルモードならデータはデバイスの外に出ません</sub>
+### [免费下载 Windows 版 ↗](https://voxmin.top/#download)
 
-**官网（下载 / 定价 / 常见问题）：[voxmin.top](https://voxmin.top)**
+[GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [30 秒视频](https://www.bilibili.com/video/BV1jC2EzUEAa/) · [更新日志](https://voxmin.top/changelog.html) · [模型与积分估算](https://voxmin.top/#models)
 
-**[English](README.en.md) | 中文 | [한국어](README.ko.md) | [日本語](README.ja.md)**
+<a href="https://www.bilibili.com/video/BV1jC2EzUEAa/"><img src="docs/assets/readme/live-024.gif" alt="VoxMinutes 0.2.4 · 实时转写 · EN → 中文" width="840" /></a>
 
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%C2%B7%20macOS%20soon-lightgrey)]()
-[![Models](https://img.shields.io/badge/models-local%20%2B%20optional%20cloud-green)]()
-[![Price](https://img.shields.io/badge/price-local%20free%20forever-brightgreen)]()
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/Longt-audio/voxminutes/pulls)
-
-🎙️ **双路录音** · 📝 **实时转写** · 🌐 **13 种语言翻译** · 💬 **桌面悬浮字幕** · 🤖 **AI 会议纪要**
-
-### [⬇️ 前往官网下载（推荐 · 国内直连更快）](https://voxmin.top/#download)
-
-[GitHub Releases（备用源）](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS 版（即将上线）](#macos-版即将上线) · [查看源码](https://github.com/Longt-audio/voxminutes)
-
-<sub>**免费 · 本地使用无需注册 · 约 66 MB · AGPL-3.0 开源** &nbsp;|&nbsp; 🪟 Windows 10 / 11（正式支持）· 🍎 macOS 即将上线 · 🐧 Linux 计划中 — [去 issue 投票](https://github.com/Longt-audio/voxminutes/issues)帮我们排优先级</sub>
-
-<img src="docs/assets/readme/chinese.gif" alt="VoxMinutes 实时转写与翻译演示" width="860" />
-
-*👆 动图演示：双路录音、实时转写、实时翻译与 AI 会议纪要。想看带声音的完整演示？[60 秒视频](docs/promotion-v2/videos/voxminutes-v2-horizontal.mp4) 或 [30 秒精华版](docs/promotion-v2/videos/voxminutes-v2-horizontal-short.mp4)。*
+<sub>中文界面演示 · 合成语音 · 测试环境录制，纪要经人工整理</sub>
 
 </div>
 
----
-
-> ## 🚀 v0.2.4 已发布 · Now Available
+> **[v0.2.4](https://voxmin.top/changelog.html#v0.2.4) · 2026-12-27**
 >
 > 启动检查后，其他录音可在后台恢复期间照常转写和删除。历史页新增恢复进度和重试入口。
->
-> 0.2.0 起的核心能力：**把云端优质模型接进应用、把字幕浮到桌面上、把免费和付费彻底分开。**
->
-> - 🪙 **云端优质模型** — 不用再等几个 GB 的模型下载，直接调用云端大模型（豆包 / 千问 / MiMo / Deepgram，30+ 语种）；同一场会议还能换模型重新识别做对比
-> - 💬 **桌面悬浮字幕** — 独立字幕窗始终置顶、可拖动、行数与字号可调，看外语会议像看带字幕的视频
-> - 💰 **本地免费 · 云端可选** — 本地模型永久免费、不限时长次数；只有主动选用云端模型时才按实际用量扣积分，**不订阅、不包月、不自动续费**
->
-> 👉 **[官网下载](https://voxmin.top/#download)** · **[GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)** · **[新版本亮点](https://voxmin.top/#whatsnew)**
-
----
 
 ## 快速导航
 
 [这是什么](#这是什么) · [为什么选择 VoxMinutes](#为什么选择-voxminutes) · [下载与安装](#下载与安装) · [本地还是云端](#本地还是云端) · [功能特性](#功能特性) · [模型支持](#模型支持) · [积分充值](#积分充值可选) · [从源码构建](#从源码构建) · [路线图](#路线图) · [隐私](#隐私) · [常见问题](#常见问题) · [参与贡献](#参与贡献)
-
-> 🌐 官网 **[voxmin.top](https://voxmin.top)** 有更完整的介绍、定价与常见问题（含四语言版本）。
 
 ---
 
@@ -70,22 +40,7 @@ VoxMinutes 是一款**本地优先**的桌面会议助手（Windows，Tauri 2）
 
 首次启动时，内置的新手指引会带你下载或导入所需模型（支持 GitHub、HuggingFace 镜像、ModelScope 多源下载，也支持本地压缩包 / GGUF 文件导入），也可以直接选云端模型，一步跳过下载。
 
-|  |  |
-|---|---|
-| **13 种** 实时翻译语言 | **2 路** 系统声音 + 麦克风同时录制 |
-| **100%** 核心功能永久免费 | **0 字节** 本地模式不上传 |
-
 ## 为什么选择 VoxMinutes
-
-| 痛点 | 常见工具 | VoxMinutes |
-|------|----------|------------|
-| 费用 | Otter.ai、讯飞听见：按分钟收费 | **本地功能永久免费**，不限时长与次数；云端按量可选 |
-| 隐私 | 音频上传云端 | **本地模式一切都在你的设备上运行**，0 字节上传 |
-| 录音 | 只能录麦克风，或只能录系统声音 | **系统声音 + 麦克风同时录制**、自动混音 |
-| 转写 | 只有云端识别，断网即废 | **本地双引擎流式识别、可完全离线**；需要更强效果时再切云端 |
-| 翻译 | 要另开一个翻译软件 | **13 种语言句级实时翻译** + 桌面悬浮字幕 |
-| 上手难度 | Whisper 类工具需要命令行 / 配置环境 | **应用内模型管家 + 首启向导**，无需终端 |
-| 兼容性 | 浏览器插件受音频权限限制 | **系统级采集，适配任何会议软件** |
 
 > 因为它在系统层面采集音频、不依赖特定应用，所以 Zoom、腾讯会议、飞书、Teams、Google Meet、网课、直播、访谈都能录；把笔记本带进会议室录线下讨论也行。
 
@@ -94,10 +49,10 @@ VoxMinutes 是一款**本地优先**的桌面会议助手（Windows，Tauri 2）
 | 平台 | 状态 | 下载 |
 |---|---|---|
 | 🪟 **Windows 10 / 11** | ✅ **正式支持** | **① 官网（推荐，国内直连更快）**：[voxmin.top/#download](https://voxmin.top/#download)<br>**② GitHub Releases（备用源）**：[releases/latest](https://github.com/Longt-audio/voxminutes-releases/releases/latest) |
-| 🍎 **macOS（Apple 芯片）** | 🔜 **即将上线** | 开发中，暂不可下载；可先 [Star / Watch 本仓库](https://github.com/Longt-audio/voxminutes) 或到 [Issues](https://github.com/Longt-audio/voxminutes/issues) 投票，上线后第一时间在 Releases 与官网公布 |
+| 🍎 **macOS（Apple 芯片）** | 🔜 **开发中** | 开发中，暂不可下载；可先 [Star / Watch 本仓库](https://github.com/Longt-audio/voxminutes) 或到 [Issues](https://github.com/Longt-audio/voxminutes/issues) 投票，上线后第一时间在 Releases 与官网公布 |
 | 🐧 **Linux** | 📋 计划中 | 欢迎到 [Issues](https://github.com/Longt-audio/voxminutes/issues) 投票帮我们排优先级 |
 
-<a id="macos-版即将上线"></a>
+<a id="macos-版开发中"></a>
 
 > **关于 macOS 版**：目前**只有 Windows 版可以下载**，macOS 版仍在开发中、**尚未提供安装包**。
 > 官网与 Releases 上任何标着 macOS 的入口在正式上线前都不应被当作可用下载；上线后我们会同时更新本 README、[官网](https://voxmin.top) 与 [Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)。
@@ -109,9 +64,7 @@ VoxMinutes 是一款**本地优先**的桌面会议助手（Windows，Tauri 2）
 3. 选好麦克风与系统声音，点录音——文字实时出现，随时开启翻译与桌面字幕
 4. 结束后一键生成 AI 纪要；历史记录里可全文搜索、编辑、重新识别，导出 TXT / SRT / Markdown / PDF
 
-> ⚠️ **安全提示**：安装包暂未购买代码签名证书，系统会拦一下，这不代表软件有问题（源码完全公开，也可按下方说明自行编译）。
-> **Windows**：SmartScreen 弹出蓝色警告时，点「更多信息 → 仍要运行」。
-> **macOS**（版本上线后）：提示「无法验证开发者」时，右键点应用选「打开」，或到「系统设置 → 隐私与安全性」里点「仍要打开」。
+> 安装包尚无 Windows 代码签名，可能触发 SmartScreen 提示。请核对下载来源和发行页的 SHA-256 校验值。 [GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)
 
 ## 本地还是云端
 
@@ -122,7 +75,7 @@ VoxMinutes 是一款**本地优先**的桌面会议助手（Windows，Tauri 2）
 | **费用** | **永久免费**，不限时长与次数 | 按实际用量扣积分，用多少扣多少 |
 | **网络** | 模型下载完成后可**完全离线** | 需要联网，国内可直连 |
 | **隐私** | 音频与文本**全程不离开你的电脑** | 只有你选用的那段内容会发往服务器 |
-| **准备成本** | 首次需下载 0.5 ~ 2.5 GB 模型 | 无需下载，选好即用 |
+| **准备成本** | 首次需下载 113 MB – 2.5 GB 模型 | 无需下载，选好即用 |
 | **适合场景** | 日常会议、隐私敏感、无网环境 | 多语种会议、长会议、追求识别精度 |
 
 ## 功能特性
@@ -162,22 +115,29 @@ VoxMinutes 是一款**本地优先**的桌面会议助手（Windows，Tauri 2）
 
 说明：
 
-- 全部模型为 Q4/int8 量化，**纯 CPU 即可运行**，不需要独立显卡（建议 8 线程以上）；Hy-MT2 实时翻译约 2~4 秒/句，ASR 实时转写 RTF ≈ 0.25
+- 本地模型可以在 CPU 上运行，实际速度取决于硬件和模型。
 - 模型文件存放在应用模型目录，可在设置页查看、删除、导入（`.tar.bz2` / `.tar.gz` / `.zip` 压缩包或 `.gguf` 文件）
 - 仅支持上表注册的模型，暂不支持自定义模型
 
 ### 云端模型（可选 · 按积分计费）
 
-不用下载模型，选好即用；覆盖中英日韩等 **30+ 语种**：
+只计转写，100 积分约可用豆包实时转写 150 分钟，或用千问 3.1 转写 500 分钟录音文件。
 
-| 模型 | 适合 |
-|---|---|
-| 豆包（Doubao） | 中文会议、说话人区分 |
-| 千问（Qwen） | 多语种混说、说话人区分 |
-| MiMo | 高性价比日常场景 |
-| Deepgram | 纯英文 / 海外场景 |
+| 模型 | 积分 / 分钟 | ≈ 100 积分 |
+|---|---:|---:|
+| 实时转写 · Doubao-ASR-Streaming | 0.66672 | 150 分钟 |
+| 实时转写 · Qwen-ASR-Streaming 3.1 | 0.396 | 253 分钟 |
+| 实时转写 · Deepgram-ASR-Streaming | 1.3824 | 72 分钟 |
+| 文件转写 · Qwen-ASR 3.1 | 0.2 | 500 分钟 |
+| 文件转写 · MiMo-ASR | 0.33336 | 300 分钟 |
+| 文件转写 · Doubao-ASR | 0.53328 | 188 分钟 |
+| 文件转写 · Deepgram-ASR | 1.2384 | 81 分钟 |
 
-同一场会议可以换一个模型重新识别，直接对比效果——觉得哪个准就用哪个。
+实时翻译可选 Qwen-flash 或 Qwen 3.8 Flash。会议纪要可选 DeepSeek Flash、Qwen 4 Max 等。朗读可选 MiMo 或 Supertonic 3，中文请用 MiMo。
+
+转写按秒计费，实时转写时的静音会影响计费时长。翻译和纪要按输入与输出 token 总量另计，朗读按字符另计。估算基于 2026-12-27 目录，最新单价和实际扣费以应用内为准。
+
+[模型与积分估算](https://voxmin.top/#models)
 
 ### 手动下载
 
@@ -195,18 +155,10 @@ VoxMinutes 是一款**本地优先**的桌面会议助手（Windows，Tauri 2）
 
 **本地永久免费，云端按量付费。** 积分只在调用云端模型时消耗——语音识别、实时翻译、会议总结、语音朗读共用同一份。
 
-| 积分包 | 价格 | 预计可用 | 适合 |
-|---|---|---|---|
-| 体验包 | **¥10 / 200 积分** | 约 4~7 小时完整会议 | 先试试云端模型的效果 |
-| 标准包（最受欢迎） | **¥30 / 620 积分** | 约 11~23 小时完整会议 | 长会议、多语种会议更划算 |
-| 超值包 | **¥50 / 1100 积分** | 约 20~40 小时完整会议 | 单位积分最便宜 |
-
-- 时长按「一场 1 小时会议 = 识别 + 实时翻译 + 会议总结」估算：实时流式模型约 **54 积分/小时**，更省的模型约 **26 积分/小时**，所以按 **26~54 积分/小时** 给区间；实际用量取决于所选模型
+- [200 / 620 / 1100 积分](https://voxmin.top/#pricing) · 价格与支付方式见结算页。
 - **不订阅、不包月、不自动续费**；**充值的积分自充值之日起 1 年内有效**，再次充值可延续
-- 新用户注册即送 **100 积分**（约 2~4 小时完整会议），赠送积分自领取之日起 90 天内有效
-- 支持支付宝 / 微信 / PayPal；付款后自动发放兑换码，在 App「用户中心 → 充值/兑换」粘贴即可到账
-- 余额绑定在你的账号上，**换电脑或重装应用都不会丢**
-- 👉 购买与最新价格以官网为准：**[voxmin.top/#pricing](https://voxmin.top/#pricing)**
+- 符合活动条件的新用户可领取 100 积分 · 赠送积分自领取之日起 90 天内有效。
+- 在官网选购积分包，付款后页面会自动显示兑换码。打开 VoxMinutes App →「用户中心 → 充值/兑换」，粘贴兑换码，积分立即到账。
 
 ## 界面预览
 
@@ -264,11 +216,9 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 | v0.3.0 | 划词翻译、按键实时传译、实时摘要、本地说话人分离 |
 | 未来 | macOS / Linux 版、团队协作 |
 
-> 💡 想要 macOS / Linux 或说话人分离更快落地？去提 issue 或在已有 issue 里投票——路线图优先级会跟随社区需求。
-
 ## 隐私
 
-默认情况下，音频、转写、翻译与总结**全部在你的设备上完成**，本地模式不向任何服务器上传内容。
+使用本地模型时，音频、转写、翻译与总结都在本机处理，无需上传会议内容。
 
 只有当你**主动选择「云端」模型**（远程语音识别 / 翻译 / 总结 / 朗读）时，对应的那段音频或文本才会经我们的服务器转发给上游 AI 服务商，并产生用量与计费记录。你随时可以切回本地模型。
 
@@ -279,7 +229,7 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 <details>
 <summary><b>VoxMinutes 是免费的吗？</b></summary>
 
-核心功能完全免费且开源（AGPL-3.0）：本地转写、翻译、会议总结、桌面字幕都不限时长、不限次数，本地使用也**不需要注册账号**。只有当你主动选择**云端模型**时才会消耗积分——按实际用量计费，不订阅、不包月、不自动续费。新用户注册还会赠送 100 积分先试用。
+核心功能完全免费且开源（AGPL-3.0）：本地转写、翻译、会议总结、桌面字幕都不限时长、不限次数，也不需要注册账号。
 </details>
 
 <details>
@@ -291,13 +241,13 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 <details>
 <summary><b>需要独立显卡吗？普通笔记本能跑吗？</b></summary>
 
-不需要显卡。所有模型都是量化版本，**纯 CPU 即可运行**，建议 8 线程以上的机器。本地实时转写 RTF ≈ 0.25，本地实时翻译约 2~4 秒/句。
+本地模型可以在 CPU 上运行，实际速度取决于硬件和模型。
 </details>
 
 <details>
 <summary><b>支持哪些操作系统？</b></summary>
 
-目前**正式支持 Windows 10 / 11**；**macOS（Apple 芯片版）即将上线**，Linux 在计划中——可以到 GitHub Issues 投票帮我们排优先级。
+Windows 10/11 x64 已发布。macOS 开发中，Linux 在计划中。
 </details>
 
 <details>
@@ -309,19 +259,17 @@ copy target\release\llama-helper.exe frontend\src-tauri\binaries\llama-helper-x8
 <details>
 <summary><b>安装时系统提示有风险，怎么办？</b></summary>
 
-安装包暂未购买代码签名证书，所以系统会拦一下——这不代表软件有问题，源码完全公开，也可以按上面的说明自行编译。
-**Windows**：SmartScreen 弹出蓝色警告时，点「更多信息 → 仍要运行」。
+安装包尚无 Windows 代码签名，可能触发 SmartScreen 提示。请核对下载来源和发行页的 SHA-256 校验值。 [GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)
+
 </details>
 
 <details>
 <summary><b>100 积分能用多久？兑换码在哪里填？</b></summary>
 
-按「一场 1 小时会议跑完识别 + 翻译 + 总结」估算约 26~54 积分（取决于所选模型），所以 100 积分约等于 **2~4 小时完整会议**；只做文件转写能用得更久。
+只计转写，100 积分约可用豆包实时转写 150 分钟，或用千问 3.1 转写 500 分钟录音文件。 [模型与积分估算](https://voxmin.top/#models)
 
 在[官网](https://voxmin.top/#pricing)选购积分包，付款后页面会自动显示兑换码；打开 App →「用户中心 → 充值/兑换」粘贴即可到账。余额绑定在你的账号上，换电脑或重装应用都不会丢。
 </details>
-
-> 更多问题见官网 **[常见问题](https://voxmin.top/#faq)**（四语言）。
 
 ## 开源协议
 

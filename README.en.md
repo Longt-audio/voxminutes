@@ -1,62 +1,32 @@
 <div align="center">
 
-<img src="docs/assets/readme/icon.png" alt="VoxMinutes" width="96" />
+<img src="docs/assets/readme/icon-024.png" alt="" width="72" />
 
 # VoxMinutes
 
-**Your local meeting assistant · Core features free forever · Optional cloud models · Records system audio & mic together · Live transcription, translation into 13 languages, floating desktop subtitles & AI meeting notes — your data stays on-device in local mode**
+[简体中文](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-<sub>您的本地会议助手 · 核心功能永久免费 · 系统声音与麦克风同步录制 · 实时转写、13 种语言翻译、桌面悬浮字幕与 AI 会议纪要，数据不出设备</sub>
+**Record system audio and your mic on Windows. Transcribe, translate and create AI meeting notes locally.**
 
-<sub>로컬 회의 어시스턴트 · 핵심 기능 영구 무료 · 클라우드 모델 선택 지원 · 시스템 오디오와 마이크 동시 녹음 · 실시간 받아쓰기, 13개 언어 번역, 데스크톱 자막, AI 회의록 — 로컬 모드에서는 데이터가 기기 밖으로 나가지 않습니다</sub>
+Free locally · No sign-up · Windows 10 / 11 x64 · AGPL-3.0
 
-<sub>ローカル会議アシスタント · コア機能は永久無料 · クラウドモデルにも対応（任意）· システム音声とマイクを同時録音 · リアルタイム文字起こし・13言語翻訳・デスクトップ字幕・AI議事録。ローカルモードならデータはデバイスの外に出ません</sub>
+### [Download for Windows ↗](https://voxmin.top/en/#download)
 
-**Official site (download / pricing / FAQ): [voxmin.top](https://voxmin.top/en/)**
+[GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [30s video](https://www.bilibili.com/video/BV1jC2EzUEAa/) · [Release notes](https://voxmin.top/changelog.html) · [Models & credits](https://voxmin.top/en/#models)
 
-**English | [中文](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md)**
+<a href="https://www.bilibili.com/video/BV1jC2EzUEAa/"><img src="docs/assets/readme/live-024.gif" alt="VoxMinutes 0.2.4 · Live transcription · EN → 中文" width="840" /></a>
 
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%C2%B7%20macOS%20soon-lightgrey)]()
-[![Models](https://img.shields.io/badge/models-local%20%2B%20optional%20cloud-green)]()
-[![Price](https://img.shields.io/badge/price-local%20free%20forever-brightgreen)]()
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/Longt-audio/voxminutes/pulls)
-
-🎙️ **Dual-channel recording** · 📝 **Live transcription** · 🌐 **13 languages** · 💬 **Desktop subtitles** · 🤖 **AI meeting notes**
-
-### [⬇️ Download from the official site (recommended)](https://voxmin.top/en/#download)
-
-[GitHub Releases (backup source)](https://github.com/Longt-audio/voxminutes-releases/releases/latest) · [macOS version (coming soon)](#macos-version-coming-soon) · [View source](https://github.com/Longt-audio/voxminutes)
-
-<sub>**Free · No account needed for local use · ~66 MB · AGPL-3.0** &nbsp;|&nbsp; 🪟 Windows 10 / 11 (available) · 🍎 macOS coming soon · 🐧 Linux planned — [vote on Issues](https://github.com/Longt-audio/voxminutes/issues) to move it up</sub>
-
-<img src="docs/assets/readme/english.gif" alt="VoxMinutes live transcription and translation demo" width="860" />
-
-*👆 Demo: dual-channel recording, live transcription, live translation and AI meeting notes. Want the full demo with sound? [60-second video](docs/promotion-v2/videos/voxminutes-v2-horizontal.mp4) or the [30-second cut](docs/promotion-v2/videos/voxminutes-v2-horizontal-short.mp4).*
+<sub>Chinese UI · Synthetic speech in a test environment. Notes edited for clarity.</sub>
 
 </div>
 
----
-
-> ## 🚀 v0.2.4 is out · Now Available
+> **[v0.2.4](https://voxmin.top/changelog.html#v0.2.4) · 2026-12-27**
 >
 > Other recordings stay usable while background recovery runs, with clearer status, retry and skip reasons.
->
-> Core capabilities since 0.2.0: **brings cloud models into the app, floats subtitles onto your desktop, and cleanly separates free from paid.**
->
-> - 🪙 **Cloud models** — skip the multi-gigabyte downloads and call hosted models directly (Doubao / Qwen / MiMo / Deepgram, 30+ languages). You can even re-run the same meeting through a different model and compare
-> - 💬 **Floating desktop subtitles** — a separate always-on-top subtitle window you can drag, with adjustable line count and font size
-> - 💰 **Free locally, optional in the cloud** — local models are free forever with no limits on time or runs; credits are only spent when you deliberately choose a cloud model. **No subscription, no monthly plan, no auto-renewal**
->
-> 👉 **[Download](https://voxmin.top/en/#download)** · **[GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)** · **[What's new](https://voxmin.top/en/#whatsnew)**
-
----
 
 ## Quick links
 
 [What it is](#what-it-is) · [Why VoxMinutes](#why-voxminutes) · [Download & install](#download--install) · [Local or cloud](#local-or-cloud) · [Features](#features) · [Models](#models) · [Credits](#credits-optional) · [Build from source](#build-from-source) · [Roadmap](#roadmap) · [Privacy](#privacy) · [FAQ](#faq) · [Contributing](#contributing)
-
-> 🌐 The official site **[voxmin.top](https://voxmin.top/en/)** has fuller descriptions, pricing and FAQ (in four languages).
 
 ---
 
@@ -68,22 +38,7 @@ Transcripts can be translated live into 13 languages, shown as floating desktop 
 
 On first launch the built-in wizard helps you download or import the models you need (multi-source: GitHub, HuggingFace mirrors, ModelScope — or import local archives / GGUF files), or you can pick a cloud model and skip the download entirely.
 
-|  |  |
-|---|---|
-| **13** live translation languages | **2** channels: system audio + mic |
-| **100%** core features free | **0 bytes** uploaded in local mode |
-
 ## Why VoxMinutes
-
-| Pain point | Typical tools | VoxMinutes |
-|------|----------|------------|
-| Cost | Otter.ai, Xunfei Tingjian: charged by the minute | **Local features free forever**, unlimited time and runs; cloud is optional and pay-as-you-go |
-| Privacy | Audio uploaded to the cloud | **In local mode everything runs on your device**, 0 bytes uploaded |
-| Recording | Mic only, or system audio only | **System audio + microphone recorded together**, auto-mixed |
-| Transcription | Cloud-only, useless offline | **Two on-device streaming engines, fully offline**; switch to cloud when you want more power |
-| Translation | Needs a separate translation app | **13 languages, sentence-level live translation** + floating desktop subtitles |
-| Setup | Whisper-style tools need a terminal and config | **In-app model manager + first-run wizard**, no command line |
-| Compatibility | Browser extensions are limited by audio permissions | **System-level capture, works with any meeting app** |
 
 > Because it captures audio at the system level rather than hooking into one specific app, Zoom, Teams, Google Meet, Feishu, webinars, lectures, streams and podcasts all work — and so does walking into a room and recording a face-to-face discussion.
 
@@ -92,7 +47,7 @@ On first launch the built-in wizard helps you download or import the models you 
 | Platform | Status | Download |
 |---|---|---|
 | 🪟 **Windows 10 / 11** | ✅ **Available** | **① Official site (recommended)**: [voxmin.top/en/#download](https://voxmin.top/en/#download)<br>**② GitHub Releases (backup source)**: [releases/latest](https://github.com/Longt-audio/voxminutes-releases/releases/latest) |
-| 🍎 **macOS (Apple silicon)** | 🔜 **Coming soon** | Still in development — **no installer available yet**. [Star / watch the repo](https://github.com/Longt-audio/voxminutes) or [vote on Issues](https://github.com/Longt-audio/voxminutes/issues); we'll announce it here, on the site and in Releases |
+| 🍎 **macOS (Apple silicon)** | 🔜 **In development** | Still in development — **no installer available yet**. [Star / watch the repo](https://github.com/Longt-audio/voxminutes) or [vote on Issues](https://github.com/Longt-audio/voxminutes/issues); we'll announce it here, on the site and in Releases |
 | 🐧 **Linux** | 📋 Planned | [Vote on Issues](https://github.com/Longt-audio/voxminutes/issues) to help us prioritise |
 
 <a id="macos-version-coming-soon"></a>
@@ -106,9 +61,7 @@ On first launch the built-in wizard helps you download or import the models you 
 3. Choose your microphone and system audio, then hit record. Text appears live; turn on translation and desktop subtitles whenever you like
 4. Generate AI notes in one click. From history you can search, edit and re-recognise, then export TXT / SRT / Markdown / PDF
 
-> ⚠️ **Security prompts:** the installer is not code-signed yet, so your system will stop you once — that does not mean anything is wrong (the source is fully public, and you can build it yourself; see below).
-> **Windows**: when SmartScreen shows a blue warning, click **More info → Run anyway**.
-> **macOS** (once it ships): if it says the developer cannot be verified, right-click the app and choose **Open**, or allow it under **System Settings → Privacy & Security**.
+> The Windows installer has no Authenticode signature and may trigger SmartScreen. Check the download source and SHA-256 on the release page. [GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)
 
 ## Local or cloud
 
@@ -119,7 +72,7 @@ One app, two engines. Use local for everyday meetings, switch to cloud for accur
 | **Cost** | **Free forever**, unlimited time and runs | Credits deducted by actual usage |
 | **Network** | **Fully offline** once models are downloaded | Needs a connection — direct from most regions |
 | **Privacy** | Audio and text **never leave your computer** | Only the content you choose is sent to the server |
-| **Setup** | One-time 0.5–2.5 GB model download | Nothing to download — pick one and go |
+| **Setup** | One-time 113 MB – 2.5 GB model download | Nothing to download — pick one and go |
 | **Best for** | Everyday meetings, privacy-sensitive work, offline use | Multilingual meetings, long sessions, maximum accuracy |
 
 ## Features
@@ -159,22 +112,29 @@ Every local model is **downloaded in-app or imported by you** — no models are 
 
 Notes:
 
-- All models are Q4/int8 quantised and **run on CPU alone** — no dedicated GPU needed (8+ threads recommended). Local live translation takes about 2–4 seconds per sentence; ASR runs at roughly RTF ≈ 0.25
+- Local models can run on CPU alone. Speed depends on the model and hardware.
 - Model files live in the app's model directory; view, delete or import them from Settings (`.tar.bz2` / `.tar.gz` / `.zip` archives or `.gguf` files)
 - Only the models listed above are supported; custom models are not yet supported
 
 ### Cloud models (optional · pay with credits)
 
-Nothing to download — pick one and go. Covers **30+ languages**:
+For transcription alone, 100 credits cover about 150 live minutes with Doubao or 500 file minutes with Qwen 3.1.
 
-| Model | Best for |
-|---|---|
-| Doubao | Chinese meetings, speaker diarisation |
-| Qwen | Mixed-language meetings, speaker diarisation |
-| MiMo | Everyday use at a lower cost |
-| Deepgram | English / overseas scenarios |
+| Model | Credits / min | ≈ 100 credits |
+|---|---:|---:|
+| Live transcription · Doubao-ASR-Streaming | 0.66672 | 150 min |
+| Live transcription · Qwen-ASR-Streaming 3.1 | 0.396 | 253 min |
+| Live transcription · Deepgram-ASR-Streaming | 1.3824 | 72 min |
+| File transcription · Qwen-ASR 3.1 | 0.2 | 500 min |
+| File transcription · MiMo-ASR | 0.33336 | 300 min |
+| File transcription · Doubao-ASR | 0.53328 | 188 min |
+| File transcription · Deepgram-ASR | 1.2384 | 81 min |
 
-You can re-run the same meeting through a different model and compare the results, then keep whichever you prefer.
+For live translation, choose Qwen-flash or Qwen 3.8 Flash. Notes options include DeepSeek Flash and Qwen 4 Max. Speech uses MiMo or Supertonic 3. Use MiMo for Chinese.
+
+Transcription is billed by the second. Silence can affect live usage. Translation and notes add input and output token costs. Speech is billed per character. Estimates as of 2026-12-27. Check current rates and charges in the app.
+
+[Models & credits](https://voxmin.top/en/#models)
 
 ### Manual download
 
@@ -192,18 +152,10 @@ If in-app downloads are slow, copy the links into a download manager (IDM / aria
 
 **Free locally, pay-as-you-go in the cloud.** Credits are only spent on cloud models — speech recognition, live translation, meeting summaries and read-aloud all share one balance.
 
-| Pack | Price | Roughly | Best for |
-|---|---|---|---|
-| Starter | **¥10 / 200 credits** | ≈ 4–7 hours of full meetings | Trying the cloud models out |
-| Standard (most popular) | **¥30 / 620 credits** | ≈ 11–23 hours of full meetings | Long or multilingual meetings |
-| Value | **¥50 / 1100 credits** | ≈ 20–40 hours of full meetings | Lowest cost per credit |
-
-- Hours are estimated for a typical 1-hour meeting running recognition + live translation + summary: about **54 credits/hour** with a realtime streaming model, or about **26 credits/hour** with the cheapest model — so **26–54 credits/hour** depending on what you pick
+- [200 / 620 / 1100 credits](https://voxmin.top/en/#pricing) · See checkout for local prices and payment options.
 - **No subscription, no monthly plan, no auto-renewal.** **Purchased credits are valid for 1 year from the date of purchase**, and each top-up extends it
-- New users get **100 credits free** (about 2–4 hours of full meetings); gifted credits are valid for 90 days from the day they are claimed
-- Alipay / WeChat / PayPal. Codes are issued automatically after payment — paste yours in the app under **Account → Top up / Redeem**
-- Your balance is tied to your account, so **switching computers or reinstalling will not lose it**
-- 👉 Current pricing on the official site: **[voxmin.top/en/#pricing](https://voxmin.top/en/#pricing)**
+- Eligible new users can claim 100 credits · Gift credits expire 90 days after you claim them.
+- Buy a credit pack on the website and the redemption code appears automatically once payment completes. Open VoxMinutes → Account → Top up / Redeem, paste the code, and the credits land instantly.
 
 ## Screens
 
@@ -261,11 +213,9 @@ More commands in [docs/DEV_COMMANDS.md](docs/DEV_COMMANDS.md).
 | v0.3.0 | Select-to-translate, push-to-talk interpretation, live summaries, on-device speaker diarisation |
 | Later | macOS / Linux builds, team collaboration |
 
-> 💡 Want macOS / Linux or speaker diarisation sooner? Open an issue or vote on an existing one — the roadmap follows community demand.
-
 ## Privacy
 
-By default, audio, transcripts, translations and summaries are **produced entirely on your device**; local mode uploads nothing to any server.
+With local models, audio, transcripts, translations and summaries are processed on your computer.
 
 Only when you **deliberately choose a cloud model** (remote speech recognition / translation / summary / read-aloud) is the relevant audio or text forwarded through our servers to the upstream AI provider, together with usage and billing records. You can switch back to local models at any time.
 
@@ -276,7 +226,7 @@ Full details in the **[Privacy Policy](https://voxmin.top/en/privacy.html)** and
 <details>
 <summary><b>Is VoxMinutes free?</b></summary>
 
-The core app is completely free and open source (AGPL-3.0). Local transcription, translation, meeting summaries and desktop subtitles have no time or usage limits, and local use needs **no account**. Credits are only spent when you deliberately choose a **cloud model** — billed by actual usage, with no subscription, no monthly plan and no auto-renewal. New users also get 100 free credits to try it out.
+The core app is completely free and open source (AGPL-3.0). Local transcription, translation, meeting summaries and desktop subtitles have no time or usage limits, and no account is required.
 </details>
 
 <details>
@@ -288,13 +238,13 @@ With local models, once the models are downloaded the app works **fully offline*
 <details>
 <summary><b>Do I need a dedicated GPU?</b></summary>
 
-No. Every model is quantised and **runs on CPU alone**; 8 threads or more is recommended. Local live transcription runs at roughly RTF 0.25, and local live translation takes about 2–4 seconds per sentence.
+Local models can run on CPU alone. Speed depends on the model and hardware.
 </details>
 
 <details>
 <summary><b>Which operating systems are supported?</b></summary>
 
-**Windows 10 / 11 is available today.** **macOS (Apple silicon) is coming soon** and Linux is planned — vote on GitHub Issues to help us prioritise.
+Available for Windows 10/11 x64. macOS is in development and Linux is planned.
 </details>
 
 <details>
@@ -306,19 +256,17 @@ It captures audio at the **system level** rather than hooking into one specific 
 <details>
 <summary><b>My system warns me about the installer. What should I do?</b></summary>
 
-The installers are not code-signed yet, so your system will stop you once — that does not mean anything is wrong. The source is fully public and you can build it yourself following the steps above.
-**Windows**: when SmartScreen shows a blue warning, click **More info → Run anyway**.
+The Windows installer has no Authenticode signature and may trigger SmartScreen. Check the download source and SHA-256 on the release page. [GitHub Releases](https://github.com/Longt-audio/voxminutes-releases/releases/latest)
+
 </details>
 
 <details>
 <summary><b>How long do 100 credits last? Where do I enter the code?</b></summary>
 
-A typical 1-hour meeting running recognition + translation + summary costs roughly **26–54 credits** depending on the model, so 100 credits is about **2–4 hours of full meetings**; plain file transcription goes considerably further.
+For transcription alone, 100 credits cover about 150 live minutes with Doubao or 500 file minutes with Qwen 3.1. [Models & credits](https://voxmin.top/en/#models)
 
 Buy a credit pack on the [official site](https://voxmin.top/en/#pricing) and the code appears automatically once payment completes — paste it in the app under **Account → Top up / Redeem**. Your balance is tied to your account, so switching computers or reinstalling will not lose it.
 </details>
-
-> More questions answered on the official site: **[FAQ](https://voxmin.top/en/#faq)** (four languages).
 
 ## License
 
