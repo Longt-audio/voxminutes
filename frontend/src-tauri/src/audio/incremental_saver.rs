@@ -1,13 +1,15 @@
 use super::encode::{
-    abort_and_join_bounded, atomic_replace_file, encode_wav_audio_with_cancellable,
+    abort_and_join_bounded, atomic_replace_file, encode_wav_audio_with_mode_cancellable,
     finalize_timeout_for_duration, run_ffmpeg_bounded_cancellable, temporary_audio_path,
     validate_audio_file, validate_audio_file_with_cancellable, write_wav_recovery,
     BoundedJoinOutcome, TemporaryFileGuard, CHECKPOINT_ENCODE_TIMEOUT, CHECKPOINT_VALIDATE_TIMEOUT,
     VOICE_AAC_BITRATE,
 };
 #[cfg(test)]
-use super::encode::{validate_audio_file_with, FINALIZE_TIMEOUT};
+use super::encode::{encode_wav_audio_with_cancellable, validate_audio_file_with, FINALIZE_TIMEOUT};
+#[cfg(test)]
 use super::ffmpeg::find_existing_ffmpeg_path;
+use super::ffmpeg::{find_existing_ffmpeg_async, ResolvedFfmpeg};
 use super::recording_state::AudioChunk;
 use crate::win_short_path::to_short_path_string;
 use anyhow::{anyhow, Result};
@@ -100,6 +102,15 @@ where
     }
 }
 
+enum FfmpegSource {
+    /// Production mode: resolve lazily via `find_existing_ffmpeg_async` off
+    /// Tokio worker threads.
+    AutoResolve,
+    /// Explicit binary+mode binding for unit and fault-injection tests.
+    #[cfg(test)]
+    Explicit(Option<ResolvedFfmpeg>),
+}
+
 /// 由单一 writer task 拥有的增量保存器；不再与停止任务共享一把 FFmpeg 锁。
 pub struct IncrementalAudioSaver {
     checkpoint_buffer: Vec<AudioData>,
@@ -112,7 +123,7 @@ pub struct IncrementalAudioSaver {
     meeting_folder: PathBuf,
     sample_rate: u32,
     total_samples: u64,
-    ffmpeg_path: Option<PathBuf>,
+    ffmpeg: FfmpegSource,
     encode_timeout: Duration,
     /// 生产为 None，按实际样本时长计算；测试构造器用 Some 注入短超时。
     finalize_timeout_override: Option<Duration>,
@@ -132,15 +143,33 @@ pub struct IncrementalAudioSaver {
 
 impl IncrementalAudioSaver {
     pub fn new(meeting_folder: PathBuf, sample_rate: u32) -> Result<Self> {
-        Self::new_with_timeouts(
+        Self::new_with_source(
             meeting_folder,
             sample_rate,
-            find_existing_ffmpeg_path(),
+            FfmpegSource::AutoResolve,
             CHECKPOINT_ENCODE_TIMEOUT,
             None,
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_resolved_ffmpeg(
+        meeting_folder: PathBuf,
+        sample_rate: u32,
+        ffmpeg: Option<ResolvedFfmpeg>,
+        encode_timeout: Duration,
+        finalize_timeout: Duration,
+    ) -> Result<Self> {
+        Self::new_with_source(
+            meeting_folder,
+            sample_rate,
+            FfmpegSource::Explicit(ffmpeg),
+            encode_timeout,
+            Some(finalize_timeout),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn new_with_ffmpeg(
         meeting_folder: PathBuf,
         sample_rate: u32,
@@ -148,19 +177,19 @@ impl IncrementalAudioSaver {
         encode_timeout: Duration,
         finalize_timeout: Duration,
     ) -> Result<Self> {
-        Self::new_with_timeouts(
+        Self::new_with_resolved_ffmpeg(
             meeting_folder,
             sample_rate,
-            ffmpeg_path,
+            ffmpeg_path.map(ResolvedFfmpeg::for_test_path),
             encode_timeout,
-            Some(finalize_timeout),
+            finalize_timeout,
         )
     }
 
-    fn new_with_timeouts(
+    fn new_with_source(
         meeting_folder: PathBuf,
         sample_rate: u32,
-        ffmpeg_path: Option<PathBuf>,
+        ffmpeg: FfmpegSource,
         encode_timeout: Duration,
         finalize_timeout_override: Option<Duration>,
     ) -> Result<Self> {
@@ -181,7 +210,7 @@ impl IncrementalAudioSaver {
             meeting_folder,
             sample_rate,
             total_samples: 0,
-            ffmpeg_path,
+            ffmpeg,
             encode_timeout,
             finalize_timeout_override,
             encode_task: None,
@@ -192,6 +221,14 @@ impl IncrementalAudioSaver {
             last_tail_snapshot_sample: 0,
             recovery_error: None,
         })
+    }
+
+    async fn resolve_ffmpeg(&self) -> Option<ResolvedFfmpeg> {
+        match &self.ffmpeg {
+            FfmpegSource::AutoResolve => find_existing_ffmpeg_async().await,
+            #[cfg(test)]
+            FfmpegSource::Explicit(ffmpeg) => ffmpeg.clone(),
+        }
     }
 
     fn effective_finalize_timeout(&self) -> Duration {
@@ -350,7 +387,7 @@ impl IncrementalAudioSaver {
                 index, self.realtime_encode_failures
             );
         }
-        let Some(program) = self.ffmpeg_path.clone() else {
+        let Some(ffmpeg) = self.resolve_ffmpeg().await else {
             self.recovery_error =
                 Some("FFmpeg not found locally; all checkpoints preserved as WAV".to_string());
             return Ok(());
@@ -374,7 +411,7 @@ impl IncrementalAudioSaver {
         self.encode_task = Some(CheckpointEncodeTask {
             handle: tokio::spawn(async move {
                 encode_wav_checkpoint(
-                    &program,
+                    &ffmpeg,
                     &recovery_path,
                     &checkpoint_path,
                     Some(duration_seconds),
@@ -641,9 +678,9 @@ impl IncrementalAudioSaver {
             .map(|samples| *samples as f64 / self.sample_rate as f64)
             .collect::<Vec<_>>();
         let final_audio_path = self.meeting_folder.join("audio.mp4");
-        let program = self
-            .ffmpeg_path
-            .clone()
+        let ffmpeg = self
+            .resolve_ffmpeg()
+            .await
             .ok_or_else(|| anyhow!("FFmpeg not found for final recovery/merge"))?;
         // `total_samples` is the writer's independent sample count. It is a
         // trusted expectation here (not a transcript-derived hint): every WAV
@@ -656,7 +693,7 @@ impl IncrementalAudioSaver {
         // 完整 WAV 一次合成；只有 WAV 不完整时才校验完整 MP4 快路径。
         recover_checkpoint_audio(
             &self.meeting_folder,
-            &program,
+            &ffmpeg,
             &evidence,
             Some(self.next_chunk_index as usize),
             Some(&checkpoint_durations),
@@ -712,7 +749,7 @@ impl Drop for IncrementalAudioSaver {
 }
 
 async fn encode_wav_checkpoint(
-    program: &Path,
+    ffmpeg: &ResolvedFfmpeg,
     wav_path: &Path,
     checkpoint_path: &Path,
     expected_duration_seconds: Option<f64>,
@@ -728,8 +765,8 @@ async fn encode_wav_checkpoint(
         expected_duration_seconds
     );
     let result = async {
-        encode_wav_audio_with_cancellable(
-            program,
+        encode_wav_audio_with_mode_cancellable(
+            ffmpeg,
             wav_path,
             temp.path(),
             encode_timeout,
@@ -737,7 +774,7 @@ async fn encode_wav_checkpoint(
         )
         .await?;
         validate_audio_file_with_cancellable(
-            program,
+            ffmpeg.path(),
             temp.path(),
             expected_duration_seconds,
             validation_timeout,
@@ -765,7 +802,7 @@ fn os(value: &str) -> OsString {
 
 /// 完整输入序列只走一次 concat + AAC encode；输出和 concat 清单均由 guard 清理。
 async fn concat_and_encode_checkpoints(
-    program: &Path,
+    ffmpeg: &ResolvedFfmpeg,
     checkpoint_files: &[PathBuf],
     output: &Path,
     evidence: &AudioDurationEvidence,
@@ -792,7 +829,7 @@ async fn concat_and_encode_checkpoints(
     tokio::fs::write(concat_file.path(), list_content).await?;
     let temp_output = TemporaryFileGuard::new(temporary_audio_path(output)?);
     let concat_arg = to_short_path_string(concat_file.path());
-    let args = ffmpeg_args(&[
+    let mut args = ffmpeg_args(&[
         os("-nostdin"),
         os("-v"),
         os("error"),
@@ -803,8 +840,15 @@ async fn concat_and_encode_checkpoints(
         os("0"),
         os("-i"),
         OsString::from(&concat_arg),
-        os("-c:a"),
-        os("aac"),
+    ]);
+    args.extend(
+        ffmpeg
+            .aac_codec_args()
+            .iter()
+            .copied()
+            .map(OsString::from),
+    );
+    args.extend(ffmpeg_args(&[
         os("-b:a"),
         os(VOICE_AAC_BITRATE),
         os("-ar"),
@@ -815,7 +859,7 @@ async fn concat_and_encode_checkpoints(
         os("+faststart"),
         os("-y"),
         temp_output.path().as_os_str().to_os_string(),
-    ]);
+    ]));
     info!(
         "Finalize {} concat started once: checkpoints={} temp={}",
         input_kind,
@@ -824,7 +868,7 @@ async fn concat_and_encode_checkpoints(
     );
     let result = async {
         run_ffmpeg_bounded_cancellable(
-            program,
+            ffmpeg.path(),
             &args,
             None,
             budget.remaining()?,
@@ -833,7 +877,7 @@ async fn concat_and_encode_checkpoints(
         )
         .await?;
         let measured = validate_audio_file_with_cancellable(
-            program,
+            ffmpeg.path(),
             temp_output.path(),
             None,
             budget.remaining()?,
@@ -1520,7 +1564,7 @@ fn expected_mp4_durations(
 /// 不补逐片 MP4、不做全量重建重试；任何输入不完整都保持 recoverable。
 async fn recover_checkpoint_audio(
     meeting_folder: &Path,
-    program: &Path,
+    ffmpeg: &ResolvedFfmpeg,
     evidence: &AudioDurationEvidence,
     expected_chunk_count: Option<usize>,
     checkpoint_durations: Option<&[f64]>,
@@ -1552,7 +1596,7 @@ async fn recover_checkpoint_audio(
                 plan.files.len()
             );
             let measured = concat_and_encode_checkpoints(
-                program,
+                ffmpeg,
                 &plan.files,
                 &output,
                 evidence,
@@ -1585,7 +1629,7 @@ async fn recover_checkpoint_audio(
     for (part, expected) in parts.iter().zip(expected) {
         let mp4 = part.mp4.as_ref().expect("checked above");
         let measured = validate_audio_file_with_cancellable(
-            program,
+            ffmpeg.path(),
             mp4,
             Some(expected),
             budget.remaining()?,
@@ -1611,7 +1655,7 @@ async fn recover_checkpoint_audio(
         files.len()
     );
     let measured =
-        concat_and_encode_checkpoints(program, &files, &output, evidence, budget, "MP4").await?;
+        concat_and_encode_checkpoints(ffmpeg, &files, &output, evidence, budget, "MP4").await?;
     Ok(RecoveredAudio {
         measured_seconds: measured,
         total_samples: evidence.trusted_samples,
@@ -1668,6 +1712,7 @@ fn recovery_timeout(meeting_folder: &Path, expected_duration_seconds: Option<f64
     finalize_timeout_for_duration(duration.unwrap_or(0.0))
 }
 
+#[cfg(test)]
 async fn recover_audio_from_checkpoints_with(
     meeting_folder: &Path,
     program: Option<PathBuf>,
@@ -1676,9 +1721,25 @@ async fn recover_audio_from_checkpoints_with(
     recover_audio_from_checkpoints_with_expected(meeting_folder, program, timeout, None).await
 }
 
+#[cfg(test)]
 async fn recover_audio_from_checkpoints_with_expected(
     meeting_folder: &Path,
     program: Option<PathBuf>,
+    timeout: Duration,
+    expected_override: Option<f64>,
+) -> Result<AudioRecoveryStatus> {
+    recover_audio_from_checkpoints_with_resolved(
+        meeting_folder,
+        program.map(ResolvedFfmpeg::for_test_path),
+        timeout,
+        expected_override,
+    )
+    .await
+}
+
+async fn recover_audio_from_checkpoints_with_resolved(
+    meeting_folder: &Path,
+    ffmpeg: Option<ResolvedFfmpeg>,
     timeout: Duration,
     expected_override: Option<f64>,
 ) -> Result<AudioRecoveryStatus> {
@@ -1717,9 +1778,9 @@ async fn recover_audio_from_checkpoints_with_expected(
     let mut evidence = audio_duration_evidence_from_metadata_folder(meeting_folder);
     evidence.add_lower_bound_hint(expected_override);
     let budget = FinalizeBudget::new(timeout, CancellationToken::new());
-    let result = match program {
-        Some(program) => {
-            recover_checkpoint_audio(meeting_folder, &program, &evidence, None, None, &budget).await
+    let result = match ffmpeg {
+        Some(ffmpeg) => {
+            recover_checkpoint_audio(meeting_folder, &ffmpeg, &evidence, None, None, &budget).await
         }
         None => Err(anyhow!("FFmpeg not found for checkpoint recovery")),
     };
@@ -1761,9 +1822,9 @@ pub(crate) async fn recover_audio_from_checkpoints_expected(
         expected_duration_seconds,
         timeout.as_secs_f64()
     );
-    recover_audio_from_checkpoints_with_expected(
+    recover_audio_from_checkpoints_with_resolved(
         meeting_folder,
-        find_existing_ffmpeg_path(),
+        find_existing_ffmpeg_async().await,
         timeout,
         expected_duration_seconds,
     )
@@ -1788,9 +1849,14 @@ pub async fn recover_audio_from_checkpoints(
         meeting_folder.display(),
         timeout.as_secs_f64()
     );
-    recover_audio_from_checkpoints_with(meeting_folder, find_existing_ffmpeg_path(), timeout)
-        .await
-        .map_err(|e| e.to_string())
+    recover_audio_from_checkpoints_with_resolved(
+        meeting_folder,
+        find_existing_ffmpeg_async().await,
+        timeout,
+        None,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Tri-state result of validating the PCM recovery inputs in `.checkpoints`.
@@ -2216,7 +2282,7 @@ mod tests {
             if fail_with_disk_directory {
                 std::fs::create_dir(folder.join("audio.mp4")).unwrap();
             } else {
-                saver.ffmpeg_path = None;
+                saver.ffmpeg = FfmpegSource::Explicit(None);
             }
             let result = saver.finalize().await;
             assert!(result.is_err());
@@ -2301,7 +2367,7 @@ mod tests {
         write_wav_recovery(&wav0, &first, 48000).await.unwrap();
         write_wav_recovery(&wav1, &second, 48000).await.unwrap();
         encode_wav_checkpoint(
-            &program,
+            &ResolvedFfmpeg::for_test_path(program.clone()),
             &wav0,
             &checkpoints.join("audio_chunk_000.mp4"),
             Some(0.5),
@@ -2710,7 +2776,7 @@ mod tests {
         assert!(!folder.join(".checkpoints/audio_chunk_000.mp4").exists());
 
         // 外部瞬时故障消失；旧 recovery_error 不得阻止停止阶段使用同一不可变 WAV 重试。
-        saver.ffmpeg_path = Some(program);
+        saver.ffmpeg = FfmpegSource::Explicit(Some(ResolvedFfmpeg::for_test_path(program)));
         let output = saver.finalize().await.unwrap();
         assert!(output.is_file());
         assert!(folder
@@ -2740,7 +2806,7 @@ mod tests {
             .await
             .unwrap();
         encode_wav_checkpoint(
-            &program,
+            &ResolvedFfmpeg::for_test_path(program.clone()),
             &short_wav,
             &checkpoints.join("audio_chunk_000.mp4"),
             Some(0.2),
@@ -2816,7 +2882,7 @@ mod tests {
             .await
             .unwrap();
         encode_wav_checkpoint(
-            &program,
+            &ResolvedFfmpeg::for_test_path(program.clone()),
             &short_wav,
             &folder.join(".checkpoints/audio_chunk_000.mp4"),
             Some(0.2),
@@ -2874,7 +2940,7 @@ mod tests {
             .await
             .unwrap();
         encode_wav_checkpoint(
-            &program,
+            &ResolvedFfmpeg::for_test_path(program.clone()),
             &wav,
             &checkpoints.join("audio_chunk_000.mp4"),
             Some(0.5),
@@ -3185,7 +3251,7 @@ mod tests {
             .await
             .unwrap();
         encode_wav_checkpoint(
-            &program,
+            &ResolvedFfmpeg::for_test_path(program.clone()),
             &wav,
             &mp4,
             Some(1.0),
@@ -3203,8 +3269,15 @@ mod tests {
             lower_bound_seconds: Some(1.5),
             ..Default::default()
         };
-        let error =
-            recover_checkpoint_audio(&folder, &program, &evidence, None, Some(&[1.0]), &budget)
+        let resolved_program = ResolvedFfmpeg::for_test_path(program);
+        let error = recover_checkpoint_audio(
+            &folder,
+            &resolved_program,
+            &evidence,
+            None,
+            Some(&[1.0]),
+            &budget,
+        )
                 .await
                 .unwrap_err()
                 .to_string();
@@ -3927,5 +4000,71 @@ mod tests {
             .is_err());
         assert!(wav.exists());
         assert!(folder.join("audio.mp4").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finalize_concat_passes_bound_aac_mode_args() {
+        use super::super::ffmpeg::AacEncoderMode;
+        use std::os::unix::fs::PermissionsExt;
+
+        for (mode, expected_fragment, forbidden_fragment) in [
+            (
+                AacEncoderMode::Default,
+                "-c:a aac -b:a 96k",
+                Some("-aac_rc"),
+            ),
+            (
+                AacEncoderMode::NmrAbr,
+                "-c:a aac -aac_coder nmr -aac_rc abr -b:a 96k",
+                None,
+            ),
+        ] {
+            let (_temp, folder) = folder("finalize bound aac mode");
+            let argv_log = folder.join("concat_argv.log");
+            let script_path = folder.join("mock_concat_ffmpeg.sh");
+            std::fs::write(
+                &script_path,
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in\n  *\"-f null\"*)\n    printf 'out_time_us=1000000\\nprogress=end\\n'\n    exit 0\n    ;;\nesac\nprintf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do last=\"$arg\"; done\ndd if=/dev/zero of=\"$last\" bs=2048 count=1 2>/dev/null\nexit 0\n",
+                    argv_log.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).unwrap();
+
+            let mut saver = IncrementalAudioSaver::new_with_resolved_ffmpeg(
+                folder.clone(),
+                48000,
+                Some(ResolvedFfmpeg::new(script_path, mode)),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            // Keep WAV only so finalize executes `concat_and_encode_checkpoints` directly.
+            saver.realtime_encode_failed = true;
+            saver.realtime_encode_failures = MAX_CONSECUTIVE_REALTIME_ENCODE_FAILURES;
+            saver.add_chunk(chunk(1.0, 48000, 0)).await.unwrap();
+            let output = saver.finalize().await.unwrap();
+            assert!(output.is_file());
+
+            let logged = std::fs::read_to_string(&argv_log).unwrap();
+            let lines = logged.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), 1, "unexpected invocations: {logged}");
+            assert!(
+                lines[0].contains(expected_fragment),
+                "missing `{expected_fragment}` in `{}`",
+                lines[0]
+            );
+            if let Some(forbidden) = forbidden_fragment {
+                assert!(
+                    !lines[0].contains(forbidden),
+                    "unexpected `{forbidden}` in `{}`",
+                    lines[0]
+                );
+            }
+        }
     }
 }
