@@ -1,6 +1,6 @@
 use super::ffmpeg::{
     find_existing_ffmpeg_async, find_existing_ffmpeg_path_async,
-    resolve_ffmpeg_binary_with_budget_async, ResolvedFfmpeg,
+    try_resolve_ffmpeg_binary_with_budget_async, ResolvedFfmpeg,
 };
 use super::AudioDevice;
 use crate::win_short_path::to_short_path;
@@ -32,6 +32,11 @@ const IO_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_TAIL_LIMIT: usize = 64 * 1024;
 const FFMPEG_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const STDIN_WRITE_CHUNK: usize = 64 * 1024;
+/// Independent cold-start binary probe budget for explicit `program: &Path`
+/// encoding entrypoints, kept separate from the caller's encode `limit` so
+/// probe self-tests or same-binary contention never consume or clamp the
+/// actual encode execution budget.
+const DEFAULT_EXPLICIT_RESOLVE_BUDGET: Duration = Duration::from_secs(15);
 
 /// 整段合成预算 = 120s + 录音秒数 × 0.15，最长 30 分钟。
 /// 同机 32 分钟合成约 41s，116.8 分钟按比例至少约 145s；0.15 的斜率再为
@@ -184,7 +189,6 @@ fn configure_no_window(command: &mut Command) {
     let _ = command;
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
@@ -561,13 +565,11 @@ pub async fn encode_single_audio_with(
     if data.is_empty() {
         anyhow::bail!("No audio data provided for encoding");
     }
-    let started = std::time::Instant::now();
-    let ffmpeg = resolve_ffmpeg_binary_with_budget_async(program, limit).await;
-    let remaining = limit
-        .saturating_sub(started.elapsed())
-        .max(Duration::from_millis(10));
-    encode_single_audio_with_mode(&ffmpeg, data, sample_rate, channels, output_path, remaining)
-        .await
+    let ffmpeg =
+        try_resolve_ffmpeg_binary_with_budget_async(program, DEFAULT_EXPLICIT_RESOLVE_BUDGET)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    encode_single_audio_with_mode(&ffmpeg, data, sample_rate, channels, output_path, limit).await
 }
 
 pub async fn encode_single_audio_with_mode(
@@ -638,12 +640,11 @@ pub async fn encode_wav_audio_with(
     output_path: &Path,
     limit: Duration,
 ) -> anyhow::Result<()> {
-    let started = std::time::Instant::now();
-    let ffmpeg = resolve_ffmpeg_binary_with_budget_async(program, limit).await;
-    let remaining = limit
-        .saturating_sub(started.elapsed())
-        .max(Duration::from_millis(10));
-    encode_wav_audio_with_mode_inner(&ffmpeg, wav_path, output_path, remaining, None).await
+    let ffmpeg =
+        try_resolve_ffmpeg_binary_with_budget_async(program, DEFAULT_EXPLICIT_RESOLVE_BUDGET)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    encode_wav_audio_with_mode_inner(&ffmpeg, wav_path, output_path, limit, None).await
 }
 
 pub async fn encode_wav_audio_with_mode(
@@ -668,16 +669,24 @@ pub async fn encode_wav_audio_with_cancellable(
         }
         .into());
     }
-    let started = std::time::Instant::now();
-    let ffmpeg = resolve_ffmpeg_binary_with_budget_async(program, limit).await;
-    let remaining = limit
-        .saturating_sub(started.elapsed())
-        .max(Duration::from_millis(10));
+    let ffmpeg = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            return Err(FfmpegRunError::Cancelled {
+                operation: "checkpoint WAV encode".to_string(),
+            }
+            .into());
+        }
+        resolved = try_resolve_ffmpeg_binary_with_budget_async(
+            program,
+            DEFAULT_EXPLICIT_RESOLVE_BUDGET,
+        ) => resolved.map_err(anyhow::Error::msg)?,
+    };
     encode_wav_audio_with_mode_inner(
         &ffmpeg,
         wav_path,
         output_path,
-        remaining,
+        limit,
         Some(cancellation),
     )
     .await
@@ -1391,5 +1400,131 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_duration_exceeding_encode_limit_does_not_starve_encode_or_block_cancellation() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_atomic_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+            let mut file = std::fs::File::create(&tmp).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+            let mut perms = file.metadata().unwrap().permissions();
+            perms.set_mode(0o755);
+            file.set_permissions(perms).unwrap();
+            drop(file);
+            std::fs::rename(&tmp, &path).unwrap();
+            path
+        }
+
+        struct HangingScriptCleanup {
+            script_path: PathBuf,
+            pid_log: PathBuf,
+        }
+
+        impl Drop for HangingScriptCleanup {
+            fn drop(&mut self) {
+                // Remove script first so confirmation retry #2 sees a missing
+                // binary and exits immediately without spawning a 2nd child.
+                let _ = std::fs::remove_file(&self.script_path);
+                if let Ok(raw) = std::fs::read_to_string(&self.pid_log) {
+                    for pid in raw.split_whitespace() {
+                        if !pid.is_empty() {
+                            let _ = std::process::Command::new("kill")
+                                .args(["-9", pid])
+                                .status();
+                        }
+                    }
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Cold probe sleeps 2.0s (> caller's 1.5s encode `limit`, < 4.0s
+        // probe timeout), and actual encode sleeps 0.2s (so v2's `.max(10ms)`
+        // clamp would deterministically time out!). Under v3, probe uses an
+        // independent resolve budget and the encode receives its full 1.5s limit.
+        let slow_probe_encoder = write_atomic_script(
+            temp.path(),
+            "slow_probe_encoder.sh",
+            "#!/bin/sh\ncase \"$*\" in\n  *\"-f lavfi\"*)\n    /bin/sleep 2\n    for arg in \"$@\"; do last=\"$arg\"; done\n    dd if=/dev/zero of=\"$last\" bs=2048 count=1 2>/dev/null\n    exit 0\n    ;;\nesac\n/bin/cat > /dev/null\n/bin/sleep 0.2\nfor arg in \"$@\"; do last=\"$arg\"; done\ndd if=/dev/zero of=\"$last\" bs=2048 count=1 2>/dev/null\nexit 0\n",
+        );
+        let out_mp4 = temp.path().join("unstarved_encode.mp4");
+        encode_single_audio_with(
+            &slow_probe_encoder,
+            &[0u8; 4096],
+            48000,
+            1,
+            &out_mp4,
+            Duration::from_millis(1500),
+        )
+        .await
+        .expect("cold probe exceeding encode limit must not clamp encode timeout to 10ms");
+        assert!(std::fs::metadata(&out_mp4).unwrap().len() >= 2048);
+
+        // 2. `encode_wav_audio_with_cancellable` aborts promptly on cancellation
+        // even while `program`'s cold probe is still running.
+        let wav_in = temp.path().join("cancel_in.wav");
+        write_wav_recovery(&wav_in, &[0.1f32; 4800], 48000)
+            .await
+            .unwrap();
+        let pid_log = temp.path().join("hanging_probe.pids");
+        let hanging_probe = write_atomic_script(
+            temp.path(),
+            "hanging_probe_ffmpeg.sh",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" >> '{}'\nexec /bin/sleep 15\n",
+                pid_log.display()
+            ),
+        );
+        let _cleanup = HangingScriptCleanup {
+            script_path: hanging_probe.clone(),
+            pid_log: pid_log.clone(),
+        };
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let pid_log_wait = pid_log.clone();
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if std::fs::read_to_string(&pid_log_wait)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel_trigger.cancel();
+        });
+
+        let cancel_started = std::time::Instant::now();
+        let err = encode_wav_audio_with_cancellable(
+            &hanging_probe,
+            &wav_in,
+            &temp.path().join("cancelled.mp4"),
+            Duration::from_secs(10),
+            cancel,
+        )
+        .await
+        .expect_err("cancellation during cold probe must abort encode_wav_audio_with_cancellable");
+        assert!(
+            matches!(
+                err.downcast_ref::<FfmpegRunError>(),
+                Some(FfmpegRunError::Cancelled { .. })
+            ),
+            "expected FfmpegRunError::Cancelled, got {err:?}"
+        );
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(4),
+            "cancellation waited too long: {:?}",
+            cancel_started.elapsed()
+        );
     }
 }
