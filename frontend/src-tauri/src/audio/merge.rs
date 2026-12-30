@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use super::audio_processing::create_meeting_folder;
 use super::decoder::probe_audio_duration;
-use super::ffmpeg::find_existing_ffmpeg_path as ffmpeg_for_merge;
+use super::ffmpeg::find_existing_ffmpeg_async as ffmpeg_for_merge_async;
+#[cfg(test)]
+use super::ffmpeg::find_existing_ffmpeg as ffmpeg_for_merge;
 use super::recording_archive::ArchiveClaimToken;
 use super::recording_preferences::resolved_recordings_folder;
 use super::retranscription::{find_audio_file, is_retranscription_in_progress};
@@ -121,8 +123,10 @@ async fn concat_audio_files(
     output: &Path,
     expected_seconds: f64,
 ) -> Result<()> {
-    let ffmpeg_path = ffmpeg_for_merge()
+    let ffmpeg = ffmpeg_for_merge_async()
+        .await
         .ok_or_else(|| anyhow!("FFmpeg not found locally; merge was not started"))?;
+    let ffmpeg_path = ffmpeg.path.clone();
     let operation_timeout = super::encode::finalize_timeout_for_duration(expected_seconds);
     info!(
         "History merge timeout: duration={:.3}s budget={:.1}s",
@@ -194,7 +198,9 @@ async fn concat_audio_files(
         let _ = std::fs::remove_file(&temp_output);
     }
     if copy_result.is_err() {
-        run(&["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "1"])
+        let mut aac_args: Vec<&'static str> = ffmpeg.aac_codec_args().to_vec();
+        aac_args.extend(["-b:a", "128k", "-ar", "48000", "-ac", "1"]);
+        run(&aac_args)
             .await
             .map_err(|e| anyhow!("FFmpeg concat re-encode failed: {e}"))?;
     }
@@ -1055,7 +1061,7 @@ mod tests {
 
     /// ffmpeg is required to synthesize test audio; tests skip (pass) without it.
     fn ffmpeg_or_skip() -> Option<PathBuf> {
-        let path = ffmpeg_for_merge();
+        let path = ffmpeg_for_merge().map(|resolved| resolved.path);
         if path.is_none() {
             eprintln!("ffmpeg not found, skipping merge integration test");
         }
@@ -1087,20 +1093,15 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
 
         let audio = folder.join("audio.mp4");
-        let output = std::process::Command::new(ffmpeg)
+        let output = std::process::Command::new(ffmpeg.path())
             .args([
                 "-f",
                 "lavfi",
                 "-i",
                 &format!("sine=frequency={}:duration=1", freq),
-                "-c:a",
-                "aac",
-                "-ar",
-                "48000",
-                "-ac",
-                "1",
-                "-y",
             ])
+            .args(ffmpeg.aac_codec_args())
+            .args(["-ar", "48000", "-ac", "1", "-y"])
             .arg(&audio)
             .output()
             .expect("run ffmpeg sine");
